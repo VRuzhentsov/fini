@@ -1,20 +1,13 @@
 ---
 name: fini-sessions
-description: "Use when the user searches for, finds, or asks to look up a Fini quest, including a named quest used for another task. Check the searching user session and link it to the exact quest only if it has no quest links. Also use for explicit session-link requests and earlier quest sessions. Load from `fini` only when the Fini plugin tools are available or the conversation has a note that starts with \"Fini quest context from the Fini plugin\"."
+description: "Use when the user searches for, finds, or asks to look up a Fini quest, including a named quest used for another task. Check the searching user session and link it to the exact quest only if it has no quest links. Also use for explicit session-link requests and earlier quest sessions."
 ---
 
 # Fini Sessions — Quest and Agent Session Links
 
-The Fini agent plugin (`plugins/agent/` in the Fini repository) links Fini quests to agent sessions of Claude Code and Hermes. This skill gives the rules for the model. The `fini` skill and the `fini` CLI own all quest content.
+The Fini agent plugin ships this skill, so it is available only where the plugin is installed. The plugin links Fini quests to agent sessions of Claude Code and Hermes. This skill gives the rules for the model. The `fini` skill and the `fini` CLI own all quest content.
 
-## Availability
-
-Use this skill only when the plugin is available in the current session:
-
-- the tools `fini_link`, `fini_unlink` and `fini_relations` are in your tool list (in Claude Code as `mcp__fini__fini_*`), or
-- the conversation has a note that starts with "Fini quest context from the Fini plugin".
-
-If neither is true, stop using this skill. Do not mention session links, do not suggest that the user install the plugin unless they ask, and do not read or write the plugin database.
+In Claude Code the model calls the tools as `mcp__fini-agent__fini_link` and so on; in Hermes they are in the `fini` toolset. If a tool call fails because the tool is missing, do not use this skill, and do not read or write the plugin database.
 
 ## Tools
 
@@ -24,11 +17,11 @@ If neither is true, stop using this skill. Do not mention session links, do not 
 | `fini_unlink` | `quest_id`; optional `agent` + `session_id` together | The same |
 | `fini_relations` | optional `quest_id` | Without it: the quests of this session, with titles and the sessions of all agents. With it: the sessions of that quest |
 
-The user has the same operations as commands: `/fini:link <quest-id> [--primary] [--agent NAME --session ID]`, `/fini:unlink` and `/fini:relations [--quest ID]`.
+The user has the same operations as commands: `/fini-agent:link <quest-id> [--primary] [--agent NAME --session ID]`, `/fini-agent:unlink` and `/fini-agent:relations [--quest ID]`.
 
 ## Rules
 
-1. Change links only with the plugin tools or the user's `/fini:*` commands. Never write `~/.fini/agent-sessions.db` and never guess a session ID.
+1. Change links only with the plugin tools or the user's `/fini-agent:*` commands. Never write `~/.fini/agent-sessions.db` and never guess a session ID.
 2. For the current user session, give only `quest_id` to `fini_link`. The runtime adds the current session ID. For delegated work, follow "Searching user session" below.
 3. A quest search gives standing permission for the first session link under "Quest search" below. All other link changes need the user's request or agreement. Respect a user instruction to keep the session unlinked. Outside quest searches, offer once to link a named quest. If the user says no, keep it unlinked.
 4. Get the exact quest ID through the `fini` skill before you link. Do not link to a quest from a similar title.

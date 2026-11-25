@@ -31,27 +31,27 @@ try {
     assert.equal(result.is_error, false);
     assert.equal(result.num_turns, 0); assert.equal(result.total_cost_usd, 0); assert.equal(result.duration_api_ms, 0);
     assert.doesNotMatch(result.result, /blocked by hook/);
-    assert.match(result.result, /^fini: \{/);
-    const body = JSON.parse(result.result.slice('fini: '.length));
+    assert.match(result.result, /^fini-agent: \{/);
+    const body = JSON.parse(result.result.slice('fini-agent: '.length));
     assert.equal(typeof body.error === 'string', expectError, JSON.stringify(body)); invocations++;
     return { result, body };
   }
-  const first = native(`/fini:link ${quest}`), sid = first.result.session_id;
+  const first = native(`/fini-agent:link ${quest}`), sid = first.result.session_id;
   assert.equal(first.body.session_id, sid); assert.equal(first.body.changed, true);
   assert.equal(first.body.db_path, join(home, '.fini', 'agent-sessions.db'));
-  assert.equal(native(`/fini:link ${quest}`, sid).body.changed, false);
-  const second = native(`/fini:link ${quest}`), other = second.result.session_id;
+  assert.equal(native(`/fini-agent:link ${quest}`, sid).body.changed, false);
+  const second = native(`/fini-agent:link ${quest}`), other = second.result.session_id;
   assert.notEqual(other, sid); assert.equal(second.body.session_id, other);
-  const listed = native(`/fini:relations --quest ${quest}`).body;
+  const listed = native(`/fini-agent:relations --quest ${quest}`).body;
   assert.deepEqual(listed.agents, [{ agent: 'claude', primary: sid, related: [other] }]);
-  assert.equal(native('/fini:relations', sid).body.quests.length, 1);
-  assert.equal(native(`/fini:link ${quest} --primary`, other).body.agents[0].primary, other);
-  assert.equal(native(`/fini:unlink ${quest}`, other).body.changed, true);
-  native('/fini:link missing-quest', sid, true);
-  native(`/fini:link ${quest} --agent hermes`, sid, true);
-  assert.equal(native(`/fini:link ${quest} --agent hermes --session explicit-native`, sid).body.agent, 'hermes');
-  assert.equal(native('/fini:relations --agent hermes --session explicit-native').body.quests.length, 1);
+  assert.equal(native('/fini-agent:relations', sid).body.quests.length, 1);
+  assert.equal(native(`/fini-agent:link ${quest} --primary`, other).body.agents[0].primary, other);
+  assert.equal(native(`/fini-agent:unlink ${quest}`, other).body.changed, true);
+  native('/fini-agent:link missing-quest', sid, true);
+  native(`/fini-agent:link ${quest} --agent hermes`, sid, true);
+  assert.equal(native(`/fini-agent:link ${quest} --agent hermes --session explicit-native`, sid).body.agent, 'hermes');
+  assert.equal(native('/fini-agent:relations --agent hermes --session explicit-native').body.quests.length, 1);
   assert.equal(existsSync(join(home, 'hermes', 'plugin-data')), false);
-  console.log(JSON.stringify({ verified: 'mod command.run answers for native /fini:* commands, display-only output, ZIP install copy with node:sqlite and no npm packages, runtime IDs, resume, primary, unlink, both relation directions, CLI failure and invalid options',
+  console.log(JSON.stringify({ verified: 'mod command.run answers for native /fini-agent:* commands, display-only output, ZIP install copy with node:sqlite and no npm packages, runtime IDs, resume, primary, unlink, both relation directions, CLI failure and invalid options',
     version: command('claude', ['--version'], env, work).trim(), invocations, model_turns: 0, api_ms: 0, cost_usd: 0 }));
 } finally { rmSync(home, { recursive: true, force: true }); }

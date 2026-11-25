@@ -16,7 +16,7 @@ and a link does not change or complete a quest.
 Claude Code, at the prompt of a terminal session:
 
 ```text
-/plugin install fini --marketplace VRuzhentsov/fini
+/plugin install fini-agent --marketplace VRuzhentsov/fini
 ```
 
 Hermes:
@@ -29,18 +29,18 @@ Then start a new session. In Hermes, a running gateway gets the plugin only afte
 
 ## Update
 
-- Claude Code: `claude plugin update fini@fini`, then `/reload-plugins` in an open session.
-- Hermes: `hermes plugins update fini-hermes-plugin`. New sessions get the new code;
+- Claude Code: `claude plugin update fini-agent@fini`, then `/reload-plugins` in an open session.
+- Hermes: `hermes plugins update fini-agent`. New sessions get the new code;
   restart the gateway for gateway chats.
 
 ## Commands
 
 ```text
-/fini:link <quest-id> [--primary] [--agent NAME --session ID]
-/fini:unlink <quest-id> [--agent NAME --session ID]
-/fini:relations
-/fini:relations --quest ID
-/fini:relations --agent NAME --session ID
+/fini-agent:link <quest-id> [--primary] [--agent NAME --session ID]
+/fini-agent:unlink <quest-id> [--agent NAME --session ID]
+/fini-agent:relations
+/fini-agent:relations --quest ID
+/fini-agent:relations --agent NAME --session ID
 ```
 
 - The default target is the current session. Claude Code or Hermes gives its session ID.
@@ -58,9 +58,9 @@ fini_relations  quest_id (optional)
 ```
 
 - The tools use the same rules as the commands. The runtime gives the current session ID; the model cannot.
-- In Claude Code the model calls them as `mcp__fini__fini_link` and so on. In Hermes they are in the `fini` toolset.
+- In Claude Code the model calls them as `mcp__fini-agent__fini_link` and so on. In Hermes they are in the `fini` toolset.
 - The tools change only links. Quest content changes stay with the `fini` CLI.
-- The `fini-sessions` skill in the Fini repository tells the model when to use them.
+- The plugin ships the `fini-sessions` skill (`fini-agent:fini-sessions`), which tells the model when to use them.
 
 ## Rules
 

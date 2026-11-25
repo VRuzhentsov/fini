@@ -9,8 +9,9 @@ tools and rules. This file is for changes to the plugin.
 plugins/
   agent/                 # the agent plugin: an install copies only this folder
     .claude-plugin/      # Claude Code manifest
-    commands/            # /fini:* command files for Claude Code
+    commands/            # /fini-agent:* command files for Claude Code
     hooks/               # Claude Code mod: hooks.json and register.js
+    skills/fini-sessions/ # the link rules for the model; Claude reads skills/, Hermes registers it
     plugin.yaml          # Hermes manifest
     __init__.py          # Hermes commands, tools and pre_llm_call hook
     shared/
@@ -21,6 +22,9 @@ plugins/
   tests/                 # shared core, Hermes and native Claude checks
   package.json           # development tools only
 ```
+
+The plugin is named `fini-agent` in both agents, so its commands are `/fini-agent:*` and its skill is
+`fini-agent:fini-sessions`. The name `fini` belongs to the repository's `fini` skill.
 
 The plugin has one version for both agents. Change it in `agent/.claude-plugin/plugin.json`,
 `agent/plugin.yaml` and `package.json` together; `tests/shared/version.test.mts` checks that they agree.
@@ -40,14 +44,14 @@ because `node:sqlite` is still marked experimental.
 Each adapter gives only the runtime session ID and shows the result. The shared core owns
 all rules and storage.
 
-- Claude Code (`hooks/register.js`): a mod. It answers the `/fini:*` command files with
+- Claude Code (`hooks/register.js`): a mod. It answers the `/fini-agent:*` command files with
   `command.run` and display-only output, so the command body never reaches the model.
   The mod API cannot register names with a colon, so the command files keep the names.
   It registers the model tools with `$.tool.register` and answers them in `tool.run`.
   The session ID comes from `$.session.id()`. The quest note is added with `$.session.append`,
   because a higher-tier plugin can skip a `prompt.compose` hook. Pass `$` only to functions
   at the top level of the module; the mod loader refuses other forms.
-- Hermes (`__init__.py`): registers commands, tools in the `fini` toolset and a `pre_llm_call`
+- Hermes (`__init__.py`): registers commands, tools in the `fini` toolset, the `fini-sessions` skill and a `pre_llm_call`
   hook. Each handler gets `session_id` from Hermes at dispatch, also for resumed and
   delegated sessions. No environment variable or transcript gives the current session.
 
@@ -56,12 +60,12 @@ all rules and storage.
 `node agent/shared/cli.mts` reads one JSON request:
 
 ```json
-{"command":"fini:relations","raw_args":"","current":{"agent":"hermes","session_id":"runtime-owned-id"},"db_path":"/absolute/disposable/agent-sessions.db"}
+{"command":"fini-agent:relations","raw_args":"","current":{"agent":"hermes","session_id":"runtime-owned-id"},"db_path":"/absolute/disposable/agent-sessions.db"}
 ```
 
 - A model tool sends its fields as `input` (`quest_id`, `agent`, `session_id`, `primary`)
   in place of `raw_args`. The core makes the same tokens from them.
-- `fini:context` is an internal request for the quest note; it is not a user command.
+- `fini-agent:context` is an internal request for the quest note; it is not a user command.
 - `db_path` is optional. This is a local process transport, not a service or MCP server.
 
 Command text uses spaces between tokens. Single or double quotes group a token; a backslash

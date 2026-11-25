@@ -6,9 +6,9 @@ import type { RelationsRepository, Session } from './store.mts';
 
 export const MAX_BYTES = 1024 * 1024;
 export const Command = {
-  Link: 'fini:link', Unlink: 'fini:unlink', Relations: 'fini:relations',
+  Link: 'fini-agent:link', Unlink: 'fini-agent:unlink', Relations: 'fini-agent:relations',
   // Not a user command: the plugins request it to give the model its quest context.
-  Context: 'fini:context',
+  Context: 'fini-agent:context',
 } as const;
 // From this date the context also tells the model to suggest a quest for a session without one.
 export const SUGGEST_QUEST_FROM = '2026-12-01';
@@ -197,7 +197,7 @@ export function contextText(linked: { quest_id: string; title: string | null; is
   if (!linked.length && today >= SUGGEST_QUEST_FROM) {
     lines.push('Each session is a quest. When the task is clear, suggest one time that the user links a quest:',
       'a matching active quest, or a new quest that you create with the fini CLI after the user agrees.',
-      'The user links it with /fini:link QUEST_ID. Do not ask again if the user says no.');
+      'The user links it with /fini-agent:link QUEST_ID. Do not ask again if the user says no.');
   }
   return lines.join('\n');
 }

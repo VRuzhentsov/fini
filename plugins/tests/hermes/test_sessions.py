@@ -45,12 +45,13 @@ class SessionCommandsTests(unittest.TestCase):
 
     def call(self, name, args="", sid: str | None = "runtime-a"):
         return json.loads(invoke_plugin_command(
-            self.commands[f"fini:{name}"]["handler"], args,
+            self.commands[f"fini-agent:{name}"]["handler"], args,
             session_id=sid, session_key="not-the-session", platform="cli", source=None,
         ))
 
     def test_native_commands_and_runtime_identity(self):
-        self.assertEqual(set(self.commands), {"fini:link", "fini:unlink", "fini:relations"})
+        self.assertEqual(set(self.commands), {"fini-agent:link", "fini-agent:unlink", "fini-agent:relations"})
+        self.assertIn("fini-agent:fini-sessions", self.manager._plugin_skills)
         from tools.registry import registry
         self.assertIsNone(registry.get_entry("fini_link_current_session"))
         self.assertFalse(self.path.exists())
@@ -115,7 +116,7 @@ class SessionCommandsTests(unittest.TestCase):
         module.register(PluginContext(
             PluginManifest(name=plugin.PLUGIN_ID, key=plugin.PLUGIN_ID, source="user"), manager,
         ))
-        handler = manager._plugin_commands["fini:link"]["handler"]
+        handler = manager._plugin_commands["fini-agent:link"]["handler"]
         def link(i):
             result = json.loads(invoke_plugin_command(handler, self.quest, session_id=f"parallel-{i}"))
             self.assertNotIn("error", result)

@@ -1,4 +1,4 @@
-name: fini-hermes-plugin
+name: fini-agent
 version: 0.6.0
 description: Link Fini quests to Hermes sessions, with commands, model tools and a quest note.
 kind: standalone

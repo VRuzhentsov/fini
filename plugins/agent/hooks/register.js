@@ -1,7 +1,7 @@
 // Claude mod adapter: runtime identity and display only. Shared core owns everything else.
-const COMMANDS = ['fini:link', 'fini:unlink', 'fini:relations'];
+const COMMANDS = ['fini-agent:link', 'fini-agent:unlink', 'fini-agent:relations'];
 
-// Model tools. The model calls each one as mcp__fini__<name>. The mod adds the
+// Model tools. The model calls each one as mcp__fini-agent__<name>. The mod adds the
 // current session ID from the runtime; the model can only give an explicit target.
 const TARGET = {
   agent: { type: 'string', description: 'Agent of an explicit target session. Give it with session_id, or give neither.' },
@@ -9,14 +9,14 @@ const TARGET = {
 };
 const QUEST = { type: 'string', description: 'Fini quest ID.' };
 const TOOLS = [
-  { name: 'fini_link', command: 'fini:link',
+  { name: 'fini_link', command: 'fini-agent:link',
     description: 'Link a Fini quest to the current agent session, or to an explicit agent session. Only link when the user asks or agrees. Quest content changes stay with the fini CLI.',
     inputSchema: { type: 'object', required: ['quest_id'], additionalProperties: false, properties: { quest_id: QUEST, ...TARGET,
       primary: { type: 'boolean', description: 'Also make this session the primary session of its agent for the quest. Use only when the user asks. The former primary stays linked.' } } } },
-  { name: 'fini_unlink', command: 'fini:unlink',
+  { name: 'fini_unlink', command: 'fini-agent:unlink',
     description: 'Remove one link between a Fini quest and the current agent session, or an explicit agent session.',
     inputSchema: { type: 'object', properties: { quest_id: QUEST, ...TARGET }, required: ['quest_id'], additionalProperties: false } },
-  { name: 'fini_relations', command: 'fini:relations',
+  { name: 'fini_relations', command: 'fini-agent:relations',
     description: 'Show the Fini quests of the current agent session, or with quest_id the agent sessions of that quest.',
     inputSchema: { type: 'object', properties: { quest_id: QUEST }, additionalProperties: false } },
 ];
@@ -43,7 +43,7 @@ const NOTES_KEPT = 200;
 // The note is added only when it is different from the last note of this session.
 async function tell($) {
   try {
-    const { text } = await core($, 'fini:context', '');
+    const { text } = await core($, 'fini-agent:context', '');
     if (!text) return;
     const key = `note:${await $.session.id()}`;
     if (await $.store.get(key) === text) return;
@@ -71,18 +71,18 @@ export function register(on) {
   for (const command of COMMANDS) {
     on('command.run', { command }, async ($, e) => {
       const result = await core($, e.command, e.args);
-      if (command !== 'fini:relations') await tell($);
+      if (command !== 'fini-agent:relations') await tell($);
       // Answer without next: the markdown body never reaches the model.
       return { text: JSON.stringify(result, null, 2), isTextDisplayOnly: true };
     });
   }
 
   for (const { name, command } of TOOLS) {
-    on('tool.run', { tool: `mcp__fini__${name}` }, async ($, e) => {
+    on('tool.run', { tool: `mcp__fini-agent__${name}` }, async ($, e) => {
       // Only the schema fields go to the core; the session ID comes from the runtime.
       const input = Object.fromEntries(['quest_id', 'agent', 'session_id', 'primary'].filter(key => key in e).map(key => [key, e[key]]));
       const result = await core($, command, input);
-      if (command !== 'fini:relations') await tell($);
+      if (command !== 'fini-agent:relations') await tell($);
       return { result: JSON.stringify(result, null, 2) };
     });
   }

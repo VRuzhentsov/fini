@@ -6,7 +6,7 @@
   },
   "plugins": [
     {
-      "name": "fini",
+      "name": "fini-agent",
       "source": "./plugins/agent",
       "description": "Link Fini quests to Claude Code sessions, with commands, model tools and a quest note."
     }

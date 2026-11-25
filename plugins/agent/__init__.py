@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 
-PLUGIN_ID = "fini-hermes-plugin"
+PLUGIN_ID = "fini-agent"
 CORE = Path(__file__).resolve().parent / "shared" / "cli.mts"
 MAX_BYTES = 1024 * 1024
 
@@ -88,7 +88,7 @@ def _context(session_id=None, **_):
     if not session_id:
         return None
     if session_id not in _notes:
-        result = json.loads(_call("fini:context", "", session_id))
+        result = json.loads(_call("fini-agent:context", "", session_id))
         _notes[session_id] = result.get("text") or ""
     return {"context": _notes[session_id]} if _notes[session_id] else None
 
@@ -103,11 +103,11 @@ _QUEST = {"type": "string", "description": "Fini quest ID."}
 _PRIMARY = {"type": "boolean", "description": "Also make this session the primary session of its agent for the quest. "
             "Use only when the user asks. The former primary stays linked."}
 _TOOLS = (
-    ("fini_link", "fini:link", "Link a Fini quest to the current agent session, or to an explicit agent session. "
+    ("fini_link", "fini-agent:link", "Link a Fini quest to the current agent session, or to an explicit agent session. "
      "Only link when the user asks or agrees. Quest content changes stay with the fini CLI.", True),
-    ("fini_unlink", "fini:unlink", "Remove one link between a Fini quest and the current agent session, "
+    ("fini_unlink", "fini-agent:unlink", "Remove one link between a Fini quest and the current agent session, "
      "or an explicit agent session.", True),
-    ("fini_relations", "fini:relations", "Show the Fini quests of the current agent session, "
+    ("fini_relations", "fini-agent:relations", "Show the Fini quests of the current agent session, "
      "or with quest_id the agent sessions of that quest.", False),
 )
 
@@ -116,7 +116,7 @@ def _tool(command, args, session_id=None, **_):
     # Only the schema fields go to the core; the session ID comes from Hermes.
     fields = args if isinstance(args, dict) else {}
     result = _call(command, {key: fields[key] for key in ("quest_id", "agent", "session_id", "primary") if key in fields}, session_id)
-    if command != "fini:relations":
+    if command != "fini-agent:relations":
         _notes.clear()
     return result
 
@@ -125,6 +125,8 @@ def register(ctx):
     from functools import partial
 
     ctx.register_hook("pre_llm_call", _context)
+    # The same SKILL.md that Claude Code reads from skills/; Hermes names it fini-agent:fini-sessions.
+    ctx.register_skill("fini-sessions", Path(__file__).resolve().parent / "skills" / "fini-sessions" / "SKILL.md")
     for name, command, description, target in _TOOLS:
         properties = {"quest_id": _QUEST, **(_TARGET if target else {}),
                       **({"primary": _PRIMARY} if name == "fini_link" else {})}
@@ -136,7 +138,7 @@ def register(ctx):
         )
     for name in ("link", "unlink", "relations"):
         ctx.register_command(
-            f"fini:{name}", partial(_command, f"fini:{name}"),
+            f"fini-agent:{name}", partial(_command, f"fini-agent:{name}"),
             description=f"Fini quest-session {name} (local only).",
             args_hint="[quest-id] [--primary] [--agent NAME --session ID]", argument_mode="text",
         )
