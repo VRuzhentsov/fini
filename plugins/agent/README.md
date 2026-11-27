@@ -48,6 +48,10 @@ Then start a new session. In Hermes, a running gateway gets the plugin only afte
 - `relations` without arguments shows the quests of the current session. Each quest has its Fini title
   (null when Fini cannot get the quest) and the sessions of all agents. It does not expand those sessions again.
 - `relations --quest ID` shows the sessions of a quest for each agent, with a nullable `primary` and a `related` list.
+  Each session has `session_id`, `cwd`, and `resume`: the command that continues it.
+  For Claude Code it is `cd <folder> && claude --resume <id>`; when the folder is unknown, it is
+  `claude --resume <id>` with a `note` to run it in the project folder of the session.
+  For Hermes it is `hermes --resume <id>`, because Hermes keeps the folder itself. Other agents get null.
 
 ## Model tools
 
@@ -68,11 +72,17 @@ fini_relations  quest_id (optional)
   and a quest can have many sessions.
 - Each quest has at most one primary session for each agent. The first link of an agent becomes primary;
   later links are related.
-- A repeated link changes nothing, also not the primary.
+- A repeated link changes nothing, also not the primary. It only records a known folder of the current session.
+- The plugin records the folder only for the current session: the project root in Claude Code. Hermes gives none.
 - `--primary` (or `primary: true`) makes the target session primary. The former primary stays related.
 - An unlink removes only that link. An unlink of the primary leaves no primary; no session takes its place.
 - Before a link, the plugin runs `fini quest get --id <ID> --json`. If that fails or returns
   a different ID, no link changes.
+
+## Continue a quest
+
+Tell the agent to continue a quest. The `fini-sessions` skill finds the quest, calls `fini_relations`
+and shows the `resume` command of the primary session. The agent does not run it; you run it in a terminal.
 
 ## Quest note
 

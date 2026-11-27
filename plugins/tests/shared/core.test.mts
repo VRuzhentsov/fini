@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
@@ -32,6 +32,11 @@ function fixture(t: TestContext) {
   }
   return { home, env, quests, call, path: env.FINI_AGENT_SESSIONS_DB! };
 }
+// The session IDs of an agent group, without the folder and resume fields.
+type Item = { session_id: string };
+type Group = { agent: string; primary: Item | null; related: Item[] };
+const ids = ({ agent, primary, related }: Group) => ({ agent, primary: primary?.session_id ?? null,
+  related: related.map(item => item.session_id) });
 
 test('many-to-many relations and primary lifecycle through the real Fini CLI', t => {
   const { call, quests: [q, other], path } = fixture(t);
@@ -41,7 +46,7 @@ test('many-to-many relations and primary lifecycle through the real Fini CLI', t
   call(Command.Link, `${q} --agent claude --session ${uuid}`);
   call(Command.Link, other);
   assert.equal(call(Command.Link, q).changed, false);
-  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents, [
+  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents.map(ids), [
     { agent: 'claude', primary: uuid, related: [] },
     { agent: 'hermes', primary: 'runtime-a', related: ['runtime-b'] },
   ]);
@@ -49,11 +54,11 @@ test('many-to-many relations and primary lifecycle through the real Fini CLI', t
   assert.equal(call(Command.Relations, `--agent claude --session ${uuid}`).quests.length, 1);
   call(Command.Link, `${q} --agent hermes --session runtime-b --primary`);
   assert.equal(call(Command.Link, q).changed, false);
-  assert.equal(call(Command.Relations, `--quest ${q}`).agents[1].primary, 'runtime-b');
+  assert.equal(call(Command.Relations, `--quest ${q}`).agents[1].primary.session_id, 'runtime-b');
   // An unlink of the primary leaves no primary; a later link does not take it.
   call(Command.Unlink, `${q} --agent hermes --session runtime-b`);
   call(Command.Link, `${q} --agent hermes --session runtime-c`);
-  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents[1], {
+  assert.deepEqual(ids(call(Command.Relations, `--quest ${q}`).agents[1]), {
     agent: 'hermes', primary: null, related: ['runtime-a', 'runtime-c'],
   });
   call(Command.Link, `${q} --primary`);
@@ -112,10 +117,10 @@ test('SQLite constraints preserve unique links and at most one primary per quest
   repository.link('001', { agent: 'hermes', session_id: 'b' });
   repository.close();
   const db = new DatabaseSync(path); t.after(() => db.close());
-  assert.throws(() => db.prepare('INSERT INTO relations VALUES (?, ?, ?, ?)').run('001', 'hermes', 'a', null), /UNIQUE/);
+  assert.throws(() => db.prepare('INSERT INTO relations (quest_id, agent, session_id, is_primary) VALUES (?, ?, ?, ?)').run('001', 'hermes', 'a', null), /UNIQUE/);
   assert.throws(() => db.prepare('UPDATE relations SET is_primary=1 WHERE session_id=?').run('b'), /UNIQUE/);
   assert.throws(() => db.prepare('UPDATE relations SET is_primary=0').run(), /CHECK/);
-  db.prepare('INSERT INTO relations VALUES (?, ?, ?, ?)').run('001', 'claude', uuid, 1);
+  db.prepare('INSERT INTO relations (quest_id, agent, session_id, is_primary) VALUES (?, ?, ?, ?)').run('001', 'claude', uuid, 1);
   assert.deepEqual({ ...db.prepare('SELECT count(*) AS n FROM relations').get() }, { n: 3 });
 });
 
@@ -148,16 +153,19 @@ test('session relations expand each quest one level and stop', t => {
   call(Command.Link, `${q} --agent claude --session ${uuid}`);
   call(Command.Link, `${other} --agent claude --session ${uuid}`);
   const listed = call(Command.Relations, '');
-  assert.deepEqual(listed.quests, [q, other].sort().map(id => ({
+  assert.deepEqual(listed.quests.map((quest: { agents: Group[] }) => ({ ...quest, agents: quest.agents.map(ids) })),
+    [q, other].sort().map(id => ({
     quest_id: id, title: id === q ? 'first' : 'second', is_primary: true,
     agents: [{ agent: 'claude', primary: uuid, related: [] },
       { agent: 'hermes', primary: 'runtime-a', related: [] }],
   })));
-  // Sessions are plain IDs: no quest list inside an agent group, at any depth.
+  // A session has no quest list inside an agent group, at any depth.
   for (const quest of listed.quests) {
     for (const group of quest.agents) {
       assert.deepEqual(Object.keys(group).sort(), ['agent', 'primary', 'related']);
-      for (const id of [group.primary, ...group.related]) assert.equal(typeof id, 'string');
+      for (const item of [group.primary, ...group.related]) {
+        assert.deepEqual(Object.keys(item).sort().filter(key => key !== 'note'), ['cwd', 'resume', 'session_id']);
+      }
     }
   }
   // The other direction also stops: a quest lists sessions, not their quests.
@@ -176,11 +184,61 @@ test('link --primary takes the primary and keeps the former one related', t => {
   call(Command.Link, `${q} --agent hermes --session runtime-b`);
   const promoted = call(Command.Link, `${q} --agent hermes --session runtime-b --primary`);
   assert.equal(promoted.changed, true);
-  assert.deepEqual(promoted.agents, [{ agent: 'hermes', primary: 'runtime-b', related: ['runtime-a'] }]);
+  assert.deepEqual(promoted.agents.map(ids), [{ agent: 'hermes', primary: 'runtime-b', related: ['runtime-a'] }]);
   assert.equal(call(Command.Link, `${q} --agent hermes --session runtime-b --primary`).changed, false);
   assert.ok(call(Command.Unlink, `${q} --primary`).error);
   // The model tools send the same option as the true/false field primary.
   const p = spawnSync(process.execPath, [CLI], { env, encoding: 'utf8', input: JSON.stringify({ command: Command.Link,
     input: { quest_id: q, primary: true }, current: { agent: 'hermes', session_id: 'runtime-a' } }) });
-  assert.equal(JSON.parse(p.stdout).agents[0].primary, 'runtime-a');
+  assert.equal(JSON.parse(p.stdout).agents[0].primary.session_id, 'runtime-a');
+});
+
+test('relations give a resume command for each Claude and Hermes session', t => {
+  const { call, quests: [q] } = fixture(t);
+  assert.ok(q);
+  const other = '70eba7ee-1dd7-48fb-969d-e68a263ed0a0';
+  const claude = (session_id: string, cwd?: string) => ({ agent: 'claude', session_id, ...(cwd === undefined ? {} : { cwd }) });
+  call(Command.Link, q, claude(uuid, "/home/a/it's here"));
+  call(Command.Link, q, claude(other));
+  call(Command.Link, q);
+  call(Command.Link, `${q} --agent hermes --session 'odd id'`);
+  // The folder applies only to the current session: an explicit target gets none.
+  call(Command.Link, `${q} --agent other --session s-1`, claude(uuid, '/home/a'));
+  // A link again without a folder keeps the folder; a link with a folder replaces it.
+  assert.equal(call(Command.Link, q, claude(uuid)).changed, false);
+  assert.equal(call(Command.Link, q, claude(other, '/srv/b')).changed, false);
+  assert.equal(call(Command.Link, q, claude(other, 'relative')).changed, false);
+  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents, [
+    { agent: 'claude', primary: { session_id: uuid, cwd: "/home/a/it's here",
+      resume: `cd '/home/a/it'"'"'s here' && claude --resume ${uuid}` },
+    related: [{ session_id: other, cwd: '/srv/b', resume: `cd /srv/b && claude --resume ${other}` }] },
+    { agent: 'hermes', primary: { session_id: 'runtime-a', cwd: null, resume: 'hermes --resume runtime-a' },
+      related: [{ session_id: 'odd id', cwd: null, resume: "hermes --resume 'odd id'" }] },
+    { agent: 'other', primary: { session_id: 's-1', cwd: null, resume: null }, related: [] },
+  ]);
+  call(Command.Unlink, q, claude(other));
+  call(Command.Link, q, claude(other));
+  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents[0].related, [{ session_id: other, cwd: null,
+    resume: `claude --resume ${other}`,
+    note: 'The folder of this session is unknown. Run this command in the project folder of the session.' }]);
+});
+
+test('a database from before the cwd column gets the column and keeps its links', t => {
+  const { call, path, quests: [q] } = fixture(t);
+  assert.ok(q);
+  mkdirSync(dirname(path), { recursive: true });
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE relations (quest_id TEXT NOT NULL, agent TEXT NOT NULL, session_id TEXT NOT NULL,
+    is_primary INTEGER CHECK (is_primary IS NULL OR is_primary = 1), PRIMARY KEY (quest_id, agent, session_id))`);
+  old.prepare('INSERT INTO relations VALUES (?, ?, ?, ?)').run(q, 'claude', uuid, 1);
+  old.close();
+  assert.deepEqual(call(Command.Relations, `--quest ${q}`).agents[0].primary,
+    { session_id: uuid, cwd: null, resume: `claude --resume ${uuid}`,
+      note: 'The folder of this session is unknown. Run this command in the project folder of the session.' });
+  call(Command.Link, q, { agent: 'claude', session_id: uuid, cwd: '/srv/a' });
+  assert.equal(call(Command.Relations, `--quest ${q}`).agents[0].primary.resume, `cd /srv/a && claude --resume ${uuid}`);
+  const db = new DatabaseSync(path, { readOnly: true });
+  assert.deepEqual((db.prepare('PRAGMA table_info(relations)').all() as { name: string }[]).map(column => column.name),
+    ['quest_id', 'agent', 'session_id', 'is_primary', 'cwd']);
+  db.close();
 });

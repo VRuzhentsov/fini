@@ -61,11 +61,12 @@ class SessionCommandsTests(unittest.TestCase):
                 self.assertNotIn("error", result)
                 self.assertEqual(result["session_id"], sid)
         self.assertEqual(self.call("relations")["quests"][0]["quest_id"], self.quest)
-        self.assertEqual(self.call("link", f"{self.quest} --primary", "resumed")["agents"][0]["primary"], "resumed")
+        self.assertEqual(self.call("link", f"{self.quest} --primary", "resumed")["agents"][0]["primary"],
+                         {"session_id": "resumed", "cwd": None, "resume": "hermes --resume resumed"})
         self.call("unlink", self.quest, "resumed")
         group = self.call("relations", f"--quest {self.quest}")["agents"][0]
         self.assertIsNone(group["primary"])
-        self.assertEqual(group["related"], ["delegated-child", "runtime-a"])
+        self.assertEqual([item["session_id"] for item in group["related"]], ["delegated-child", "runtime-a"])
         with patch.dict(os.environ, {"HERMES_HOME": str(self.home / "profile-b")}):
             self.assertEqual(len(self.call("relations")["quests"]), 1)
         self.assertEqual(self.call("link", f"{self.quest} --agent other --session ' Exact 001 '", None)["session_id"], " Exact 001 ")

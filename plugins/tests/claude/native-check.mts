@@ -43,15 +43,17 @@ try {
   const second = native(`/fini-agent:link ${quest}`), other = second.result.session_id;
   assert.notEqual(other, sid); assert.equal(second.body.session_id, other);
   const listed = native(`/fini-agent:relations --quest ${quest}`).body;
-  assert.deepEqual(listed.agents, [{ agent: 'claude', primary: sid, related: [other] }]);
+  // The mod gives the project root of the session, so the resume command starts in that folder.
+  const item = (id: string) => ({ session_id: id, cwd: work, resume: `cd ${work} && claude --resume ${id}` });
+  assert.deepEqual(listed.agents, [{ agent: 'claude', primary: item(sid), related: [item(other)] }]);
   assert.equal(native('/fini-agent:relations', sid).body.quests.length, 1);
-  assert.equal(native(`/fini-agent:link ${quest} --primary`, other).body.agents[0].primary, other);
+  assert.equal(native(`/fini-agent:link ${quest} --primary`, other).body.agents[0].primary.session_id, other);
   assert.equal(native(`/fini-agent:unlink ${quest}`, other).body.changed, true);
   native('/fini-agent:link missing-quest', sid, true);
   native(`/fini-agent:link ${quest} --agent hermes`, sid, true);
   assert.equal(native(`/fini-agent:link ${quest} --agent hermes --session explicit-native`, sid).body.agent, 'hermes');
   assert.equal(native('/fini-agent:relations --agent hermes --session explicit-native').body.quests.length, 1);
   assert.equal(existsSync(join(home, 'hermes', 'plugin-data')), false);
-  console.log(JSON.stringify({ verified: 'mod command.run answers for native /fini-agent:* commands, display-only output, ZIP install copy with node:sqlite and no npm packages, runtime IDs, resume, primary, unlink, both relation directions, CLI failure and invalid options',
+  console.log(JSON.stringify({ verified: 'mod command.run answers for native /fini-agent:* commands, display-only output, ZIP install copy with node:sqlite and no npm packages, runtime IDs, session folder and resume command, resume, primary, unlink, both relation directions, CLI failure and invalid options',
     version: command('claude', ['--version'], env, work).trim(), invocations, model_turns: 0, api_ms: 0, cost_usd: 0 }));
 } finally { rmSync(home, { recursive: true, force: true }); }

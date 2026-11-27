@@ -21,11 +21,17 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { quest_id: QUEST }, additionalProperties: false } },
 ];
 
+// The project root of the session, where `claude --resume` finds it. A shell `cd` does not move it.
+// If the runtime cannot give it, the request has no cwd.
+async function folder($) {
+  try { return { cwd: await $.session.root() }; } catch { return {}; }
+}
+
 // `args` is command text (raw_args) or tool fields (input).
 async function core($, command, args) {
   try {
     const request = { command, [typeof args === 'string' ? 'raw_args' : 'input']: args,
-      current: { agent: 'claude', session_id: await $.session.id() } };
+      current: { agent: 'claude', session_id: await $.session.id(), ...await folder($) } };
     const child = await $.process.run(['node', '--disable-warning=ExperimentalWarning', `${$.plugin.root}/shared/cli.mts`],
       { stdin: JSON.stringify(request), timeoutMs: 20_000 });
     return JSON.parse(child.stdout);

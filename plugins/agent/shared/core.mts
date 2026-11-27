@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { SqliteRelationsRepository } from './store.mts';
-import type { RelationsRepository, Session } from './store.mts';
+import type { Relation, RelationsRepository, Session } from './store.mts';
 
 export const MAX_BYTES = 1024 * 1024;
 export const Command = {
@@ -13,6 +13,7 @@ export const Command = {
 // From this date the context also tells the model to suggest a quest for a session without one.
 export const SUGGEST_QUEST_FROM = '2026-12-01';
 const TOP_QUESTS = 5;
+const FOLDER_UNKNOWN = 'The folder of this session is unknown. Run this command in the project folder of the session.';
 type CommandName = typeof Command[keyof typeof Command];
 
 export function object(value: unknown): value is Record<string, unknown> {
@@ -22,11 +23,26 @@ export function errorResult(error: unknown): { error: string } {
   return { error: error instanceof Error ? error.message : String(error) };
 }
 
+// A shell word: plain text stays as it is, other text goes in single quotes, as Python shlex.quote does.
+export function shellWord(value: string): string {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+// The command that the user runs to continue a session. The core makes it, so that the model does not.
+export function resumeCommand({ agent, session_id, cwd }: Relation): string | null {
+  if (agent === 'hermes') return `hermes --resume ${shellWord(session_id)}`;
+  if (agent !== 'claude') return null;
+  const command = `claude --resume ${shellWord(session_id)}`;
+  return cwd === null ? command : `cd ${shellWord(cwd)} && ${command}`;
+}
+
 // One codec owns command syntax and literal identifier checks for both agents.
 export class RelationCommand {
   command: CommandName;
   quest?: string;
   session?: Session;
+  // The folder of the current session. An explicit target has none.
+  cwd: string | null = null;
   primary: boolean;
 
   static identifier(value: unknown): string {
@@ -118,6 +134,13 @@ export class RelationCommand {
       this.quest = RelationCommand.identifier(positional[0]);
     }
     if ((agent !== undefined) !== (session !== undefined)) throw new Error('Supply --agent and --session together.');
+    if (agent === undefined && object(current) && 'cwd' in current) {
+      // A folder that is not an absolute path, or has control characters, is not an error:
+      // the command continues with no cwd.
+      const { cwd, ...rest } = current;
+      if (typeof cwd === 'string' && isAbsolute(cwd) && !/[\p{Cc}\p{Cs}]/u.test(cwd)) this.cwd = cwd;
+      current = rest;
+    }
     this.session = RelationCommand.session(agent === undefined ? current : { agent, session_id: session });
   }
 
@@ -131,7 +154,7 @@ export class RelationCommand {
     const quest = this.quest!;
     let changed: boolean | undefined;
     if (this.command === Command.Link) {
-      changed = repository.link(quest, this.session!);
+      changed = repository.link(quest, this.session!, this.cwd);
       if (this.primary) {
         // The former primary stays linked as related.
         const before = repository.sessions(quest).find(row => row.agent === this.session!.agent && row.is_primary);
@@ -145,10 +168,13 @@ export class RelationCommand {
   }
 
   static agents(repository: RelationsRepository, quest: string) {
-    const groups = new Map<string, { agent: string; primary: string | null; related: string[] }>();
+    type Item = { session_id: string; cwd: string | null; resume: string | null; note?: string };
+    const groups = new Map<string, { agent: string; primary: Item | null; related: Item[] }>();
     for (const row of repository.sessions(quest)) {
       const group = groups.get(row.agent) ?? { agent: row.agent, primary: null, related: [] };
-      if (row.is_primary) group.primary = row.session_id; else group.related.push(row.session_id);
+      const item: Item = { session_id: row.session_id, cwd: row.cwd, resume: resumeCommand(row),
+        ...(row.agent === 'claude' && row.cwd === null ? { note: FOLDER_UNKNOWN } : {}) };
+      if (row.is_primary) group.primary = item; else group.related.push(item);
       groups.set(row.agent, group);
     }
     return [...groups.values()];

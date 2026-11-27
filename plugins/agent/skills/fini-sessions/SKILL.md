@@ -1,6 +1,6 @@
 ---
 name: fini-sessions
-description: "Use when the user searches for, finds, or asks to look up a Fini quest, including a named quest used for another task. Check the searching user session and link it to the exact quest only if it has no quest links. Also use for explicit session-link requests and earlier quest sessions."
+description: "Use when the user searches for, finds, or asks to look up a Fini quest, including a named quest used for another task. Check the searching user session and link it to the exact quest only if it has no quest links. Also use when the user asks to continue or resume a quest, for explicit session-link requests and for earlier quest sessions."
 ---
 
 # Fini Sessions — Quest and Agent Session Links
@@ -16,6 +16,8 @@ In Claude Code the model calls the tools as `mcp__fini-agent__fini_link` and so 
 | `fini_link` | `quest_id`; optional `primary`; optional `agent` + `session_id` together | The quest with the sessions of each agent, and `changed` |
 | `fini_unlink` | `quest_id`; optional `agent` + `session_id` together | The same |
 | `fini_relations` | optional `quest_id` | Without it: the quests of this session, with titles and the sessions of all agents. With it: the sessions of that quest |
+
+Each session in a result has `session_id`, `cwd` (its folder, or null), `resume` (the command that continues it, or null) and, when the folder is unknown, a `note`.
 
 The user has the same operations as commands: `/fini-agent:link <quest-id> [--primary] [--agent NAME --session ID]`, `/fini-agent:unlink` and `/fini-agent:relations [--quest ID]`.
 
@@ -41,6 +43,17 @@ Apply these steps when the user searches for or asks to find a quest, including 
 5. If the session has zero quest links, call `fini_link` with the found `quest_id`, without asking again. Omit `primary`; the plugin applies its normal first-link rule.
 6. Call `fini_relations` without `quest_id` again. Verify that the searching user session is linked to the exact quest before reporting success.
 7. If the tools are unavailable, fail, or give an unclear result, report the link check as blocked. Keep the fetched quest context and make no further link changes. If the read-back fails, report the link as unverified rather than successful.
+
+## Continue a quest
+
+Apply these steps when the user asks to continue or resume a quest.
+
+1. Find the exact quest as "Quest search" steps 1 and 2 say.
+2. Call `fini_relations` with its `quest_id`.
+3. Show the primary session of the current agent (`claude` in Claude Code, `hermes` in Hermes) and its `resume` line as the result gives it, with no change. Also show its `note` if it has one. If that agent has no primary, show the `resume` lines of its related sessions. Give the sessions of other agents in one short line.
+4. Do not write a `resume` line yourself, and do not run it. The user runs it in a terminal.
+5. If the quest has no sessions, tell the user.
+6. This is not a quest search: do not link the current session for this request.
 
 ## Searching user session
 
