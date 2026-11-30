@@ -20,7 +20,7 @@ plugins/
       cli.mts            # one JSON request on stdin, one result on stdout
       transport.mts      # bounded JSON input and output
   tests/                 # shared core, Hermes and native Claude checks
-  package.json           # development tools only
+  package.json           # typecheck tools only, no scripts
 ```
 
 The plugin is named `fini-agent` in both agents, so its commands are `/fini-agent:*` and its skill is
@@ -84,12 +84,16 @@ session queries return `quests`. Each result has `db_path`. A handled failure re
 From `plugins/`, with `TMPDIR` set to a scratch directory:
 
 ```bash
-npm ci
-npm run check               # typecheck, shared core tests, Hermes tests
-npm run test:claude:native  # real Claude Code with a dead model endpoint
+npm ci                      # TypeScript and Node types, one time
+npx tsc --noEmit            # typecheck
+node --disable-warning=ExperimentalWarning --test tests/shared/*.test.mts  # shared core tests
+hermes --run-module unittest discover -s tests/hermes -v                   # Hermes tests
+node tests/claude/native-check.mts  # real Claude Code with a dead model endpoint
 claude plugin validate agent
 ```
 
+- `package.json` has no scripts. It gives only the TypeScript and Node types for the typecheck;
+  the repository root has an older TypeScript that does not know the `erasableSyntaxOnly` option.
 - Tests use real Fini CLI records in disposable homes and isolated plugin databases.
 - The Hermes tests use the installed Hermes `PluginContext`, `PluginManager` and tool registry.
 - The native Claude check loads the `agent/` folder as a ZIP copy, as an install does. It runs the
