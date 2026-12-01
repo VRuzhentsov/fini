@@ -11,6 +11,8 @@ items and does not treat them as decided.
 
 ## 1. Decisions that this plan uses
 
+- Items marked 'auto' were decided by Claude on the owner's request, not by
+  the owner; the owner may change them.
 - ADR 0014 D1-D16, with the user decisions of 2026-11-25:
   - `fini.db` stays for the data of the device (settings, pairs, channels,
     mappings, reminders, snoozes, focus history). This replaces the ADR's
@@ -1145,7 +1147,7 @@ soft deletes and restores (ADR "Test strategy").
     `SpaceSyncStatus.last_synced_at`, `:123`), the newest `last_synced_at`
     of the active mappings of the pair (`record_synced`,
     `repositories/space-mapping.repository.rs:155`); and the field of the
-    other sync version (A20, open question Q20).
+    other sync version (A20, auto).
   - Removed in this step: `pending_count`, `entries`, `last_acked_at`,
     `SyncQueueEntry` (`:133-142`), `SYNC_QUEUE_ENTRY_LIMIT` (`:156-157`),
     and the body of `queue_summary` (`:1579-1634`: the outbox query, the
@@ -1157,7 +1159,7 @@ soft deletes and restores (ADR "Test strategy").
     comparison, A23). A pair whose peer sent no vector since the app
     started is not synced. `SpaceSyncService` keeps the last vector of each
     peer and space in memory, in `Sessions` next to
-    `incoming_space_sync_ends` (`:200-209`); name: Q31.
+    `incoming_space_sync_ends` (`:200-209`); name: A31 (auto).
   - `Event::SyncQueueChanged` (`models/event.rs:40-42`; today published
     only at `:1288`) is published when a peer's vector is kept and after
     each local commit of an active space, so the frontend reads the summary
@@ -1262,7 +1264,7 @@ CLI (`services/cli.service.rs`):
 - The subcommands that need a session are removed: `SyncCommand::Tick`
   (`:1618`), `DeviceCommand::AddMode`, `Pair`, `Discovery`, `Presence`,
   `Updates` (`:1465-1513`). `SyncCommand::Mappings` reads and `Status` stay.
-  The exact list is A15 (Q15).
+  The exact list is A15 (auto).
 - `write_change` (`:770-790`): remove `OutboxRepository::record_change`.
 - Checklist subcommands (`:148-165`, handlers `:949-1030`) are removed (D8).
 
@@ -1420,15 +1422,15 @@ imports after the drop.
 | A12 | Decided by the owner: `EDIT_SETTLE` (2 s) and `COMPARE_INTERVAL` (30 s) in `SpaceSyncService`; `UPDATES_COMPARE_INTERVAL` (1 s) and the `SpaceDocDataSource` port method `compare_update_files` (steps 6 and 7) | — |
 | A13 | Decided by the owner: a snapshot of a space at app start, and in the 1 s compare when the space has 500 or more update files (y-indexeddb `PREFERRED_TRIM_SIZE = 500`, `>=`); the `SpaceDocDataSource` port method `export_snapshot_file` (steps 4 and 7) | — |
 | A14 | Decided by the owner: the sync queue shows only a status, "Everything synced" or "Changes waiting", and the last sync time; no list of entries; `SyncQueueSummary` keeps `peer_device_id`, `synced`, `last_synced_at` and the A20 field; `pending_count`, `entries`, `last_acked_at`, `SyncQueueEntry` and `SYNC_QUEUE_ENTRY_LIMIT` go with their frontend parts (steps 6 and 8) | — |
-| A15 | The final list of removed CLI subcommands. Open: Q15 | Removal of user-visible commands |
-| A18 | Where the "Recently deleted" and field history screens are, and their texts. Open: Q18 | UI choice |
-| A19 | The new names of the touched functions, types, commands, store actions and the module that break the naming rules (table below: 132 renames, 16 of them decided by the owner, 116 to approve), and the folder name of the step 2 migration. Open: Q19 | Step 1: touched code uses the rules |
-| A20 | The new field of `SyncQueueSummary` for "the paired device uses another sync version" (pattern: the snake_case fields of `SyncQueueSummary`, `services/space-sync.service.rs:148-154`), and the name of the record in the channel services and of the `ChannelService` method that answers for one peer (`problem()` answers for the whole channel, `services/channel.service.rs:193`). Open: Q20 | The yellow status has one case today: changes that wait |
-| A21 | The two lines of the yellow case in `SyncQueueSection.vue` (pattern: the title and the small line of the existing yellow case, "N changes waiting" / "Sending now", `:68-76`; content from ADR "Migration" step 3 and the next steps of `unsupported_schema_guidance_for`, `services/update-recovery.service.rs:57-77`). The next step depends on the install channel, which only the backend knows (`detect_install_channel`, `:26`): whether the field of A20 carries the next-step text. Open: Q21 | UI text |
+| A15 | Decided: auto (Claude, not the owner) — remove the CLI subcommands that need a session: `device add-mode`, `device discovery`, `device presence`, all `device pair …`, `device updates consume-space-mapping`, `device debug status`, `sync tick`, `sync mappings update`, `sync mappings apply-remote`, `sync mappings resolve-custom`; keep `device identity`, `device paired list`, `save`, `update-last-seen`, `unpair`, `sync mappings list`, `sync status` (step 7; `services/cli.service.rs:1465-1513`, `:1577`, `:1618`) | — |
+| A18 | Decided: auto (Claude, not the owner) — "Recently deleted" is an item after the spaces in the space list, with the text "Quests here are deleted after 30 days."; field history is a "History" action in `QuestEditor.vue`, with "Restore" on each earlier value, written with `update` (steps 5 and 8) | — |
+| A19 | Decided: auto (Claude, not the owner) — the renames in the table below as they stand (the rows marked "owner" are owner decisions), and the step 2 migration folder `00000000000031_local_links` | — |
+| A20 | Decided: auto (Claude, not the owner) — `SyncQueueSummary.other_version: Option<String>`, the next-step text, `None` when the versions match; the channel services record `other_version_peers`, read with `ChannelService::has_other_version(peer)` (step 6) | — |
+| A21 | The two lines of the yellow case in `SyncQueueSection.vue` (pattern: the title and the small line of the existing yellow case, "N changes waiting" / "Sending now", `:68-76`; content from ADR "Migration" step 3 and the next steps of `unsupported_schema_guidance_for`, `services/update-recovery.service.rs:57-77`). The next step depends on the install channel, which only the backend knows (`detect_install_channel`, `:26`): whether the field of A20 carries the next-step text. Decided: auto (Claude, not the owner) — the title "<peer> cannot sync: it uses a different version of Fini"; the small line is the `other_version` text of A20 (step 6) | — |
 | A22 | Not needed: the data migration runs in order with the SQL migrations, so there is no stop before a marker, no constant of its version and no second `DbPool` method (step 4) | — |
-| A23 | The names of the `SpaceRepository` methods that give SpaceSync and the backup service bytes and plain values in place of Loro types: the version vector of a space, the comparison with a peer's version vector, the updates that a peer does not have, the import of a peer's updates, the snapshot bytes of a space for a backup, and the import of a backup snapshot (steps 4 and 6; verbs of step 1: `export`, `import`, `compare`); and the names of the cached reads of the port `SpaceDocDataSource`: the quests and day marks of a space, and one quest by id (A5; verbs of step 1: `list`, `get`). Open: Q23 | New methods; no service sees a Loro type (owner decision) |
-| A24 | The names of the private row types for the old `quests` and `quest_occurrences` tables, and of the reader functions that move from `services/backup.service.rs:810-830` into the file of the data migration (A9), which the import of an old backup archive also uses (step 4). Open: Q24 | The models lose their Diesel derives where this pull request touches them (step 1, `code-design.md` rule) |
-| A31 | The name of the in-memory record in `SpaceSyncService` of the last version vector that each peer sent for each space, which `queue_summary` reads for `synced` (A14, step 6). Open: Q31 | New field; A14 needs it |
+| A23 | The names of the `SpaceRepository` methods that give SpaceSync and the backup service bytes and plain values in place of Loro types: the version vector of a space, the comparison with a peer's version vector, the updates that a peer does not have, the import of a peer's updates, the snapshot bytes of a space for a backup, and the import of a backup snapshot (steps 4 and 6; verbs of step 1: `export`, `import`, `compare`); and the names of the cached reads of the port `SpaceDocDataSource`: the quests and day marks of a space, and one quest by id (A5; verbs of step 1: `list`, `get`). Decided: auto (Claude, not the owner) — `SpaceRepository`: `version_vector`, `compare_version_vector`, `export_updates`, `import_updates`, `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads: `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)` (steps 4 and 6) | — |
+| A24 | Decided: auto (Claude, not the owner) — private row types `QuestRow` and `QuestOccurrenceRow`; reader functions `list_old_spaces`, `list_old_quests`, `list_old_occurrences` in `services/db/space-docs-import.rs` (step 4) | — |
+| A31 | Decided: auto (Claude, not the owner) — `peer_version_vectors: HashMap<(String, String), Vec<u8>>` in `Sessions` of `SpaceSyncService` (step 6) | — |
 
 A19, the names to rename (owner list already applied: `keep_in_step`,
 `follow_quest_events`, `get_for_quest`, `upsert_for_quest`, `delete_for_quest`,
@@ -1581,49 +1583,4 @@ sentence names (step 1).
 
 ## 13. Open questions
 
-Each question has a proposal. None is decided.
-
-- Q15 (A15, step 7). Remove these CLI subcommands, which need a session:
-  `device add-mode`, `device discovery`, `device presence`, all
-  `device pair …`, `device updates consume-space-mapping`,
-  `device debug status`, `sync tick`, `sync mappings update`,
-  `sync mappings apply-remote`, `sync mappings resolve-custom`? Keep
-  `device identity`, `device paired list`, `save`, `update-last-seen`,
-  `unpair`, `sync mappings list`, `sync status`. Source:
-  `services/cli.service.rs:1465-1513`, `:1577`, `:1618`; user decision "the CLI
-  does not sync".
-- Q18 (A18, steps 5 and 8). "Recently deleted" as an item after the spaces
-  in the space list, with the text "Quests here are deleted after 30
-  days."; field history as a "History" action in `QuestEditor.vue`, with
-  "Restore" on each earlier value (written with `update`)? Source: the
-  30 days of the purge (step 5); field history as a new edit (step 5, D6).
-- Q19 (A19). Approve the proposed renames in the A19 table as they stand,
-  and the step 2 migration folder `00000000000031_local_links`? Source:
-  the naming rules of step 1; the folder form of
-  `00000000000030_quest_rank_key`.
-- Q20 (A20, step 6). `SyncQueueSummary.other_version: Option<String>`, the
-  next-step text, `None` when the versions match; the channel services
-  record `other_version_peers`, read with
-  `ChannelService::has_other_version(peer)`? Source: the snake_case fields
-  of `SyncQueueSummary` (`services/space-sync.service.rs:148-154`); the
-  `is_`/`has_` predicate rule of step 1.
-- Q21 (A21, step 6). The title "<peer> cannot sync: it uses a different
-  version of Fini", and the small line is the text of Q20? Source: the
-  title and small line of the yellow case (`SyncQueueSection.vue:68-76`);
-  ADR "Migration" step 3; `unsupported_schema_guidance_for`
-  (`services/update-recovery.service.rs:57-77`).
-- Q23 (A23, steps 4 and 6). `SpaceRepository`: `version_vector`,
-  `compare_version_vector`, `export_updates`, `import_updates`,
-  `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads:
-  `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)`?
-  Source: Loro `oplog_vv`, `export(ExportMode::updates)`,
-  `ExportMode::Snapshot`, `import`; the verbs of step 1.
-- Q24 (A24, step 4). Private row types `QuestRow` and `QuestOccurrenceRow`;
-  reader functions `list_old_spaces`, `list_old_quests`,
-  `list_old_occurrences` in `services/db/space-docs-import.rs`? Source:
-  `load_backup_spaces`, `load_backup_quests`, `load_backup_occurrences`
-  (`services/backup.service.rs:810-830`); the `list` verb of step 1.
-- Q31 (A31, step 6). The record of the last version vector of each peer
-  and space: `peer_version_vectors: HashMap<(String, String), Vec<u8>>` in
-  `Sessions`? Source: the `incoming_…` maps of `Sessions`
-  (`services/space-sync.service.rs:200-209`).
+None.
