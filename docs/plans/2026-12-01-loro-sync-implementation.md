@@ -1,13 +1,55 @@
 # Plan: ADR 0014 on the existing Fini code
 
 Base: Fini `main` at `cd8fe8f`. Paths are from `src-tauri/src/` unless they
-start with `src/`, `docs/`, `specs/` or `migrations/`. Loro calls are the ones
-in the spike (`~/.cache/agents/fini-crdt-spike/src/main.rs`) and the Loro docs
-copied in `~/.cache/agents/fini-crdt-spike/notes/`.
+start with `src/`, `docs/`, `specs/` or `migrations/`. The spike references
+below point to the original experiment at
+`~/.cache/agents/fini-crdt-spike/`; they are not files in this repository.
+See "Before implementation" for their verification status and public sources.
 
 Every new name, file, number or UI choice that has no existing equivalent is
 in "Needs approval" as `A1`, `A2`, and so on. The text below refers to those
 items and does not treat them as decided.
+
+## Before implementation
+
+This is a plan, not an implementation. The context read at `179f98f` found
+only documentation changes from the base. The code still uses SQLite and
+`fini/sync/6`. The later owner decisions in section 1 replace the older
+ADR text where they differ. Items marked `auto` remain agent choices,
+not owner decisions.
+
+The owner requested this preparation on 2026-12-01. It changes the plan
+only; it does not start the eight implementation steps.
+
+- Naming: A19 and step 6 distinguish the Bluetooth connection method from
+  its session wrapper. The endpoint method also serves paired-device
+  identification with `PEER_ALPN`; its callers must keep that behavior.
+- CLI imports: step 7 uses the quest events of step 3 for reminders and
+  sync, not a UI reload alone. Its exit checks cover these effects.
+- Evidence still required before implementation: recover the original spike
+  source, lockfile, notes and results, or repeat its correctness experiments.
+  The referenced cache was absent on the preparation host. The ADR's
+  measurements are historical results, not results verified by this work.
+  Record the source revision, resolved Loro version, toolchain, commands and
+  real results in this plan. Keep an unavailable result marked unverified.
+  Verify two independent migrations of the same rows, concurrent day marks,
+  description-child conflicts, update-file restart, frontier diff and field
+  history. Use the existing build-image toolchains; compilation is not
+  evidence of phone behavior.
+
+Public sources for that verification:
+- [Loro persistence](https://loro.dev/docs/tutorial/persistence): snapshot
+  and update files. A snapshot excludes imports waiting for dependencies;
+  keep their update bytes until durable storage can recover them.
+- [Loro sync](https://loro.dev/docs/tutorial/sync): version vectors, missing
+  updates and import status.
+- [Loro peer ids](https://loro.dev/docs/concepts/peerid_management): a new
+  random id for each document instance.
+- [Loro Rust API](https://docs.rs/loro/): verify the methods against the
+  resolved dependency, including `diff`, checkout and mergeable containers.
+
+The missing experiment evidence remains an open start condition. This
+preparation does not approve new product choices or change ADR-0014.
 
 ## 1. Decisions that this plan uses
 
@@ -495,7 +537,7 @@ with the cutover in this pull request; there is no `fini/sync/6` change.
 - `QuestRestored { quests }` (step 5): the restore command, and an import
   that clears `deleted_at`.
 - `QuestPurged { quest_id }` (step 5): the purge.
-The comments say "on this device or by a peer".
+The comments say "on this device, including a CLI import, or by a peer".
 
 The payloads go to the UI (owner decision: the UI gets only the changed
 quests). `QuestCreated`, `QuestUpdated` and `QuestRestored` carry every row
@@ -522,7 +564,7 @@ subscribers use the quest id of the rows.
   event has several reminders, each scheduled) and iOS EventKit
   (`EKEvent.alarms`: each alarm fires): it schedules every reminder row of
   the quest on this device, after any quest change, restore or import from
-  a peer. One path for local and peer changes.
+  a peer or the CLI. One path for local, CLI and peer changes.
   - The target is found as today (`:315-320`): the quest when it is active
     with a date, or the armed day of a repeating quest (`armed_day`, `:86`).
   - With a target: `update_due_reminder` makes the due reminder if the quest
@@ -542,8 +584,9 @@ subscribers use the quest id of the rows.
 
 `services/space-sync.service.rs`, `on_event` (`:393-416`; new name
 `receive_event`, A19): it wakes on
-`QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` in place of
-`QuestChanged` and `QuestDeleted`. The frontend reads
+`QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and
+`QuestPurged` in place of `QuestChanged` and `QuestDeleted`. Step 7 adds
+the space-change event for CLI space edits. The frontend reads
 the quest events from step 8 on (`src/stores/device.store.ts:145-157` gets
 the five types).
 
@@ -1094,14 +1137,16 @@ soft deletes and restores (ADR "Test strategy").
     before and after, the quest events of step 3: `QuestCreated` for a new
     quest, `QuestDeleted` with its reminders
     (`ReminderRepository::list(quest_id)`) when the import set `deleted_at`,
-    `QuestRestored` when it cleared `deleted_at`, `QuestUpdated` for the
-    other changes. SpaceSync publishes them; the repository publishes
-    nothing (`docs/db.md` rule 7).
+    `QuestRestored` when it cleared `deleted_at`, `QuestPurged` when it
+    removed the quest key, and `QuestUpdated` for the other changes.
+    Step 7 uses these same rules for CLI imports. SpaceSync publishes them;
+    the repository publishes nothing (`docs/db.md` rule 7).
   - `SpaceDataChanged` (a full read again of the space in the UI) by the
     kind of change, with no number (owner decision, A28): after a backup
     import (`services/backup.service.rs:417`, step 4) and after the first
     import of a space from a peer (this device had no edit of that space
-    before the import). Every other import publishes only the quest events.
+    before the import). Every later peer import publishes only the quest
+    events. Step 7 covers CLI imports and local space-list changes.
     Today `tick` publishes it for any applied change
     (`services/space-sync.service.rs:1290-1291`); this stops.
   - Frames of a space that is not active are ignored.
@@ -1162,8 +1207,8 @@ soft deletes and restores (ADR "Test strategy").
     `incoming_space_sync_ends` (`:200-209`); name: A31 (auto).
   - `Event::SyncQueueChanged` (`models/event.rs:40-42`; today published
     only at `:1288`) is published when a peer's vector is kept and after
-    each local commit of an active space, so the frontend reads the summary
-    again (`src/stores/space-sync.store.ts:335-338`).
+    each local commit or CLI import that changes an active space. The
+    frontend reads the summary again (`src/stores/space-sync.store.ts:335-338`).
   - The frontend parts go in step 8.
 - A paired device on another sync version (ADR "Migration" step 3: devices
   on the two versions do not connect). Owner decisions: it ships in this pull
@@ -1200,6 +1245,13 @@ soft deletes and restores (ADR "Test strategy").
     does nothing. Both devices connect to each other (Network at once;
     Bluetooth after `ANSWER_FIRST_WAIT`, `docs/architecture/communication.md:253-261`),
     so each device finds the mismatch as a dialer.
+    Inspect the typed error before its conversion to `String`: Network's
+    `connect_link` (`services/network-channel.service.rs:249-252`) and
+    Bluetooth's endpoint `connect_session` (renamed `connect`, A19;
+    `services/bluetooth-channel/endpoint.rs:206-210`). Record the mismatch
+    there for the paired peer, only for a `SYNC_ALPN` attempt. Keep the
+    existing string result for callers; do not parse its text or mark a
+    pairing/identify failure as a sync-version mismatch.
   - The smallest change:
     1. The channel service records the peer of the mismatch, next to the
        wait it records after a failure (`network-channel.service.rs:536`;
@@ -1223,11 +1275,23 @@ soft deletes and restores (ADR "Test strategy").
     "Update required" start blocker (`StartupRecovery`, `lib.rs:94-129`;
     `src/App.vue:37-43`) does not change.
 - The names of this file that this step changes: A19.
+- Bluetooth names (A19): the private wrapper `connect_for_session`
+  (`services/bluetooth-channel.service.rs:996`) becomes `connect_session`.
+  First rename the existing endpoint `connect_session(peer_id, address,
+  alpn)` (`services/bluetooth-channel/endpoint.rs:180`) to `connect`, as
+  `NetworkChannelService::connect` (`services/network-channel.service.rs:224`).
+  It opens a link for either ALPN; the wrapper manages only sync attempts.
+  Update the wrapper call and `DeviceService::identify_paired_device`
+  (`services/device.service.rs:427`) together. Keep the existing timeout,
+  channel-off cancellation, pinned-key check and `PEER_ALPN` identify path.
+  These are methods of the same type; Rust cannot overload their names.
 - Docs: `docs/architecture/communication.md` ("SpaceSync", "Spaces that a
   pair syncs", "Close codes"), `docs/glossary.md` `PeerFrame` (`:222-224`).
 
 Tests: an empty version vector gets the full state; equal vectors send
-nothing; a space that is not active is ignored; an end reaches the peer at
+nothing; the Bluetooth wrapper and endpoint have distinct names and both
+the sync and paired-device identify paths compile and keep their behavior;
+a space that is not active is ignored; an end reaches the peer at
 the next session start and a later start wins; an import publishes one
 quest event of step 3 for each changed quest and none for an unchanged
 quest; the first import of a space from a peer publishes one
@@ -1279,8 +1343,24 @@ no modification time):
   app only) and calls the `SpaceDocDataSource` port method
   `compare_update_files`, which `LoroSpaceDocDataSource` implements (owner
   decision, A12).
-- A new name: `import_batch` of the new files, then the existing
-  `Event::SpaceDataChanged`, and the UI reads again as today.
+- A new name: `import_batch` of the new files, then rebuild the cache and
+  return the changed quests before and after the import, as in step 6.
+  The task in `lib.rs` publishes the quest events of step 3 after the
+  update bytes are durable; the data source publishes nothing.
+  - Use the same event rules as peer imports: created, updated, deleted,
+    restored and purged. Read the reminder cancellation data before it is
+    removed. The event rows include the repeating quest's open and closed
+    days (A29).
+  - The reminder subscriber schedules or cancels through step 3. SpaceSync
+    hears the same events, waits `EDIT_SETTLE` and compares mapped spaces.
+    It also publishes `SyncQueueChanged` after a changed active space, so a
+    peer's previously equal vector no longer shows green (step 6).
+  - A quest-only CLI import does not publish `SpaceDataChanged`. The quest
+    events update its UI rows without a full read (step 8). A CLI change to
+    the space list or a space name publishes `SpaceDataChanged`; SpaceSync
+    also hears that event to compare mapped spaces and update queue status.
+  - The same file list, or imported bytes with no state change, publishes
+    no change event. A filename change alone does not mean a quest changed.
 - In the same compare, a space with 500 or more update files gets a
   snapshot with `export_snapshot_file` (step 4, A13).
 - No modification times, no signal file, no `notify` crate, no OS file
@@ -1291,7 +1371,15 @@ no modification time):
 Tests: `services/cli/tests.rs`: two CLI runs at the same time write two
 update files with two different peer ids and no wait, and a fresh load has
 both edits; a new update file is imported by the running app at the next 1 s
-check, and the same list of names imports nothing.
+check. With the app running, a CLI create or due-date edit schedules each
+reminder; a completion or soft delete cancels the existing notifications
+and snoozes, also when the CLI changed local reminder rows before the app
+read the file; restore schedules them again. A CLI edit makes the mapped
+pair's queue unsynced and reaches a connected peer through the app, while
+the CLI starts no network service. Repeating rows update from one quest
+event without a full read. A CLI space-name change wakes comparison and
+updates the UI. The same file list, or a duplicate update with no state
+change, publishes no change event and schedules no duplicate notification.
 `specs/e2e/feature-plane-cli.spec.ts` stops reading `outbox_event_count`
 (ADR "Test strategy").
 
@@ -1530,7 +1618,8 @@ sentence names (step 1).
 | | `merge_local_space_into_remote_id` (`:535`) | `move_space` | `merge` not in the list; preposition |
 | | `apply_sync_event` and its helpers (`:172-506`), `cleanup_old_tombstones` (`:278`) | removed (step 6) | — |
 | `services/network-channel.service.rs` | `exchange_with` (`:562`) | `connect_session` | preposition; `exchange` not in the list |
-| `services/bluetooth-channel.service.rs` | `connect_for_session` (`:996`) | `connect_session` | preposition |
+| `services/bluetooth-channel.service.rs` | `connect_for_session` (`:996`) | `connect_session` | preposition; first rename the endpoint method below (step 6) |
+| `services/bluetooth-channel/endpoint.rs` | `connect_session` (`:180`) | `connect` | opens a link for either ALPN, as `NetworkChannelService::connect`; update the wrapper and paired-device identify caller (step 6) |
 | `services/cli.service.rs` | `device_id` (`:690`) | removed (step 7) | — |
 | | `write_change` (`:770`) | `update_quest_change` | `write` outside a repository |
 | | `refresh_cli_reminder` (`:795`) | `update_reminders` | `refresh` |
@@ -1583,4 +1672,14 @@ sentence names (step 1).
 
 ## 13. Open questions
 
-None.
+No product decision is reopened by this preparation. The experiment
+evidence in "Before implementation" remains unverified and blocks the
+start of implementation until it is recovered or repeated.
+
+Before step 7, prove how notification cancellation data survives a CLI
+completion that removes reminder rows before the app imports its update.
+The current CLI updates reminder rows without native notification delivery
+(`services/cli.service.rs:795-808`, `:1235-1237`). Reading those rows after
+the import is not sufficient if they are already gone. Record the verified
+write/read order here; the notification and snooze checks in step 7 must
+pass. This is not permission to add an outbox or a new service.
