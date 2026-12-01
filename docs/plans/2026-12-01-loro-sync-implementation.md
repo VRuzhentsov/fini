@@ -7,8 +7,8 @@ below point to the original experiment at
 See "Before implementation" for their verification status and public sources.
 
 Every new name, file, number or UI choice that has no existing equivalent is
-in "Needs approval" as `A1`, `A2`, and so on. The text below refers to those
-items and does not treat them as decided.
+in the approval ledger as `A1`, `A2`, and so on. The ledger separates owner
+decisions, earlier agent choices and new proposals that need an answer.
 
 ## Before implementation
 
@@ -26,16 +26,13 @@ only; it does not start the eight implementation steps.
   identification with `PEER_ALPN`; its callers must keep that behavior.
 - CLI imports: step 7 uses the quest events of step 3 for reminders and
   sync, not a UI reload alone. Its exit checks cover these effects.
-- Evidence still required before implementation: recover the original spike
-  source, lockfile, notes and results, or repeat its correctness experiments.
-  The referenced cache was absent on the preparation host. The ADR's
-  measurements are historical results, not results verified by this work.
-  Record the source revision, resolved Loro version, toolchain, commands and
-  real results in this plan. Keep an unavailable result marked unverified.
-  Verify two independent migrations of the same rows, concurrent day marks,
-  description-child conflicts, update-file restart, frontier diff and field
-  history. Use the existing build-image toolchains; compilation is not
-  evidence of phone behavior.
+- The old spike cache was absent on the preparation host. Its recovery is
+  optional: it is not an input file for the implementation. The ADR's
+  measurements remain historical results, not results verified by this work.
+  Step 4 starts with the library checks below on the resolved dependency.
+  Record the dependency, toolchain, commands and real results in the pull
+  request. A failed check stops step 4, not the documentation work or steps
+  1 to 3. No time or memory estimate in the ADR is a pass threshold.
 
 Public sources for that verification:
 - [Loro persistence](https://loro.dev/docs/tutorial/persistence): snapshot
@@ -48,8 +45,8 @@ Public sources for that verification:
 - [Loro Rust API](https://docs.rs/loro/): verify the methods against the
   resolved dependency, including `diff`, checkout and mergeable containers.
 
-The missing experiment evidence remains an open start condition. This
-preparation does not approve new product choices or change ADR-0014.
+The checks in the steps below are acceptance criteria, not claims that
+they have run. This preparation changes no product decision or ADR.
 
 ## 1. Decisions that this plan uses
 
@@ -78,7 +75,9 @@ preparation does not approve new product choices or change ADR-0014.
     runs (ADR "Migration", last table row). This replaces ADR D10 ("one id
     for the app and one for the CLI, made once") and the lock of D11 ("a CLI
     write gets an exclusive operating-system file lock ... waits for it");
-    the CLI writes with no wait. The ADR "Test strategy" lines "two CLI
+    ordinary Loro update-file writes do not wait for another writer's file
+    lock. SQLite writes and startup migrations still use SQLite's existing
+    transaction and busy-timeout rules. The ADR "Test strategy" lines "two CLI
     writes at the same time write one after the other" and "a stopped
     process releases the lock" do not apply.
   - Approved: the `loro` dependency.
@@ -144,9 +143,13 @@ preparation does not approve new product choices or change ADR-0014.
 
 ## 2. Steps of the pull request
 
-Each step is one commit. Each step builds and passes its unit tests. The
-multi-device e2e specs pass again from step 6 on, because steps 4 and 5
-change the storage under `fini/sync/6`.
+Each step is one commit. Follow the repository's `dev` process: compile
+and manually verify each step, then update and run tests in Stabilize.
+The test cases below define the acceptance criteria for that phase.
+During the implementation, change test code only to compile a changed
+signature; keep changed expectations for Stabilize. Steps 4 and 5 change
+the storage under `fini/sync/6`, so intermediate multi-device failures
+are expected. The final pull request must pass all the checks below.
 
 | Step | Content |
 |---|---|
@@ -160,8 +163,15 @@ change the storage under `fini/sync/6`.
 | 8 | Frontend |
 
 Exit check of the pull request: `make pr-gate-be-unit`,
-`make pr-gate-fe-unit`, `make pr-gate-e2e`, `npm run lint`, the Windows and
-Android builds in their Podman images, and on the PC and the phone:
+`make pr-gate-fe-unit`, `make pr-gate-e2e`, `npm run lint`, `npm run build`
+and `make android-build`. Run the standard Rust checks of
+`.github/workflows/ci.yml:134-135` in its Linux build image:
+`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` and
+`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features cli-plane,ui-plane,desktop-updater -- -D warnings`.
+The Windows app build is CI's `desktop-bundle-windows` job on its native
+runner (`docs/ci.md`, `docs/container.md`), not a Windows Podman image.
+A cross-compile check is not a Windows
+app build or a runtime check. On the PC and the phone:
 - offline edits on both devices merge;
 - a delete on one and an edit on the other give a quest in "Recently
   deleted" with the edit;
@@ -476,7 +486,12 @@ so without this a reminder for a quest made after step 4 fails.
   The other keys stay: `channels` to `paired_devices` and `channel_kinds`
   (`00000000000023_channels/up.sql:30-31`), `peer_control_outbox` to
   `paired_devices` (`00000000000026_peer_control_outbox/up.sql:11`) until
-  step 6 removes the table.
+  step 6 removes its runtime use. The next-release migration drops that
+  table (section 11).
+- In this step, remove the `schema.rs` `joinable!` declarations for the
+  three keys removed above (`:188`, `:191`, `:194`). Keep their table
+  declarations and unrelated joins. Do not leave a declared SQL link after
+  its key is gone.
 - Its `down.sql` is the one of Fini's existing irreversible migrations: a
   comment that says that it is not reversible and why, and `SELECT 1;`
   (`migrations/00000000000029_reminder_moment_computed/down.sql:1-3`;
@@ -527,14 +542,17 @@ with the cutover in this pull request; there is no `fini/sync/6` change.
 
 `models/event.rs` (`:56-66`): `QuestChanged` is a singular noun with
 `Changed`, so it goes (owner decision). The events of one quest:
-- `QuestCreated { quests }`: `create_quest` (`commands/quest.commands.rs:48`)
+- Proposed amendment A32 adds an explicit id to the three row payloads
+  below. A29 approved their rows, not this later amendment; get the owner's
+  answer before implementing it.
+- `QuestCreated { quest_id, quests }`: `create_quest` (`commands/quest.commands.rs:48`)
   and an import that adds a quest.
-- `QuestUpdated { quests }`: `complete_quest_for_notification` (`:100`),
+- `QuestUpdated { quest_id, quests }`: `complete_quest_for_notification` (`:100`),
   `move_quest` (`:170`), `write_change` (`:238`) and an import that changes
   a quest.
 - `QuestDeleted { quest_id, reminders }`: as today (`:214`), and an import
   that sets `deleted_at`.
-- `QuestRestored { quests }` (step 5): the restore command, and an import
+- `QuestRestored { quest_id, quests }` (step 5): the restore command, and an import
   that clears `deleted_at`.
 - `QuestPurged { quest_id }` (step 5): the purge.
 The comments say "on this device, including a CLI import, or by a peer".
@@ -552,13 +570,17 @@ carry the quest id. The existing `forward_events_to_ui` (`lib.rs:213-226`) sends
 as the Tauri event `fini-event`, with the `type` tag in kebab-case
 (`models/event.rs:12`): `quest-created`, `quest-updated`, `quest-deleted`,
 `quest-restored`, `quest-purged`; `quest_id` is `questId` as in
-`QuestDeleted` today (`:62-63`). `receive_events` and the other Rust
-subscribers use the quest id of the rows.
+`QuestDeleted` today (`:62-63`). Under proposed A32, `quests` may be empty
+(a hidden quest or a repeating quest with no displayed day). Subscribers
+use the explicit `quest_id`; an empty list removes its previous UI rows
+and still identifies the quest for reminder cancellation. Never take the
+id from `quests[0]`.
 
 `services/reminder.service.rs`:
 - `follow_quest_events` (`:269-307`) → `receive_events` (owner list). It
   calls `schedule_reminders` for `QuestCreated`, `QuestUpdated` and
-  `QuestRestored`, and cancels as today for `QuestDeleted` (`:288-299`).
+  `QuestRestored`, and cancels for `QuestDeleted` (`:288-299`) and
+  `QuestPurged` by quest id.
 - `keep_in_step` (`:314-325`) → `schedule_reminders` (owner list). Owner
   decision, as Google Calendar on Android (`CalendarContract.Reminders`: an
   event has several reminders, each scheduled) and iOS EventKit
@@ -574,13 +596,49 @@ subscribers use the quest id of the rows.
     still to come, schedule it with `notification::schedule_reminder` and
     store the id with `set_scheduled_notification_id`, the steps of
     `create_with_notifications` (`:196-206`).
-  - With no target: remove the reminders with their notifications, as today
-    (`:323`, `delete_for_quest_with_notifications` `:173-184`).
+  - With no target: first distinguish a soft-deleted key from an absent or
+    completed quest through the data source. For a soft-deleted quest,
+    cancel notifications and snoozes but keep its reminder rows (step 5).
+    Otherwise remove the reminders with their notifications, as today
+    (`:323`, `delete_for_quest_with_notifications` `:173-184`). An empty
+    display-row payload is not proof that the stored quest is absent.
   - Today only the first row is scheduled again (`reconcile_with_notifications`
     `:130-147`, through `find_due_reminder`,
     `repositories/reminder.repository.rs:29-36`); this stops.
   - Its other caller: `services/notification.service.rs:230`.
 - The other names of this file that the renames of step 2 change: A19.
+
+CLI cancellation uses the notification state that already owns the timers,
+not a reminder row that another process may have removed:
+- `notification::SchedulerState` (`services/notification.service.rs:31-37`)
+  remains keyed by reminder id. Each value keeps `(quest_id, timer handle)`
+  instead of the handle alone. This is in-memory scheduling metadata, not
+  a new store or service. Every timer insertion, including snooze and
+  snooze rearm (`:234-235`, `:512-517`, `:610-611`), records the quest id.
+  Abort a previous timer before replacing an entry with the same reminder
+  id; inserting a handle alone does not stop its old task.
+- `cancel_quest_notifications` (old `cancel_for_quest_notifications`, A19)
+  takes the union of the quest's current reminder ids and its timer ids.
+  Remove matching handles under the scheduler lock, then abort them and
+  cancel their snoozes outside the lock. Use the existing cancellation
+  functions. The reminder row's stored notification id still cancels the
+  mobile alarm. The phone has no CLI, so this cross-process case is desktop.
+- `schedule_reminders` cancels those old timers before reading the current
+  target and scheduling its current rows. The delete handler does the same
+  by quest id as well as using its captured reminder payload. Purge and
+  completion with no target use that cancellation too. A removed row
+  is therefore not a lost cancellation handle. A soft delete still keeps
+  its rows. In the app, completion cancels before removing rows. A CLI may
+  already have removed them; the timer metadata covers that case.
+- Desktop timer delivery reads current durable quest data and the current
+  reminder row before `show_now`, not just the app cache from the last
+  poll. A missing, closed or deleted target, or a changed reminder moment,
+  shows nothing. The same check applies to snoozes. This covers a CLI
+  completion after scheduling but before the next 1 s poll. A change after
+  this last read can still race with delivery; the plan promises no
+  cross-process transaction across Loro, SQLite and the desktop notifier.
+  Startup and snooze rearm read through the repositories, so a CLI edit made while
+  the app was closed cannot rearm a removed or inactive target.
 
 `services/space-sync.service.rs`, `on_event` (`:393-416`; new name
 `receive_event`, A19): it wakes on
@@ -592,7 +650,10 @@ the five types).
 
 Tests (ADR "Test strategy", "Reminder tests"): `receive_events` calls
 `schedule_reminders` for each of the three events and cancels for
-`QuestDeleted`; for a quest with two or more reminder rows,
+`QuestDeleted` and `QuestPurged`; a removed CLI reminder still cancels its
+timer and snooze; replacing a timer aborts its old task; a CLI completion
+discovered immediately before desktop delivery suppresses that delivery;
+for a quest with two or more reminder rows,
 `schedule_reminders` schedules a notification for each row whose moment is
 still to come and none for a row in the past, and a second call leaves one
 notification for each row (the old one is cancelled first); a completed
@@ -601,16 +662,33 @@ with its `type` (`quest-created` …) and its `quests` or `questId`; the
 event of a repeating quest carries its open day and each closed day, the
 same rows that `get_quests` gives for that quest; the existing
 tests of `reminder.service.rs` and `quest.commands.rs` pass with the new
-events.
+events. Under A32, each of the three row events also serializes `questId`
+and an empty `quests` list still reaches the correct backend subscriber.
 
 ## 6. Step 4 - Space docs
 
-Dependency: `loro = "1"` in `Cargo.toml`.
+Dependency: `loro = "1"` in `Cargo.toml`; commit the resolved `Cargo.lock`.
+Before changing persistence, use that version and the existing build-image
+Rust toolchains to compile and exercise the APIs this step needs. Read the
+versioned Rust API, not a local note's line number. Verify independent
+migration of equal rows, mergeable quest/day maps, description-child
+conflicts, unchanged writes, reverse-order update import, restart after
+snapshot export, frontier diff and history checkout. Use temporary data
+only. History must include a value that lost a concurrent conflict, also
+after a full snapshot and restart; earlier visible states alone do not
+prove D6. The existing correctness cases below define the expected results;
+record real command output in the pull request. Stop and resolve a library
+mismatch before changing app data. Recovery of the old spike is optional.
 
 Files (ADR "Data model", "Files"): `<data dir>/spaces/<space-id>/snapshot.bin`
 and `<data dir>/spaces/<space-id>/updates/<peer-id>-<n>.bin`. `<data dir>` is
-the folder of `fini.db`: `app_data_dir` for the app (`services/db.service.rs:146`),
-the parent of `db_default_path` for the CLI (`services/cli.service.rs:650-658`).
+the parent of the resolved database path in both app and CLI, including
+`FINI_DB_PATH` (`services/db.service.rs:287-300`,
+`services/cli.service.rs:650-658`). Without an override, the app uses
+`app_data_dir`. Each independent database needs its own parent directory:
+update `temp_db_path` (`services/db.service.rs:304-310`) and its callers
+and cleanup so each test owns one folder with its database and space files.
+Distinct database filenames in one shared temporary folder are not enough.
 The ADR file name still works with a random peer id for each start:
 `<peer-id>` is `LoroDoc::peer_id()` of the doc that wrote the file, so two
 processes never write to the same name, and `<n>` counts the files of that
@@ -619,14 +697,31 @@ peer id from 1. One process has a different peer id in each space doc.
 Loading and writing, as the Loro docs show (`notes/persistence.mdx:20-35`):
 - Open: for each space folder, `LoroDoc::new()`, `import` of the snapshot,
   `import_batch` of the update files (spike `main.rs:746`). The doc keeps
-  the random peer id that `LoroDoc::new()` gave it.
-- Write: read `oplog_vv()`, change the doc, `commit()`, then
-  `export(ExportMode::updates(&vv_before))` (spike `main.rs:267`) and write the
-  bytes to a new update file under a temporary name, then rename it (D11).
-  An error goes back to the caller.
+  the random peer id that `LoroDoc::new()` gave it. A reader can overlap
+  app compaction: read snapshot bytes, list and read the complete update
+  files, then read the snapshot again. If it changed or a listed file went
+  away, retry from the snapshot. This also covers a snapshot replaced
+  before the first update listing; a filename comparison alone does not.
+- Write: within one in-process critical section for the space, read
+  `oplog_vv()`, change the doc, `commit()`, then
+  `export(ExportMode::updates(&vv_before))` (spike `main.rs:267`). Write the
+  bytes under a temporary name in the same folder, flush to disk with
+  `File::sync_all` and rename it into place (D11). Flush the parent directory
+  where required for durable rename. Publish no event and give no successful
+  result before durable persistence. On failure, return the error and
+  reload the doc and cache from durable files before the next operation;
+  an in-memory commit alone is not a saved edit. This does not lock a CLI
+  process or reuse its peer id. The same coordination covers imports,
+  cache publication and snapshot export; a clone is not an independent doc.
 - Snapshot (only the app, D11): `export(ExportMode::Snapshot)` (D7: no
-  shallow snapshot) to `snapshot.bin`, then remove the update files that were
-  imported before the export. It is the `SpaceDocDataSource` port method
+  shallow snapshot) to a temporary file in the space folder, `sync_all` it and
+  atomically replace `snapshot.bin`. Keep the old snapshot on failure.
+  Only then remove the exact update files whose operations are integrated
+  into that snapshot. Keep files created after the captured list. If any
+  received operations still wait for dependencies, keep the update files;
+  a normal snapshot excludes those operations (Loro persistence docs).
+  On platforms that require a directory flush for durable rename, flush
+  it before deleting updates. It is the `SpaceDocDataSource` port method
   `export_snapshot_file` (owner decision, A13). When it runs: for each
   space at app start in `lib.rs` setup, and in the 1 s compare of step 7
   when the space has 500 or more update files (`>= 500`; y-indexeddb
@@ -692,6 +787,10 @@ dependency injection, `NewsLocalDataSource`).
 - #207's `Repository` trait (`repositories/mod.rs:26-31`, `fn new(conn)`)
   is removed (owner decision), with its `use` lines in the repository
   files and their callers.
+- Replace the binding trait requirements in `docs/code-style.md:101-103`
+  and `docs/architecture/code-design.md:56-61` with the approved composition
+  and data-source rules. Removing only the lint reference would leave the
+  old architecture required by those documents.
 - `docs/db.md` changes in this step: "The parts" (`:6-31`) describes the
   pool, the two data sources and their adapters, and the constructor of
   each repository; the section "The Repository trait" (`:33-61`) goes; rules
@@ -807,10 +906,20 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
 - `set_focus` `:719` and `record_focus_history` keep `focus_history` in
   SQLite (D13).
 - Move between spaces (D2): the move of quests between spaces (old
-  `move_quests_between_spaces`) does a soft delete in the old doc and a
-  create with the same id in the new doc. The quest id does not change, so
+  `move_quests_between_spaces`) creates the quest and copies all its day
+  marks to the destination durably before soft-deleting the source copy.
+  The quest id does not change, so
   its reminder and `focus_history` rows stay; no old key fired on a move
   (today the move only sets `quests.space_id`).
+  Ordinary id-based reads prefer the live destination to the deleted
+  source. Purging that source copy or deleting its space must not delete
+  device rows while any copy of that id remains. A doc import compares
+  the id's effective state across the loaded spaces for events; an old
+  source tombstone cannot cancel a live destination's reminders or remove
+  its UI rows. Multiple live copies after simultaneous moves, source
+  restoration or a stop between writes still need a selection rule: A34
+  proposes one. Do not select by map iteration order or assume that Loro
+  merges independent space docs into one quest.
 - Removed (D8, R4): `sync_upsert_quest` `:1165`, `sync_upsert_occurrence`
   `:1182`, `emit_missing_sync_events` `:1189`, `sync_merge_occurrence_checklist`
   `:1226`, `sync_merge_quest_checklist` `:1268`, the checklist item methods
@@ -821,6 +930,12 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
 stays as the local list of spaces and their `item_order` (user decision: the
 order is local). The name is in the space doc `meta` (D14). No new table.
 - `list` `:19`: rows and order from the table, names from `meta`.
+- A retained local row with an absent space folder is the interrupted
+  delete described in step 5, not a new empty doc. During that space read,
+  finish stopping its mappings and removing its local row in one SQLite
+  transaction; remaining quest-owned rows use the existing lazy cleanup.
+  Return no space for it. Other I/O errors are errors, not deletion. There
+  is no new scan or repair task.
 - `create` `:27`: the row and `meta`.
 - `update` `:35`: `name` to `meta`, `item_order` to the row.
 - `delete` `:47`: step 5.
@@ -887,14 +1002,23 @@ Import of the old tables (ADR "Migration" step 2):
   constant and the `DbPool` method of A22 are not needed. `docs/db.md:111-113`
   ("The migrations run once, before the pool is shared") stays true.
   It replaces `emit_missing_sync_events` (`lib.rs:461-464`).
+- App and CLI can open the same old database together. Obtain SQLite write
+  access with the existing `IMMEDIATE` transaction pattern
+  (`services/db.service.rs:74-99`) before checking pending versions and
+  running the migration source. Check again under that access: only a
+  process that still finds migration 32 pending can reset `spaces/`.
+  Keep this access through the durable file writes and migration-version
+  commit. A waiting process then sees it as applied and does not reset
+  the now-live docs. This is startup coordination, not a CLI peer-id lock.
 - The data folder: `run` gets the path of `fini.db` (`DbPool::open`,
   `:32`); `<data dir>` is its folder (step 4, "Files").
 - A stop during the run: Diesel records the version only after `run`
   returns (`MigrationHarness::run_migration` "should call `Migration::run`
   internally" and then record the version, docs.rs `diesel_migrations`
   2.3.1), so the migration stays pending and runs again at the next start.
-  While the migration is pending, nothing has used `<data dir>/spaces/`
-  (the repositories are made after `DbPool::open`, above). So `run` starts
+  While this process holds startup write access and still finds the
+  migration pending, no current-version process has opened repositories
+  for that database. So `run` starts
   by removing `<data dir>/spaces/` if it exists, then writes all space docs
   again from the old tables (owner decision, A8). A stop leaves the
   migration pending, and the next start does the same again. The run reads
@@ -903,7 +1027,10 @@ Import of the old tables (ADR "Migration" step 2):
 - The write: each quest and day mark as in the conversion above; the
   description gets each `<!--k=…-->` token removed (format of
   `models/checklist.rs` `serialize` `:58`) and keeps `- [ ]` and `- [x]`
-  lines (D8); then `export(ExportMode::Snapshot)` for each space. It
+  lines (D8); then `export(ExportMode::Snapshot)` for each space. Publish
+  and flush every snapshot durably before returning success: SQLite must
+  not commit the migration version while a snapshot is only in memory or
+  buffered for a later write. It
   writes with Loro directly, in its own code that does not change later,
   and does not use `LoroSpaceDocDataSource` (owner decision; Django tells
   data migrations to use the historical model from `apps.get_model()`, not
@@ -936,9 +1063,29 @@ Backup (`services/backup.service.rs`):
   `BACKUP_DB_NAME` (`:24-25`), and the manifest `version`
   (`BackupManifest.version`, `:34`) is raised by one, so that the import
   tells a new archive from an old one.
-- Import (`apply_import` `:417`): a new archive: a `SpaceRepository` method
-  imports the bytes of each snapshot into its space doc with Loro `import`
-  (D14; name: A23). An old archive: the reader of the old tables.
+- Import (`apply_import` `:417`): read new-archive snapshots into isolated
+  docs through the repository boundary (A23). Preserve the existing space
+  mappings and each `local` or `backup` conflict choice
+  (`backup.service.rs:428-495`), including CLI `--force` (`:530-562`).
+  Write selected values through the current repositories as new edits
+  (D14). Do not merge an archive directly into a live doc: merging an older
+  snapshot cannot express the user's choice to use its older field value,
+  and its space id can differ from the selected destination.
+  An old archive uses the historical SQL reader, then the same mapping,
+  conflict and current-write path.
+- Route manifest validation (`:726-733`), extraction (`:760-807`),
+  inspection, counts and preflight (`:355-409`) by archive version:
+  version 3 uses its two historical entries; version 4 uses the manifest,
+  archive SQLite file and exactly the selected snapshot entries declared
+  by the manifest. Reject missing, duplicate, undeclared and unsafe paths.
+  Keep old-archive schema normalization on the extracted archive connection
+  (`migrate_backup_schema`, `:656`); never open it through `DbPool::open`
+  or run the destructive space-docs migration on it.
+- Export only the selected spaces. Read quest data and counts from their
+  current docs, not the retained old SQL quest rows. Build the archive
+  SQLite file for the selected local data; do not copy the whole live
+  database and its stale quest tables. Keep manifest counts consistent
+  with the snapshot contents.
 - Remove the checklist activity parts (`:693-708`, `:832-853`).
 
 Removed: `models/checklist_activity.rs`; `models/checklist.rs` keeps `parse`,
@@ -967,7 +1114,14 @@ tables are unchanged (rows and schema); `list` gives the same rows
 as today's `all` for the default filter, and each condition of
 `QuestFilter` (space ids, status, deleted, text) narrows them; the repository tests in
 `quest.repository.rs` pass on a temporary data folder; backup round trip;
-old archive import.
+old archive import; a failed update-file write followed by another edit
+loses neither a saved edit nor the correct starting vector; a CLI load
+overlapping snapshot replacement/removal retries to a complete state;
+pending out-of-order imports survive snapshot, file cleanup and restart;
+simultaneous app/CLI first opens run the data migration once; independent
+test databases cannot delete each other's space files; old and new archive
+validation, selected-space export, mappings and each conflict choice work,
+including an explicit choice of an older backup value.
 
 ## 7. Step 5 - Soft delete, restore, purge, field history, space delete
 
@@ -1027,7 +1181,13 @@ old archive import.
   `QuestRepository` reads the history through `SpaceDocDataSource`, which
   gives each value as a `Quest` of that earlier version (read with the
   private `read_quest` of `LoroSpaceDocDataSource`, A4), so the command and
-  the frontend see no Loro type. Names: A6.
+  the frontend see no Loro type. Use an independent historical doc view,
+  not checkout of the live doc or its shared clone. Reading history must
+  change no live cache, vector or file. Include a concurrent losing value,
+  not just values that were once visible at the current tip. Prove this
+  in the early resolved-Loro check of step 4, including snapshot and
+  restart. If the library cannot give it, stop and resolve the design;
+  do not add a custom history store. Names: A6.
 - Names (owner decision, A6): `QuestRepository::restore`, `purge`,
   `list_history(quest_id, field)`, `delete_focus_history(quest_id)`; Tauri
   commands `quest_restore`, `quest_list_history`, and `quest_list`, which
@@ -1060,6 +1220,11 @@ Then, in one `write_transaction`:
 6. Remove the `spaces` row.
 A stop between item 2 and the transaction leaves device rows whose quests
 are not in Loro; they are removed by the lazy cleanup ("Data ownership").
+The next local space read also completes the stopped mappings and removes
+the retained space row, as specified in step 4. In items 1, 3 and 4 and
+the events below, keep the rows and timers of any quest id that still has
+a live copy in another space; publish its effective state, not a delete of
+that id merely because a source copy was removed.
 
 The space delete command (`commands/space.commands.rs:38-41`; name in A19)
 then publishes, in the pattern of the quest delete command
@@ -1084,7 +1249,10 @@ quest, `list` with `deleted: Only` gives only it, and `deleted: Include`
 gives it with the others; a restore of a quest with two
 or more reminder rows, made here or imported from a peer, schedules a
 notification again for each row whose moment is still to come; the purge removes the quest, its reminder rows,
-`focus_history` rows and day marks after 30 days, and not before; the field
+`focus_history` rows and day marks after 30 days, and not before; device
+rows stay if another copy of that quest id remains in any loaded space;
+move then purge of the old copy, and move then deletion of its old space,
+keep the destination, its day marks, reminders and focus history; the field
 history gives the earlier values, and an `update` with one of them is a new
 edit; a space delete removes the space folder, its quests, their reminder,
 snooze and `focus_history` rows, publishes `QuestDeleted` for each quest,
@@ -1125,6 +1293,8 @@ soft deletes and restores (ADR "Test strategy").
     quests come from `diff` of the doc frontiers before and after the import
     (Loro API, named in ADR D6; not in the spike, so check it in the `loro`
     1.x docs first).
+    Also report whether `meta` changed; quest pairs cannot represent a
+    name-only change. Interpret duplicate quest ids as in step 4 and A34.
 - The exchange, as Loro's sync example (`notes/sync.mdx:56-57`, `:84-100`):
   - At the start of a session and on each trigger, send the version vector of
     each space of `SpaceMappingRepository::active` (`repositories/space-mapping.repository.rs:24`).
@@ -1145,8 +1315,11 @@ soft deletes and restores (ADR "Test strategy").
     kind of change, with no number (owner decision, A28): after a backup
     import (`services/backup.service.rs:417`, step 4) and after the first
     import of a space from a peer (this device had no edit of that space
-    before the import). Every later peer import publishes only the quest
-    events. Step 7 covers CLI imports and local space-list changes.
+    before the import). A28 currently allows only quest events on every
+    later peer import. Proposed amendment A33 adds `SpaceDataChanged` when
+    `meta` changed, including a name-only import, but not for a later
+    quest-only import. Get the owner's answer before implementing this
+    exception. Step 7 covers CLI imports and local space-list changes.
     Today `tick` publishes it for any applied change
     (`services/space-sync.service.rs:1290-1291`); this stops.
   - Frames of a space that is not active are ignored.
@@ -1295,8 +1468,9 @@ a space that is not active is ignored; an end reaches the peer at
 the next session start and a later start wins; an import publishes one
 quest event of step 3 for each changed quest and none for an unchanged
 quest; the first import of a space from a peer publishes one
-`SpaceDataChanged`, a later import of that space publishes none, and a
-backup import publishes one; a completed or
+`SpaceDataChanged`, a later quest-only import publishes none, and a
+backup import publishes one; under A33, a later metadata-only import
+publishes one and updates names with Focus unmounted; a completed or
 soft-deleted quest from a peer
 cancels its notification (ADR "Test strategy", "Reminder tests"); a connect
 error with code 0x178 records the peer, and any other connect error records
@@ -1359,8 +1533,29 @@ no modification time):
     events update its UI rows without a full read (step 8). A CLI change to
     the space list or a space name publishes `SpaceDataChanged`; SpaceSync
     also hears that event to compare mapped spaces and update queue status.
-  - The same file list, or imported bytes with no state change, publishes
-    no change event. A filename change alone does not mean a quest changed.
+  - An unchanged file list, or imported bytes with no state change,
+    produces no quest event. The separate local-row comparison below still
+    runs. A filename change alone does not mean a quest changed.
+- In that same desktop task, compare the local space rows and reminder
+  rules with their previous values through `DbDataSource` and the existing
+  repositories. These CLI writes can change SQLite without creating an
+  update file (`services/cli.service.rs:1427-1451`); the file check alone
+  cannot detect them. Use values, not modification times: space ids/order,
+  and each reminder's id, quest id, kind, offset and absolute moment.
+  Exclude `scheduled_notification_id` and computed moments from the
+  comparison, so the app's own scheduling does not trigger a loop.
+  - New or removed space rows add or remove loaded docs before the quest
+    comparison. A CLI-created doc is already durable when its local row
+    appears (step 4's write order). Retry a failed read without advancing
+    the previous values. The `spaces` rows remain local, not synced data.
+  - Reminder-only changes call the same `schedule_reminders` for affected
+    quest ids, using the timer metadata of step 3 to cancel removed rows.
+    If a quest event in this pass already covers the id, let that event do
+    the work once. Local reminder changes do not mark a pair unsynced.
+  - A local space-list or order change publishes `SpaceDataChanged`. A name
+    change comes from the space doc import. Queue status still compares doc
+    vectors; a local order or reminder change cannot make it unsynced.
+  There is no new timer, table, queue, watcher or job in the reconciler.
 - In the same compare, a space with 500 or more update files gets a
   snapshot with `export_snapshot_file` (step 4, A13).
 - No modification times, no signal file, no `notify` crate, no OS file
@@ -1369,7 +1564,7 @@ no modification time):
 - The phone has no CLI and does not run this check.
 
 Tests: `services/cli/tests.rs`: two CLI runs at the same time write two
-update files with two different peer ids and no wait, and a fresh load has
+update files with two different peer ids and no shared peer-id lock, and a fresh load has
 both edits; a new update file is imported by the running app at the next 1 s
 check. With the app running, a CLI create or due-date edit schedules each
 reminder; a completion or soft delete cancels the existing notifications
@@ -1378,8 +1573,11 @@ read the file; restore schedules them again. A CLI edit makes the mapped
 pair's queue unsynced and reaches a connected peer through the app, while
 the CLI starts no network service. Repeating rows update from one quest
 event without a full read. A CLI space-name change wakes comparison and
-updates the UI. The same file list, or a duplicate update with no state
-change, publishes no change event and schedules no duplicate notification.
+updates the UI. CLI reminder create, update and delete are observed with no
+new Loro file, and a removed row's timer and snooze are cancelled. A local
+space create or delete updates the running app's loaded docs and list.
+With unchanged file and local-row values, or a duplicate update with no
+state change, no change event or duplicate notification is produced.
 `specs/e2e/feature-plane-cli.spec.ts` stops reading `outbox_event_count`
 (ADR "Test strategy").
 
@@ -1402,7 +1600,8 @@ change, publishes no change event and schedules no duplicate notification.
     (`src/stores/device.store.ts:335-340`). `quest-created`,
     `quest-updated`, `quest-restored`: replace all rows with that quest id
     by the rows of the event, in one step (one new array for the
-    `shallowRef`), owner decision A29; this replaces the one-row update of
+    `shallowRef`), owner decision A29. Under proposed A32, use its explicit
+    `questId` even when `quests` is empty. This replaces the one-row update of
     `applyLocalQuest` (`:279-287`), which also sets `activeQuest` (`:286`)
     from the open row. `quest-deleted`, `quest-purged`: remove all rows with
     that id.
@@ -1411,11 +1610,20 @@ change, publishes no change event and schedules no duplicate notification.
   - The store actions stop the full read after their own write
     (`:227`, `:240`, `:263`, `:269`, `:276`): the event of the write updates
     the list.
+  - After quest-event replacement or removal, call the existing Focus-only
+    read (`findFocus`, old `fetchActiveQuest`, `:208`): Focus selection
+    depends on all candidates and local focus history, not just the changed
+    row. Keep the explicit Focus read after `setFocus` (`:267`), which has
+    no quest event. This does not read the full quest list again.
   - `quests` (`:190`, `ref<Quest[]>`) becomes `shallowRef<Quest[]>` (Vue docs
     for large data). A change then gives a new array (for example
     `quests.value = quests.value.with(idx, quest)`), because a
     `shallowRef` does not see a change inside the array.
-  - The lists stay keyed by `quest.id` (`src/components/QuestsView/QuestList.vue:196`).
+  - The rows use the existing `questRowKey` (`src/stores/quest.ts:83`),
+    including the day for repeating quests. Use that key for Vue rows,
+    expansion and DOM refs where multiple days can appear; a quest id alone
+    cannot identify its several History rows. Backend mutations still use
+    the quest id and, when needed, the period key.
 - `src/components/ChecklistEditor.vue` edits the task lines of the text, with
   no item ids (D8). `src/utils/checklist.ts` counts without ids. Remove the
   ticks from `src/components/QuestsView/QuestListItem.vue`,
@@ -1438,14 +1646,22 @@ change, publishes no change event and schedules no duplicate notification.
   `src/stores/space-sync.store.ts`: the yellow case for a paired device on
   another sync version (step 6).
 - The screens for "Recently deleted" and the field history: A18.
-- The UI already reads again on `SpaceDataChanged`
-  (`src/stores/space-sync.store.ts:332-334`, `src/views/FocusView.vue:21`).
+- `src/stores/space.ts` subscribes to `space-data-changed` and runs its
+  existing `listSpaces`, independently of the current view. With A33 this
+  covers metadata-only imports too. Remove the full-list sync watcher
+  from `FocusView.vue:20-27` once the stores own those event subscriptions;
+  keep its separate mount and time-based behavior. Do not retain both
+  paths and read all quests twice.
 
 Tests: Jest tests of the changed stores and components: the quest store
 replaces all rows of one quest id with the rows of each quest event in one
 new array, removes them for `quest-deleted` and `quest-purged`, and keeps
 the rows of the other quests the same objects; a repeating quest that
-closes a day gets its new History row and its next open day from one event; `space-data-changed` reads all again; an
+closes a day gets its new History row and its next open day from one event;
+two closed days have distinct Vue keys, refs and expansion state; an empty
+row event removes that id's old rows; completing or deleting Focus selects
+the next candidate without a full quest read; `setFocus` still refreshes
+Focus; `space-data-changed` refreshes both stores with Focus unmounted; an
 action does not read all again after its write; `listQuests` sends the
 `ListQuestsInput` of each screen; `specs/e2e/ui/**` for the
 checklist, delete, restore and history; a multi-device spec: an edit on one
@@ -1472,8 +1688,8 @@ archive is still read, from the archive's own SQLite file (step 4).
 - `schema.rs` (the entries stay in this pull request): remove `checklist_activity` (`:56-66`), `sync_outbox`
   (`:128-142`), `sync_acks` (`:143-150`), `sync_seen` (`:151-157`),
   `tombstones` (`:158-166`), `peer_control_outbox` (`:175-185`), the
-  `joinable!` lines that point to a dropped table or to a key that step 2
-  removed (`:188`, `:190`, `:191`, `:194`, `:195`), and their names in
+  `joinable!` lines that point to a dropped table (`:190`, `:195`; step 2
+  already removed `:188`, `:191`, `:194`), and their names in
   `allow_tables_to_appear_in_same_query!` (`:197`). Keep `quests` (`:34-55`)
   and `quest_occurrences` (`:17-33`): the old-archive reader reads them from
   the archive's file and the import of step 4 reads them.
@@ -1488,6 +1704,11 @@ a second open has no pending migration; an old backup archive still
 imports after the drop.
 
 ## 12. Needs approval
+
+### Owner decisions already recorded
+
+These are not new approval requests. A32-A34 below are proposals from this
+preparation; they do not silently replace A28, A29 or D2.
 
 | # | Item | Why it is needed |
 |---|---|---|
@@ -1510,15 +1731,31 @@ imports after the drop.
 | A12 | Decided by the owner: `EDIT_SETTLE` (2 s) and `COMPARE_INTERVAL` (30 s) in `SpaceSyncService`; `UPDATES_COMPARE_INTERVAL` (1 s) and the `SpaceDocDataSource` port method `compare_update_files` (steps 6 and 7) | — |
 | A13 | Decided by the owner: a snapshot of a space at app start, and in the 1 s compare when the space has 500 or more update files (y-indexeddb `PREFERRED_TRIM_SIZE = 500`, `>=`); the `SpaceDocDataSource` port method `export_snapshot_file` (steps 4 and 7) | — |
 | A14 | Decided by the owner: the sync queue shows only a status, "Everything synced" or "Changes waiting", and the last sync time; no list of entries; `SyncQueueSummary` keeps `peer_device_id`, `synced`, `last_synced_at` and the A20 field; `pending_count`, `entries`, `last_acked_at`, `SyncQueueEntry` and `SYNC_QUEUE_ENTRY_LIMIT` go with their frontend parts (steps 6 and 8) | — |
+
+### Earlier agent choices, not owner approval
+
+The earlier `auto` choices stay visible as such. They are not new owner
+decisions. A19's rows marked "proposal" are additions from this preparation.
+
+| # | Item | Why it is needed |
+|---|---|---|
 | A15 | Decided: auto (Claude, not the owner) — remove the CLI subcommands that need a session: `device add-mode`, `device discovery`, `device presence`, all `device pair …`, `device updates consume-space-mapping`, `device debug status`, `sync tick`, `sync mappings update`, `sync mappings apply-remote`, `sync mappings resolve-custom`; keep `device identity`, `device paired list`, `save`, `update-last-seen`, `unpair`, `sync mappings list`, `sync status` (step 7; `services/cli.service.rs:1465-1513`, `:1577`, `:1618`) | — |
 | A18 | Decided: auto (Claude, not the owner) — "Recently deleted" is an item after the spaces in the space list, with the text "Quests here are deleted after 30 days."; field history is a "History" action in `QuestEditor.vue`, with "Restore" on each earlier value, written with `update` (steps 5 and 8) | — |
-| A19 | Decided: auto (Claude, not the owner) — the renames in the table below as they stand (the rows marked "owner" are owner decisions), and the step 2 migration folder `00000000000031_local_links` | — |
+| A19 | Earlier choice: auto (Claude, not the owner) — the original renames in the table below and the step 2 migration folder `00000000000031_local_links`. Rows marked "owner" are owner decisions; rows marked "proposal" are later additions, still awaiting an answer. | — |
 | A20 | Decided: auto (Claude, not the owner) — `SyncQueueSummary.other_version: Option<String>`, the next-step text, `None` when the versions match; the channel services record `other_version_peers`, read with `ChannelService::has_other_version(peer)` (step 6) | — |
 | A21 | The two lines of the yellow case in `SyncQueueSection.vue` (pattern: the title and the small line of the existing yellow case, "N changes waiting" / "Sending now", `:68-76`; content from ADR "Migration" step 3 and the next steps of `unsupported_schema_guidance_for`, `services/update-recovery.service.rs:57-77`). The next step depends on the install channel, which only the backend knows (`detect_install_channel`, `:26`): whether the field of A20 carries the next-step text. Decided: auto (Claude, not the owner) — the title "<peer> cannot sync: it uses a different version of Fini"; the small line is the `other_version` text of A20 (step 6) | — |
 | A22 | Not needed: the data migration runs in order with the SQL migrations, so there is no stop before a marker, no constant of its version and no second `DbPool` method (step 4) | — |
-| A23 | The names of the `SpaceRepository` methods that give SpaceSync and the backup service bytes and plain values in place of Loro types: the version vector of a space, the comparison with a peer's version vector, the updates that a peer does not have, the import of a peer's updates, the snapshot bytes of a space for a backup, and the import of a backup snapshot (steps 4 and 6; verbs of step 1: `export`, `import`, `compare`); and the names of the cached reads of the port `SpaceDocDataSource`: the quests and day marks of a space, and one quest by id (A5; verbs of step 1: `list`, `get`). Decided: auto (Claude, not the owner) — `SpaceRepository`: `version_vector`, `compare_version_vector`, `export_updates`, `import_updates`, `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads: `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)` (steps 4 and 6) | — |
+| A23 | Earlier choice: auto (Claude, not the owner) — `SpaceRepository`: `version_vector`, `compare_version_vector`, `export_updates`, `import_updates`, `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads: `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)`. The backup `import_snapshot` reads an isolated doc and writes values selected by the existing mappings and conflict choices; it does not merge an archive into a live doc (step 4). `get_quest` is an internal stored-key read, including deleted keys; public eligibility reads still exclude soft-deleted quests (step 5). | — |
 | A24 | Decided: auto (Claude, not the owner) — private row types `QuestRow` and `QuestOccurrenceRow`; reader functions `list_old_spaces`, `list_old_quests`, `list_old_occurrences` in `services/db/space-docs-import.rs` (step 4) | — |
 | A31 | Decided: auto (Claude, not the owner) — `peer_version_vectors: HashMap<(String, String), Vec<u8>>` in `Sessions` of `SpaceSyncService` (step 6) | — |
+
+### New proposals awaiting the owner's answer
+
+| # | Proposal | Example and tradeoff |
+|---|---|---|
+| A32 | Amend A29: `QuestCreated`, `QuestUpdated` and `QuestRestored` carry `{ quest_id, quests }`, with `questId` on the bridge. | A repeating quest can have no displayed day. `{ quests: [] }` cannot identify the old rows to remove or the reminders to cancel. The existing `QuestDeleted` payload already carries its id (`models/event.rs:62-63`). This repeats one id beside nonempty rows but keeps the approved per-quest event and needs no new command. Alternative: another removal event or a full list read; that adds a second path or loses the targeted update. |
+| A33 | Amend A28: also publish existing `SpaceDataChanged` after a later import that changes `meta`; keep later quest-only imports granular. | A peer renames a space without editing a quest. Quest events cannot notify the space store. Reusing the existing event is the smallest change and works with its existing full-read meaning (`space-sync.service.rs:1290-1291`). The cost is a list read for that metadata change. Alternative: a new `SpaceUpdated` event would avoid the full quest read but adds another event contract and name. |
+| A34 | For the same quest id in several loaded space docs, propose one read rule: prefer a live copy; among copies with the same live/deleted state, choose the bytewise-smallest `space_id`. Use it for id-based reads, UI rows, field history and event comparisons. Keep unselected copies and their values; do not merge fields across space docs or delete shared device rows while any copy remains. | Two offline devices move the same quest from A to B and C, or the app stops after writing B but before deleting A. Both live copies must produce a stable answer instead of map-order-dependent behavior. The proposed rule uses existing ids and adds no stored field, timer or service. It is an app rule, not a feature supplied by Loro: Loro orders conflicts inside a doc, while D2 puts these copies in separate docs. The choice is arbitrary, does not mean "latest move wins", and an unselected copy can become visible if the selected copy is later removed. Alternative: agree on shared move metadata across docs; that changes the approved data layout and needs a separate design before implementation. This proposal is not approved by D2. |
 
 A19, the names to rename (owner list already applied: `keep_in_step`,
 `follow_quest_events`, `get_for_quest`, `upsert_for_quest`, `delete_for_quest`,
@@ -1530,8 +1767,9 @@ closed list take a listed verb by meaning (owner decision): `tick` →
 `compare`, `run` → `start`, `check` → `compare` or an `is_`/`has_`
 predicate, `reconcile` → `schedule` or `update`, `reopen` → `update`,
 `handle` → `receive`. A name that already follows the rules stays. The
-table lists only the names that change. The new names are proposals that
-need a yes; the owner-list names are decided (marked "owner").
+table lists only the names that change. Owner-list names are marked
+"owner"; other unmarked names are the earlier A19 agent choices, not owner
+approval. New rows marked "proposal" still need an answer.
 
 The repository architecture of step 4 changes the constructor of every
 repository, so every repository method (its body uses a port, not
@@ -1586,6 +1824,9 @@ sentence names (step 1).
 | `services/reconciler.service.rs` | `run` (`:18`) | `start` | `run` → `start` |
 | | `active_quests_without_reminder` | `unscheduled_quests` (the local name at `:70`) | preposition |
 | `services/notification.service.rs` | — (`schedule_reminder` `:144`, `snooze_body` `:521` follow the rules) | — | — |
+| | `rearm_snoozed_reminders` (`:552`) | `schedule_snoozed_reminders` (proposal) | touched by step 3; `schedule` is the approved verb |
+| | `cancel_in_process` (`:631`) | `cancel_timer` (proposal) | touched scheduler values; no preposition |
+| | `cancel_snooze_with_conn` (`:642`) | `cancel_snooze` (proposal; keep the connection argument) | touched cancellation call; no preposition |
 | `commands/quest.commands.rs` | `get_quests` (`:29`) | `quest_list(input: ListQuestsInput)` (owner, A6) | Tauri form |
 | | `create_quest` (`:36`) | `quest_create` | Tauri form |
 | | `complete_quest_for_notification` (`:59`) | `complete_quest` | preposition |
@@ -1672,14 +1913,14 @@ sentence names (step 1).
 
 ## 13. Open questions
 
-No product decision is reopened by this preparation. The experiment
-evidence in "Before implementation" remains unverified and blocks the
-start of implementation until it is recovered or repeated.
+The missing historical spike is not a start dependency. Its correctness
+checks run at the start of step 4. CLI cancellation is specified in step 3
+and local-row discovery in step 7. Their acceptance checks remain to be
+executed during implementation; they are not open design questions.
 
-Before step 7, prove how notification cancellation data survives a CLI
-completion that removes reminder rows before the app imports its update.
-The current CLI updates reminder rows without native notification delivery
-(`services/cli.service.rs:795-808`, `:1235-1237`). Reading those rows after
-the import is not sufficient if they are already gone. Record the verified
-write/read order here; the notification and snooze checks in step 7 must
-pass. This is not permission to add an outbox or a new service.
+Before final approval, the owner must answer A32 (empty quest-row payload),
+A33 (metadata-only imports), A34 (several copies after a move), and the new
+A19 rename proposals. Do not report the plan as approved for implementation
+while these answers are absent. A32 affects step 3; A34 affects step 4;
+A33 affects step 6. The early library checks are runtime evidence gates,
+not replacements for those design answers.
