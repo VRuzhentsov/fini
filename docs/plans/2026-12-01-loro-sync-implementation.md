@@ -57,6 +57,11 @@ Other proposals remain proposals; this preparation does not change an ADR.
   frontend decides its response; no list of screen items travels in these
   events. This replaces the earlier A29 display-list contract and withdraws
   A32's payload proposal (steps 3 and 8).
+- Owner delegation, 2026-12-01: decide obvious technical details without
+  asking another approval question. Record the choice and its reason;
+  do not call an agent choice a direct owner decision. This covers the
+  standard event naming, scoped read filter and touched-function renames
+  below. It does not settle the user-visible concurrent-move behavior in A34.
 - Items marked 'auto' were decided by Claude on the owner's request, not by
   the owner; the owner may change them.
 - ADR 0014 D1-D16, with the user decisions of 2026-11-25:
@@ -644,8 +649,10 @@ not a reminder row that another process may have removed:
 `services/space-sync.service.rs`, `on_event` (`:393-416`; new name
 `receive_event`, A19): it wakes on
 `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and
-`QuestPurged` in place of `QuestChanged` and `QuestDeleted`. Step 7 adds
-the space-change event for CLI space edits. The frontend reads
+`QuestPurged` in place of `QuestChanged` and `QuestDeleted`, and on
+`SpaceUpdated { space_id }` for a changed space (A33). The existing
+`SpaceDataChanged` still covers full imports and local membership/order
+changes. Step 7 uses the same events for CLI edits. The frontend reads
 the quest events from step 8 on (`src/stores/device.store.ts:145-157` gets
 the five types).
 
@@ -880,7 +887,9 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
   the name form of `CreateQuestInput`, `models/quest.rs:166-167`).
   - `QuestFilter` holds the conditions: the space ids, the status, the
     deleted condition (`Exclude`, `Only`, `Include`; step 1), and a text
-    search. `page` stays `None` for every caller now; no paging is built
+    search. A35 adds optional `quest_ids` for the frontend's affected-quest
+    read, using the same filtering pattern as `space_ids`.
+    `page` stays `None` for every caller now; no paging is built
     until a caller needs it.
   - The rows are the ones of today's `all` (`:588-607`): a one-time quest as
     stored, a repeating quest as its oldest open day (when it is active) and
@@ -938,6 +947,9 @@ order is local). The name is in the space doc `meta` (D14). No new table.
   is no new scan or repair task.
 - `create` `:27`: the row and `meta`.
 - `update` `:35`: `name` to `meta`, `item_order` to the row.
+- After a changed name is durable, its command publishes
+  `SpaceUpdated { space_id }` (A33), not a full-list invalidation. The
+  repository still publishes nothing. An unchanged write emits nothing.
 - `delete` `:47`: step 5.
 
 Code that reads `quests` or `spaces` with SQL outside the repositories moves
@@ -1316,10 +1328,12 @@ soft deletes and restores (ADR "Test strategy").
     import (`services/backup.service.rs:417`, step 4) and after the first
     import of a space from a peer (this device had no edit of that space
     before the import). A28 currently allows only quest events on every
-    later peer import. Proposed amendment A33 adds `SpaceDataChanged` when
-    `meta` changed, including a name-only import, but not for a later
-    quest-only import. Get the owner's answer before implementing this
-    exception. Step 7 covers CLI imports and local space-list changes.
+    later peer import. The owner's A33 decision adds
+    `SpaceUpdated { space_id }` for a later import that changes `meta`,
+    including a name-only import. It says which space changed, not what
+    to show. A later quest-only import emits no space event. A first import
+    still emits the existing `SpaceDataChanged`; do not also emit
+    `SpaceUpdated` for that same initial read. Step 7 uses the same rules.
     Today `tick` publishes it for any applied change
     (`services/space-sync.service.rs:1290-1291`); this stops.
   - Frames of a space that is not active are ignored.
@@ -1469,8 +1483,9 @@ the next session start and a later start wins; an import publishes one
 quest event of step 3 for each changed quest and none for an unchanged
 quest; the first import of a space from a peer publishes one
 `SpaceDataChanged`, a later quest-only import publishes none, and a
-backup import publishes one; under A33, a later metadata-only import
-publishes one and updates names with Focus unmounted; a completed or
+backup import publishes one; a later metadata-only import publishes
+`SpaceUpdated` with its space id and no `SpaceDataChanged`, updates names
+with Focus unmounted, and does not reload quests; a completed or
 soft-deleted quest from a peer
 cancels its notification (ADR "Test strategy", "Reminder tests"); a connect
 error with code 0x178 records the peer, and any other connect error records
@@ -1531,8 +1546,9 @@ no modification time):
     peer's previously equal vector no longer shows green (step 6).
   - A quest-only CLI import does not publish `SpaceDataChanged`. The quest
     events update its UI rows without a full read (step 8). A CLI change to
-    the space list or a space name publishes `SpaceDataChanged`; SpaceSync
-    also hears that event to compare mapped spaces and update queue status.
+    the local space list publishes `SpaceDataChanged`; a changed name
+    publishes `SpaceUpdated { space_id }`. SpaceSync hears both to compare
+    mapped spaces and update queue status.
   - An unchanged file list, or imported bytes with no state change,
     produces no quest event. The separate local-row comparison below still
     runs. A filename change alone does not mean a quest changed.
@@ -1553,7 +1569,7 @@ no modification time):
     If a quest event in this pass already covers the id, let that event do
     the work once. Local reminder changes do not mark a pair unsynced.
   - A local space-list or order change publishes `SpaceDataChanged`. A name
-    change comes from the space doc import. Queue status still compares doc
+    change comes from the doc import as `SpaceUpdated`. Queue status still compares doc
     vectors; a local order or reminder change cannot make it unsynced.
   There is no new timer, table, queue, watcher or job in the reconciler.
 - In the same compare, a space with 500 or more update files gets a
@@ -1601,8 +1617,8 @@ state change, no change event or duplicate notification is produced.
     (`src/stores/device.store.ts:335-340`). `quest-created`,
     `quest-updated`, `quest-restored` identify the affected quest; they do
     not contain replacement screen items. The frontend then reads that
-    quest's current data and updates its lists. The exact affected-quest
-    read needs A35 below; do not silently add an RPC or a filter field.
+    quest's current data and updates its lists. Use `quest_list` with
+    `QuestFilter.quest_ids` as specified in A35; add no new RPC.
     A read with no displayed items removes the old items of that id.
     `quest-deleted`, `quest-purged`: the store removes the items with that
     id from its ordinary list. "Recently deleted" handles the deletion
@@ -1649,9 +1665,12 @@ state change, no change event or duplicate notification is produced.
   `src/stores/space-sync.store.ts`: the yellow case for a paired device on
   another sync version (step 6).
 - The screens for "Recently deleted" and the field history: A18.
-- `src/stores/space.ts` subscribes to `space-data-changed` and runs its
-  existing `listSpaces`, independently of the current view. With A33 this
-  covers metadata-only imports too. Remove the full-list sync watcher
+- `src/stores/space.ts` subscribes to `space-data-changed` and
+  `space-updated` and runs its existing `listSpaces`, independently of the
+  current view. This small existing space read needs no new RPC. The quest
+  store does not reload for `space-updated`; the event carries only
+  `spaceId` and the frontend owns this read. Add the event to the bridge's
+  TypeScript event union. Remove the full-list sync watcher
   from `FocusView.vue:20-27` once the stores own those event subscriptions;
   keep its separate mount and time-based behavior. Do not retain both
   paths and read all quests twice.
@@ -1666,7 +1685,8 @@ and affected-quest read; two closed days have distinct Vue keys, refs and
 expansion state; an affected-quest read with no displayed items removes
 that id's old items; completing or deleting Focus selects
 the next candidate without a full quest read; `setFocus` still refreshes
-Focus; `space-data-changed` refreshes both stores with Focus unmounted; an
+Focus; `space-data-changed` refreshes both stores with Focus unmounted;
+`space-updated` refreshes names without a full quest read; an
 action does not read all again after its write; `listQuests` sends the
 `ListQuestsInput` of each screen; `specs/e2e/ui/**` for the
 checklist, delete, restore and history; a multi-device spec: an edit on one
@@ -1713,8 +1733,10 @@ imports after the drop.
 ### Owner decisions already recorded
 
 These are not new approval requests. The dated owner correction in A29
-replaces its earlier display-list payload. A32 is withdrawn. A33-A35 below
-remain proposals; they do not silently replace A28 or D2.
+replaces its earlier display-list payload. A32 is withdrawn. A33 is the
+owner's explicit event choice. A35 and the additional A19 renames are
+agent choices under the owner's delegation, not separate owner approvals.
+A34 remains a proposal and does not replace D2.
 
 | # | Item | Why it is needed |
 |---|---|---|
@@ -1724,7 +1746,8 @@ remain proposals; they do not silently replace A28 or D2.
 | A26 | Decided by the owner: port `SpaceDocDataSource` with Loro adapter `LoroSpaceDocDataSource`; port `DbDataSource` with Diesel adapter `DieselDbDataSource`; the suffix `…DataSource` and the glossary entry "Data source" (step 1; source: the data layer of the Android guide to app architecture) | — |
 | A27 | Decided by the owner: the file suffix `.data-source.rs` (kebab-case of the role, as `.repository.rs`); the files `space-doc.data-source.rs`, `loro-space-doc.data-source.rs`, `db.data-source.rs`, `diesel-db.data-source.rs` in `repositories/`; the file rule of `docs/naming.md:181-184` widened to `.data-source.rs` (step 1) | — |
 | A28 | Decided by the owner: by the kind of change, no number: `SpaceDataChanged` after a backup import and after the first import of a space from a peer; every other import publishes only the quest events (step 6) | — |
-| A29 | Owner correction, 2026-12-01: quest events state what happened and identify the quest; they do not tell the frontend what to show. Public `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and `QuestPurged` carry `quest_id`, not display lists. The frontend decides its response. This supersedes the earlier `quests: Vec<Quest>` payload. The read API for a targeted frontend update is still a proposal (A35), not implied approval of a new command. | — |
+| A33 | Decided by the owner, 2026-12-01: publish `SpaceUpdated { space_id }` for a changed space name/meta, including a later peer or CLI import. The public event is `space-updated` with `spaceId`. This is a fact about one space, not a display instruction. It extends A28 for metadata changes without using its full-list event. | Follows the same resource/event form as `QuestUpdated`; the frontend updates spaces without rereading quests. |
+| A29 | Owner correction, 2026-12-01: quest events state what happened and identify the quest; they do not tell the frontend what to show. Public `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and `QuestPurged` carry `quest_id`, not display lists. The frontend decides its response. This supersedes the earlier `quests: Vec<Quest>` payload. The targeted read API is the agent's A35 choice under the owner's delegation; it adds no new command. | — |
 | A4 | Decided by the owner: the private helpers `read_quest`, `write_quest`, `read_occurrence`, `write_occurrence` of `LoroSpaceDocDataSource`, in `repositories/loro-space-doc.data-source.rs` (step 1: a private repository helper may use `read`/`write`; STE READ, WRITE) | — |
 | A5 | Decided by the owner: the per-space quest and day cache is a private field of `LoroSpaceDocDataSource` (a map from the space id to the quests and day marks), rebuilt after each commit or import; the port `SpaceDocDataSource` gives the cached reads; repositories read quests through the port; no new type and no new name (step 4) | — |
 | A6 | Decided by the owner: `QuestRepository::restore`, `purge`, `list_history(quest_id, field)`, `delete_focus_history(quest_id)`; Tauri `quest_restore`, `quest_list_history`; Pinia `restoreQuest`, `listQuestHistory`; no `show_deleted`: one `QuestRepository::list(input: ListQuestsInput) -> Vec<Quest>` with `ListQuestsInput { filter: QuestFilter, order_by: QuestOrder, page: Option<Page> }`, the deleted condition `Exclude`/`Only`/`Include` in `QuestFilter`; `quest_list` takes the same input (steps 1, 4, 5, 8). The `QuestOrder` variants follow the existing orders `Quest::list_order` and `Quest::rank_order` (`models/quest.rs:249`, `:258`): `List`, `Rank`; the `Page` fields follow AIP-158: `page_size`, `page_token`; the `QuestFilter` fields: `space_ids` (as `load_for_spaces(space_ids)`, `repositories/quest.repository.rs:39`), `status` (`Quest::status`), `deleted`, `text` | — |
@@ -1738,31 +1761,31 @@ remain proposals; they do not silently replace A28 or D2.
 | A13 | Decided by the owner: a snapshot of a space at app start, and in the 1 s compare when the space has 500 or more update files (y-indexeddb `PREFERRED_TRIM_SIZE = 500`, `>=`); the `SpaceDocDataSource` port method `export_snapshot_file` (steps 4 and 7) | — |
 | A14 | Decided by the owner: the sync queue shows only a status, "Everything synced" or "Changes waiting", and the last sync time; no list of entries; `SyncQueueSummary` keeps `peer_device_id`, `synced`, `last_synced_at` and the A20 field; `pending_count`, `entries`, `last_acked_at`, `SyncQueueEntry` and `SYNC_QUEUE_ENTRY_LIMIT` go with their frontend parts (steps 6 and 8) | — |
 
-### Earlier agent choices, not owner approval
+### Agent choices, not separate owner approval
 
 The earlier `auto` choices stay visible as such. They are not new owner
-decisions. A19's rows marked "proposal" are additions from this preparation.
+decisions. Additional A19 renames and A35 are technical choices made under
+the owner's delegation of 2026-12-01.
 
 | # | Item | Why it is needed |
 |---|---|---|
 | A15 | Decided: auto (Claude, not the owner) — remove the CLI subcommands that need a session: `device add-mode`, `device discovery`, `device presence`, all `device pair …`, `device updates consume-space-mapping`, `device debug status`, `sync tick`, `sync mappings update`, `sync mappings apply-remote`, `sync mappings resolve-custom`; keep `device identity`, `device paired list`, `save`, `update-last-seen`, `unpair`, `sync mappings list`, `sync status` (step 7; `services/cli.service.rs:1465-1513`, `:1577`, `:1618`) | — |
 | A18 | Decided: auto (Claude, not the owner) — "Recently deleted" is an item after the spaces in the space list, with the text "Quests here are deleted after 30 days."; field history is a "History" action in `QuestEditor.vue`, with "Restore" on each earlier value, written with `update` (steps 5 and 8) | — |
-| A19 | Earlier choice: auto (Claude, not the owner) — the original renames in the table below and the step 2 migration folder `00000000000031_local_links`. Rows marked "owner" are owner decisions; rows marked "proposal" are later additions, still awaiting an answer. | — |
+| A19 | Agent choices: the original renames and `00000000000031_local_links`, plus the additional notification renames under the owner's 2026-12-01 delegation. Rows marked "owner" remain direct owner decisions. | The additional names use the existing closed verb list and remove prepositions from touched functions; they need no new naming rule. |
 | A20 | Decided: auto (Claude, not the owner) — `SyncQueueSummary.other_version: Option<String>`, the next-step text, `None` when the versions match; the channel services record `other_version_peers`, read with `ChannelService::has_other_version(peer)` (step 6) | — |
 | A21 | The two lines of the yellow case in `SyncQueueSection.vue` (pattern: the title and the small line of the existing yellow case, "N changes waiting" / "Sending now", `:68-76`; content from ADR "Migration" step 3 and the next steps of `unsupported_schema_guidance_for`, `services/update-recovery.service.rs:57-77`). The next step depends on the install channel, which only the backend knows (`detect_install_channel`, `:26`): whether the field of A20 carries the next-step text. Decided: auto (Claude, not the owner) — the title "<peer> cannot sync: it uses a different version of Fini"; the small line is the `other_version` text of A20 (step 6) | — |
 | A22 | Not needed: the data migration runs in order with the SQL migrations, so there is no stop before a marker, no constant of its version and no second `DbPool` method (step 4) | — |
 | A23 | Earlier choice: auto (Claude, not the owner) — `SpaceRepository`: `version_vector`, `compare_version_vector`, `export_updates`, `import_updates`, `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads: `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)`. The backup `import_snapshot` reads an isolated doc and writes values selected by the existing mappings and conflict choices; it does not merge an archive into a live doc (step 4). `get_quest` is an internal stored-key read, including deleted keys; public eligibility reads still exclude soft-deleted quests (step 5). | — |
 | A24 | Decided: auto (Claude, not the owner) — private row types `QuestRow` and `QuestOccurrenceRow`; reader functions `list_old_spaces`, `list_old_quests`, `list_old_occurrences` in `services/db/space-docs-import.rs` (step 4) | — |
 | A31 | Decided: auto (Claude, not the owner) — `peer_version_vectors: HashMap<(String, String), Vec<u8>>` in `Sessions` of `SpaceSyncService` (step 6) | — |
+| A35 | Agent choice under the owner's 2026-12-01 delegation: add optional `quest_ids` to the existing `QuestFilter`, following its `space_ids` pattern, and use the approved `quest_list` command with that filter. Add no new RPC. | After `QuestUpdated { quest_id }`, the frontend reads just that quest's current list items under the current screen's filter. An absent or empty id list means no id restriction; a nonempty one narrows the read. The store decides how the result changes its display. This keeps domain events free of display data and avoids a full quest-list read, at the cost of one read after an event. A dedicated read command would add an unnecessary RPC and another repeating-day contract. |
 
 ### New proposals awaiting the owner's answer
 
 | # | Proposal | Example and tradeoff |
 |---|---|---|
 | A32 | Withdrawn after the owner's correction of A29 on 2026-12-01. Do not implement `{ quest_id, quests }`. | Screen items do not belong in these events. The public fact carries the quest id; consumers decide what to read or change. |
-| A33 | Amend A28: also publish existing `SpaceDataChanged` after a later import that changes `meta`; keep later quest-only imports granular. | A peer renames a space without editing a quest. Quest events cannot notify the space store. Reusing the existing event is the smallest change and works with its existing full-read meaning (`space-sync.service.rs:1290-1291`). The cost is a list read for that metadata change. Alternative: a new `SpaceUpdated` event would avoid the full quest read but adds another event contract and name. |
 | A34 | For the same quest id in several loaded space docs, propose one read rule: prefer a live copy; among copies with the same live/deleted state, choose the bytewise-smallest `space_id`. Use it for id-based reads, UI rows, field history and event comparisons. Keep unselected copies and their values; do not merge fields across space docs or delete shared device rows while any copy remains. | Two offline devices move the same quest from A to B and C, or the app stops after writing B but before deleting A. Both live copies must produce a stable answer instead of map-order-dependent behavior. The proposed rule uses existing ids and adds no stored field, timer or service. It is an app rule, not a feature supplied by Loro: Loro orders conflicts inside a doc, while D2 puts these copies in separate docs. The choice is arbitrary, does not mean "latest move wins", and an unselected copy can become visible if the selected copy is later removed. Alternative: agree on shared move metadata across docs; that changes the approved data layout and needs a separate design before implementation. This proposal is not approved by D2. |
-| A35 | Pending read-API proposal, not part of the owner's event correction: add optional `quest_ids` to the existing `QuestFilter`, following its `space_ids` pattern, and use the approved `quest_list` command with that filter. Add no new RPC. | After `QuestUpdated { quest_id }`, the frontend could read just that quest's current list items, including its repeating days, under the current screen's filter. An empty id list means no id restriction; a nonempty one narrows the read. The store decides how the result changes its display. This keeps domain events free of display data and avoids a full quest-list read, at the cost of one read after an event. Alternative: a dedicated quest read command; that adds a new RPC and must define repeating-day results too. Do not assume the existing approved filter already supports quest ids. |
 
 A19, the names to rename (owner list already applied: `keep_in_step`,
 `follow_quest_events`, `get_for_quest`, `upsert_for_quest`, `delete_for_quest`,
@@ -1775,8 +1798,8 @@ closed list take a listed verb by meaning (owner decision): `tick` →
 predicate, `reconcile` → `schedule` or `update`, `reopen` → `update`,
 `handle` → `receive`. A name that already follows the rules stays. The
 table lists only the names that change. Owner-list names are marked
-"owner"; other unmarked names are the earlier A19 agent choices, not owner
-approval. New rows marked "proposal" still need an answer.
+"owner"; the other rows are agent technical choices, including the
+notification renames chosen under the owner's delegation.
 
 The repository architecture of step 4 changes the constructor of every
 repository, so every repository method (its body uses a port, not
@@ -1831,9 +1854,9 @@ sentence names (step 1).
 | `services/reconciler.service.rs` | `run` (`:18`) | `start` | `run` → `start` |
 | | `active_quests_without_reminder` | `unscheduled_quests` (the local name at `:70`) | preposition |
 | `services/notification.service.rs` | — (`schedule_reminder` `:144`, `snooze_body` `:521` follow the rules) | — | — |
-| | `rearm_snoozed_reminders` (`:552`) | `schedule_snoozed_reminders` (proposal) | touched by step 3; `schedule` is the approved verb |
-| | `cancel_in_process` (`:631`) | `cancel_timer` (proposal) | touched scheduler values; no preposition |
-| | `cancel_snooze_with_conn` (`:642`) | `cancel_snooze` (proposal; keep the connection argument) | touched cancellation call; no preposition |
+| | `rearm_snoozed_reminders` (`:552`) | `schedule_snoozed_reminders` (agent choice) | touched by step 3; `schedule` is the approved verb |
+| | `cancel_in_process` (`:631`) | `cancel_timer` (agent choice) | touched scheduler values; no preposition |
+| | `cancel_snooze_with_conn` (`:642`) | `cancel_snooze` (agent choice; keep the connection argument) | touched cancellation call; no preposition |
 | `commands/quest.commands.rs` | `get_quests` (`:29`) | `quest_list(input: ListQuestsInput)` (owner, A6) | Tauri form |
 | | `create_quest` (`:36`) | `quest_create` | Tauri form |
 | | `complete_quest_for_notification` (`:59`) | `complete_quest` | preposition |
@@ -1926,9 +1949,9 @@ and local-row discovery in step 7. Their acceptance checks remain to be
 executed during implementation; they are not open design questions.
 
 The owner's domain-event correction resolves the event/display boundary;
-A32 is withdrawn. Before final approval, the owner must still answer
-A33 (metadata-only imports), A34 (several copies after a move), A35 (the
-affected-quest read API) and the new A19 rename proposals. Do not report
-the plan as approved for implementation while these answers are absent.
-A34 affects step 4; A33 affects step 6; A35 affects step 8. The early library
-checks are runtime evidence gates, not replacements for those design answers.
+A32 is withdrawn and A33 is decided. A35 and the additional A19 renames
+are technical choices under the owner's delegation. A34 still changes
+user-visible behavior after concurrent moves and needs a product decision
+before step 4; do not report the plan as fully approved while that answer
+is absent. The early library checks are runtime evidence gates, not a
+replacement for that design answer.
