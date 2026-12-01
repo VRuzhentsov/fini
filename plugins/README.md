@@ -66,7 +66,8 @@ all rules and storage.
 - A model tool sends its fields as `input` (`quest_id`, `agent`, `session_id`, `primary`)
   in place of `raw_args`. The core makes the same tokens from them.
 - `current` can also have `cwd`, the absolute folder of the session. Only the Claude Code adapter sends it.
-  A link records it; an explicit target gets no folder.
+  A link records it; an explicit target gets no folder. The core keeps it as data only:
+  the `resume` field is the same `/resume <id>` with or without it.
 - `fini-agent:context` is an internal request for the quest note; it is not a user command.
 - `db_path` is optional. This is a local process transport, not a service or MCP server.
 

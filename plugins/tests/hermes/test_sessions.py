@@ -62,7 +62,7 @@ class SessionCommandsTests(unittest.TestCase):
                 self.assertEqual(result["session_id"], sid)
         self.assertEqual(self.call("relations")["quests"][0]["quest_id"], self.quest)
         self.assertEqual(self.call("link", f"{self.quest} --primary", "resumed")["agents"][0]["primary"],
-                         {"session_id": "resumed", "cwd": None, "resume": "hermes --resume resumed"})
+                         {"session_id": "resumed", "cwd": None, "resume": "/resume resumed"})
         self.call("unlink", self.quest, "resumed")
         group = self.call("relations", f"--quest {self.quest}")["agents"][0]
         self.assertIsNone(group["primary"])

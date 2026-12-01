@@ -21,7 +21,8 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { quest_id: QUEST }, additionalProperties: false } },
 ];
 
-// The project root of the session, where `claude --resume` finds it. A shell `cd` does not move it.
+// The project root of the session. Claude Code keeps its sessions by this folder, and `/resume` from
+// another folder only shows a `cd` command. A shell `cd` in the session does not move it.
 // If the runtime cannot give it, the request has no cwd.
 async function folder($) {
   try { return { cwd: await $.session.root() }; } catch { return {}; }

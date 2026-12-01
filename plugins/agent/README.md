@@ -48,10 +48,10 @@ Then start a new session. In Hermes, a running gateway gets the plugin only afte
 - `relations` without arguments shows the quests of the current session. Each quest has its Fini title
   (null when Fini cannot get the quest) and the sessions of all agents. It does not expand those sessions again.
 - `relations --quest ID` shows the sessions of a quest for each agent, with a nullable `primary` and a `related` list.
-  Each session has `session_id`, `cwd`, and `resume`: the command that continues it.
-  For Claude Code it is `cd <folder> && claude --resume <id>`; when the folder is unknown, it is
-  `claude --resume <id>` with a `note` to run it in the project folder of the session.
-  For Hermes it is `hermes --resume <id>`, because Hermes keeps the folder itself. Other agents get null.
+  Each session has `session_id`, `cwd` (its folder, or null) and `resume`: the slash command `/resume <id>`
+  that you paste into a running session of the same agent to continue it. Claude Code and Hermes get it;
+  other agents get null. Hermes moves to the folder of the session itself. Claude Code continues the session
+  only in its own folder (`cwd`); from another folder it shows a `cd … && claude --resume <id>` command to run.
 
 ## Model tools
 
@@ -82,7 +82,8 @@ fini_relations  quest_id (optional)
 ## Continue a quest
 
 Tell the agent to continue a quest. The `fini-sessions` skill finds the quest, calls `fini_relations`
-and shows the `resume` command of the primary session. The agent does not run it; you run it in a terminal.
+and shows the `/resume <id>` line of the primary session. The agent does not run it: you paste it into
+the agent of that session (Claude Code for a `claude` session, Hermes for a `hermes` session).
 
 ## Quest note
 

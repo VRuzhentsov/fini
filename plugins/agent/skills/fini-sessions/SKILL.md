@@ -17,7 +17,7 @@ In Claude Code the model calls the tools as `mcp__fini-agent__fini_link` and so 
 | `fini_unlink` | `quest_id`; optional `agent` + `session_id` together | The same |
 | `fini_relations` | optional `quest_id` | Without it: the quests of this session, with titles and the sessions of all agents. With it: the sessions of that quest |
 
-Each session in a result has `session_id`, `cwd` (its folder, or null), `resume` (the command that continues it, or null) and, when the folder is unknown, a `note`.
+Each session in a result has `session_id`, `cwd` (its folder, or null) and `resume`: the slash command `/resume <id>` that the user pastes into a running session of that agent, or null for other agents.
 
 The user has the same operations as commands: `/fini-agent:link <quest-id> [--primary] [--agent NAME --session ID]`, `/fini-agent:unlink` and `/fini-agent:relations [--quest ID]`.
 
@@ -50,10 +50,11 @@ Apply these steps when the user asks to continue or resume a quest.
 
 1. Find the exact quest as "Quest search" steps 1 and 2 say.
 2. Call `fini_relations` with its `quest_id`.
-3. Show the primary session of the current agent (`claude` in Claude Code, `hermes` in Hermes) and its `resume` line as the result gives it, with no change. Also show its `note` if it has one. If that agent has no primary, show the `resume` lines of its related sessions. Give the sessions of other agents in one short line.
-4. Do not write a `resume` line yourself, and do not run it. The user runs it in a terminal.
-5. If the quest has no sessions, tell the user.
-6. This is not a quest search: do not link the current session for this request.
+3. Show the primary session of the current agent (`claude` in Claude Code, `hermes` in Hermes) and its `resume` line as the result gives it, with no change. If that agent has no primary, show the `resume` lines of its related sessions. Give the sessions of other agents in one short line, with their `resume` lines.
+4. Tell the user to paste the `resume` line into the agent of that session: a `claude` session into Claude Code, a `hermes` session into Hermes. Do not write a `resume` line yourself, and do not run it.
+5. For a `claude` session, also show its `cwd` when it is not null. Claude Code continues the session only in that folder. From another folder, Claude Code shows a `cd … && claude --resume <id>` command for the user to run in a terminal.
+6. If the quest has no sessions, tell the user.
+7. This is not a quest search: do not link the current session for this request.
 
 ## Searching user session
 

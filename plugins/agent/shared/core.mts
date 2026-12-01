@@ -13,7 +13,6 @@ export const Command = {
 // From this date the context also tells the model to suggest a quest for a session without one.
 export const SUGGEST_QUEST_FROM = '2026-12-01';
 const TOP_QUESTS = 5;
-const FOLDER_UNKNOWN = 'The folder of this session is unknown. Run this command in the project folder of the session.';
 type CommandName = typeof Command[keyof typeof Command];
 
 export function object(value: unknown): value is Record<string, unknown> {
@@ -23,17 +22,10 @@ export function errorResult(error: unknown): { error: string } {
   return { error: error instanceof Error ? error.message : String(error) };
 }
 
-// A shell word: plain text stays as it is, other text goes in single quotes, as Python shlex.quote does.
-export function shellWord(value: string): string {
-  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
-// The command that the user runs to continue a session. The core makes it, so that the model does not.
-export function resumeCommand({ agent, session_id, cwd }: Relation): string | null {
-  if (agent === 'hermes') return `hermes --resume ${shellWord(session_id)}`;
-  if (agent !== 'claude') return null;
-  const command = `claude --resume ${shellWord(session_id)}`;
-  return cwd === null ? command : `cd ${shellWord(cwd)} && ${command}`;
+// The slash command that the user types in a running session of the same agent to continue a session.
+// Claude Code and Hermes both find the session by its full ID. The core makes it, so that the model does not.
+export function resumeCommand({ agent, session_id }: Relation): string | null {
+  return agent === 'claude' || agent === 'hermes' ? `/resume ${session_id}` : null;
 }
 
 // One codec owns command syntax and literal identifier checks for both agents.
@@ -168,12 +160,11 @@ export class RelationCommand {
   }
 
   static agents(repository: RelationsRepository, quest: string) {
-    type Item = { session_id: string; cwd: string | null; resume: string | null; note?: string };
+    type Item = { session_id: string; cwd: string | null; resume: string | null };
     const groups = new Map<string, { agent: string; primary: Item | null; related: Item[] }>();
     for (const row of repository.sessions(quest)) {
       const group = groups.get(row.agent) ?? { agent: row.agent, primary: null, related: [] };
-      const item: Item = { session_id: row.session_id, cwd: row.cwd, resume: resumeCommand(row),
-        ...(row.agent === 'claude' && row.cwd === null ? { note: FOLDER_UNKNOWN } : {}) };
+      const item: Item = { session_id: row.session_id, cwd: row.cwd, resume: resumeCommand(row) };
       if (row.is_primary) group.primary = item; else group.related.push(item);
       groups.set(row.agent, group);
     }
