@@ -46,10 +46,17 @@ Public sources for that verification:
   resolved dependency, including `diff`, checkout and mergeable containers.
 
 The checks in the steps below are acceptance criteria, not claims that
-they have run. This preparation changes no product decision or ADR.
+they have run. The owner correction of 2026-12-01 below replaces the old
+A29 event payload and withdraws the proposed A32 display-list payload.
+Other proposals remain proposals; this preparation does not change an ADR.
 
 ## 1. Decisions that this plan uses
 
+- Owner correction, 2026-12-01: quest events state domain facts, such as
+  "quest X was deleted". They do not tell the frontend what to show. The
+  frontend decides its response; no list of screen items travels in these
+  events. This replaces the earlier A29 display-list contract and withdraws
+  A32's payload proposal (steps 3 and 8).
 - Items marked 'auto' were decided by Claude on the owner's request, not by
   the owner; the owner may change them.
 - ADR 0014 D1-D16, with the user decisions of 2026-11-25:
@@ -542,39 +549,33 @@ with the cutover in this pull request; there is no `fini/sync/6` change.
 
 `models/event.rs` (`:56-66`): `QuestChanged` is a singular noun with
 `Changed`, so it goes (owner decision). The events of one quest:
-- Proposed amendment A32 adds an explicit id to the three row payloads
-  below. A29 approved their rows, not this later amendment; get the owner's
-  answer before implementing it.
-- `QuestCreated { quest_id, quests }`: `create_quest` (`commands/quest.commands.rs:48`)
+- Owner correction, 2026-12-01: an event says what happened to a quest,
+  not what the frontend must show. The frontend decides what to do with
+  that fact. Do not send a list of display items in a quest event.
+- `QuestCreated { quest_id }`: `create_quest` (`commands/quest.commands.rs:48`)
   and an import that adds a quest.
-- `QuestUpdated { quest_id, quests }`: `complete_quest_for_notification` (`:100`),
+- `QuestUpdated { quest_id }`: `complete_quest_for_notification` (`:100`),
   `move_quest` (`:170`), `write_change` (`:238`) and an import that changes
   a quest.
 - `QuestDeleted { quest_id, reminders }`: as today (`:214`), and an import
-  that sets `deleted_at`.
-- `QuestRestored { quest_id, quests }` (step 5): the restore command, and an import
+  that sets `deleted_at`. The captured reminders stay private to Rust
+  cancellation; exclude that field from serialization with `#[serde(skip)]`.
+  The frontend receives only the fact and quest id, not cancellation data.
+- `QuestRestored { quest_id }` (step 5): the restore command, and an import
   that clears `deleted_at`.
 - `QuestPurged { quest_id }` (step 5): the purge.
 The comments say "on this device, including a CLI import, or by a peer".
 
-The payloads go to the UI (owner decision: the UI gets only the changed
-quests). `QuestCreated`, `QuestUpdated` and `QuestRestored` carry every row
-of that quest in the form that the list read gives them (owner decision,
-A29): one row for a quest that does not repeat; for a repeating quest its
-open day and its closed days in History (`src/stores/quest.ts:81-85`). The
-rows come from the list read of `get_quests` (`QuestRepository::all`,
-`repositories/quest.repository.rs:591`), for that quest id. The field is
-`quests: Vec<Quest>`, as the `Vec<Quest>` that `move_quest` gives back
-(`commands/quest.commands.rs:148-168`). `QuestDeleted` and `QuestPurged`
-carry the quest id. The existing `forward_events_to_ui` (`lib.rs:213-226`) sends each event
-as the Tauri event `fini-event`, with the `type` tag in kebab-case
+The existing `forward_events_to_ui` (`lib.rs:213-226`) sends each event as
+the Tauri event `fini-event`, with the `type` tag in kebab-case
 (`models/event.rs:12`): `quest-created`, `quest-updated`, `quest-deleted`,
 `quest-restored`, `quest-purged`; `quest_id` is `questId` as in
-`QuestDeleted` today (`:62-63`). Under proposed A32, `quests` may be empty
-(a hidden quest or a repeating quest with no displayed day). Subscribers
-use the explicit `quest_id`; an empty list removes its previous UI rows
-and still identifies the quest for reminder cancellation. Never take the
-id from `quests[0]`.
+`QuestDeleted` today (`:62-63`). Each public quest event carries that id;
+none carries `quests`, History items or instructions for a screen.
+Backend subscribers also use the explicit id and read domain state through
+the repositories. Whether a repeating quest has any displayed day is not
+part of its event contract. This replaces the earlier A29 payload; A32's
+proposal to send `{ quest_id, quests }` is withdrawn, not approved.
 
 `services/reminder.service.rs`:
 - `follow_quest_events` (`:269-307`) → `receive_events` (owner list). It
@@ -600,8 +601,8 @@ id from `quests[0]`.
     completed quest through the data source. For a soft-deleted quest,
     cancel notifications and snoozes but keep its reminder rows (step 5).
     Otherwise remove the reminders with their notifications, as today
-    (`:323`, `delete_for_quest_with_notifications` `:173-184`). An empty
-    display-row payload is not proof that the stored quest is absent.
+    (`:323`, `delete_for_quest_with_notifications` `:173-184`). Eligibility
+    comes from the repository, not a screen's current list.
   - Today only the first row is scheduled again (`reconcile_with_notifications`
     `:130-147`, through `find_due_reminder`,
     `repositories/reminder.repository.rs:29-36`); this stops.
@@ -657,13 +658,12 @@ for a quest with two or more reminder rows,
 `schedule_reminders` schedules a notification for each row whose moment is
 still to come and none for a row in the past, and a second call leaves one
 notification for each row (the old one is cancelled first); a completed
-quest has no reminder rows after it; each of the five events serializes
-with its `type` (`quest-created` …) and its `quests` or `questId`; the
-event of a repeating quest carries its open day and each closed day, the
-same rows that `get_quests` gives for that quest; the existing
+quest has no reminder rows after it; each of the five public events
+serializes with its `type` (`quest-created` …) and `questId`, and no
+display list; the captured Rust reminder data is not serialized; the existing
 tests of `reminder.service.rs` and `quest.commands.rs` pass with the new
-events. Under A32, each of the three row events also serializes `questId`
-and an empty `quests` list still reaches the correct backend subscriber.
+events. A repeating quest with no displayed day still publishes the same
+domain event with its id and reaches the correct backend subscriber.
 
 ## 6. Step 4 - Space docs
 
@@ -1523,8 +1523,8 @@ no modification time):
   update bytes are durable; the data source publishes nothing.
   - Use the same event rules as peer imports: created, updated, deleted,
     restored and purged. Read the reminder cancellation data before it is
-    removed. The event rows include the repeating quest's open and closed
-    days (A29).
+    removed. Publish the domain fact and quest id, not its open and closed
+    days (the owner's corrected A29).
   - The reminder subscriber schedules or cancels through step 3. SpaceSync
     hears the same events, waits `EDIT_SETTLE` and compares mapped spaces.
     It also publishes `SyncQueueChanged` after a changed active space, so a
@@ -1572,7 +1572,8 @@ and snoozes, also when the CLI changed local reminder rows before the app
 read the file; restore schedules them again. A CLI edit makes the mapped
 pair's queue unsynced and reaches a connected peer through the app, while
 the CLI starts no network service. Repeating rows update from one quest
-event without a full read. A CLI space-name change wakes comparison and
+event followed by the frontend's affected-quest read (A35), without a full
+read. A CLI space-name change wakes comparison and
 updates the UI. CLI reminder create, update and delete are observed with no
 new Loro file, and a removed row's timer and snooze are cancelled. A local
 space create or delete updates the running app's loaded docs and list.
@@ -1598,18 +1599,20 @@ state change, no change event or duplicate notification is produced.
   `key` and "Reactivity" `shallowRef`):
   - The store hears `fini-event` with `onFiniEvent`, as the other stores do
     (`src/stores/device.store.ts:335-340`). `quest-created`,
-    `quest-updated`, `quest-restored`: replace all rows with that quest id
-    by the rows of the event, in one step (one new array for the
-    `shallowRef`), owner decision A29. Under proposed A32, use its explicit
-    `questId` even when `quests` is empty. This replaces the one-row update of
-    `applyLocalQuest` (`:279-287`), which also sets `activeQuest` (`:286`)
-    from the open row. `quest-deleted`, `quest-purged`: remove all rows with
-    that id.
+    `quest-updated`, `quest-restored` identify the affected quest; they do
+    not contain replacement screen items. The frontend then reads that
+    quest's current data and updates its lists. The exact affected-quest
+    read needs A35 below; do not silently add an RPC or a filter field.
+    A read with no displayed items removes the old items of that id.
+    `quest-deleted`, `quest-purged`: the store removes the items with that
+    id from its ordinary list. "Recently deleted" handles the deletion
+    fact with its own deleted filter. This is subscriber behavior, not a
+    list that the publisher orders the frontend to show.
     `space-data-changed`: read all again with the list read (`listQuests`,
     old `fetchQuests`, `:212-223`).
   - The store actions stop the full read after their own write
-    (`:227`, `:240`, `:263`, `:269`, `:276`): the event of the write updates
-    the list.
+    (`:227`, `:240`, `:263`, `:269`, `:276`): the event identifies the changed
+    quest; the frontend's affected-quest read then updates its lists.
   - After quest-event replacement or removal, call the existing Focus-only
     read (`findFocus`, old `fetchActiveQuest`, `:208`): Focus selection
     depends on all candidates and local focus history, not just the changed
@@ -1653,13 +1656,15 @@ state change, no change event or duplicate notification is produced.
   keep its separate mount and time-based behavior. Do not retain both
   paths and read all quests twice.
 
-Tests: Jest tests of the changed stores and components: the quest store
-replaces all rows of one quest id with the rows of each quest event in one
-new array, removes them for `quest-deleted` and `quest-purged`, and keeps
+Tests: Jest tests of the changed stores and components: a quest event
+identifies the changed quest, the store reads its current data and updates
+that quest's items in one new array, removes the ordinary-list items for
+`quest-deleted` and `quest-purged`, and keeps
 the rows of the other quests the same objects; a repeating quest that
-closes a day gets its new History row and its next open day from one event;
-two closed days have distinct Vue keys, refs and expansion state; an empty
-row event removes that id's old rows; completing or deleting Focus selects
+closes a day gets its new History item and next open day after one event
+and affected-quest read; two closed days have distinct Vue keys, refs and
+expansion state; an affected-quest read with no displayed items removes
+that id's old items; completing or deleting Focus selects
 the next candidate without a full quest read; `setFocus` still refreshes
 Focus; `space-data-changed` refreshes both stores with Focus unmounted; an
 action does not read all again after its write; `listQuests` sends the
@@ -1707,8 +1712,9 @@ imports after the drop.
 
 ### Owner decisions already recorded
 
-These are not new approval requests. A32-A34 below are proposals from this
-preparation; they do not silently replace A28, A29 or D2.
+These are not new approval requests. The dated owner correction in A29
+replaces its earlier display-list payload. A32 is withdrawn. A33-A35 below
+remain proposals; they do not silently replace A28 or D2.
 
 | # | Item | Why it is needed |
 |---|---|---|
@@ -1718,7 +1724,7 @@ preparation; they do not silently replace A28, A29 or D2.
 | A26 | Decided by the owner: port `SpaceDocDataSource` with Loro adapter `LoroSpaceDocDataSource`; port `DbDataSource` with Diesel adapter `DieselDbDataSource`; the suffix `…DataSource` and the glossary entry "Data source" (step 1; source: the data layer of the Android guide to app architecture) | — |
 | A27 | Decided by the owner: the file suffix `.data-source.rs` (kebab-case of the role, as `.repository.rs`); the files `space-doc.data-source.rs`, `loro-space-doc.data-source.rs`, `db.data-source.rs`, `diesel-db.data-source.rs` in `repositories/`; the file rule of `docs/naming.md:181-184` widened to `.data-source.rs` (step 1) | — |
 | A28 | Decided by the owner: by the kind of change, no number: `SpaceDataChanged` after a backup import and after the first import of a space from a peer; every other import publishes only the quest events (step 6) | — |
-| A29 | Decided by the owner: `QuestCreated`, `QuestUpdated` and `QuestRestored` carry every row of the quest as the list read gives them (`quests: Vec<Quest>`); the Pinia quest store replaces all rows of that id in one step; no new command (steps 3 and 8) | — |
+| A29 | Owner correction, 2026-12-01: quest events state what happened and identify the quest; they do not tell the frontend what to show. Public `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and `QuestPurged` carry `quest_id`, not display lists. The frontend decides its response. This supersedes the earlier `quests: Vec<Quest>` payload. The read API for a targeted frontend update is still a proposal (A35), not implied approval of a new command. | — |
 | A4 | Decided by the owner: the private helpers `read_quest`, `write_quest`, `read_occurrence`, `write_occurrence` of `LoroSpaceDocDataSource`, in `repositories/loro-space-doc.data-source.rs` (step 1: a private repository helper may use `read`/`write`; STE READ, WRITE) | — |
 | A5 | Decided by the owner: the per-space quest and day cache is a private field of `LoroSpaceDocDataSource` (a map from the space id to the quests and day marks), rebuilt after each commit or import; the port `SpaceDocDataSource` gives the cached reads; repositories read quests through the port; no new type and no new name (step 4) | — |
 | A6 | Decided by the owner: `QuestRepository::restore`, `purge`, `list_history(quest_id, field)`, `delete_focus_history(quest_id)`; Tauri `quest_restore`, `quest_list_history`; Pinia `restoreQuest`, `listQuestHistory`; no `show_deleted`: one `QuestRepository::list(input: ListQuestsInput) -> Vec<Quest>` with `ListQuestsInput { filter: QuestFilter, order_by: QuestOrder, page: Option<Page> }`, the deleted condition `Exclude`/`Only`/`Include` in `QuestFilter`; `quest_list` takes the same input (steps 1, 4, 5, 8). The `QuestOrder` variants follow the existing orders `Quest::list_order` and `Quest::rank_order` (`models/quest.rs:249`, `:258`): `List`, `Rank`; the `Page` fields follow AIP-158: `page_size`, `page_token`; the `QuestFilter` fields: `space_ids` (as `load_for_spaces(space_ids)`, `repositories/quest.repository.rs:39`), `status` (`Quest::status`), `deleted`, `text` | — |
@@ -1753,9 +1759,10 @@ decisions. A19's rows marked "proposal" are additions from this preparation.
 
 | # | Proposal | Example and tradeoff |
 |---|---|---|
-| A32 | Amend A29: `QuestCreated`, `QuestUpdated` and `QuestRestored` carry `{ quest_id, quests }`, with `questId` on the bridge. | A repeating quest can have no displayed day. `{ quests: [] }` cannot identify the old rows to remove or the reminders to cancel. The existing `QuestDeleted` payload already carries its id (`models/event.rs:62-63`). This repeats one id beside nonempty rows but keeps the approved per-quest event and needs no new command. Alternative: another removal event or a full list read; that adds a second path or loses the targeted update. |
+| A32 | Withdrawn after the owner's correction of A29 on 2026-12-01. Do not implement `{ quest_id, quests }`. | Screen items do not belong in these events. The public fact carries the quest id; consumers decide what to read or change. |
 | A33 | Amend A28: also publish existing `SpaceDataChanged` after a later import that changes `meta`; keep later quest-only imports granular. | A peer renames a space without editing a quest. Quest events cannot notify the space store. Reusing the existing event is the smallest change and works with its existing full-read meaning (`space-sync.service.rs:1290-1291`). The cost is a list read for that metadata change. Alternative: a new `SpaceUpdated` event would avoid the full quest read but adds another event contract and name. |
 | A34 | For the same quest id in several loaded space docs, propose one read rule: prefer a live copy; among copies with the same live/deleted state, choose the bytewise-smallest `space_id`. Use it for id-based reads, UI rows, field history and event comparisons. Keep unselected copies and their values; do not merge fields across space docs or delete shared device rows while any copy remains. | Two offline devices move the same quest from A to B and C, or the app stops after writing B but before deleting A. Both live copies must produce a stable answer instead of map-order-dependent behavior. The proposed rule uses existing ids and adds no stored field, timer or service. It is an app rule, not a feature supplied by Loro: Loro orders conflicts inside a doc, while D2 puts these copies in separate docs. The choice is arbitrary, does not mean "latest move wins", and an unselected copy can become visible if the selected copy is later removed. Alternative: agree on shared move metadata across docs; that changes the approved data layout and needs a separate design before implementation. This proposal is not approved by D2. |
+| A35 | Pending read-API proposal, not part of the owner's event correction: add optional `quest_ids` to the existing `QuestFilter`, following its `space_ids` pattern, and use the approved `quest_list` command with that filter. Add no new RPC. | After `QuestUpdated { quest_id }`, the frontend could read just that quest's current list items, including its repeating days, under the current screen's filter. An empty id list means no id restriction; a nonempty one narrows the read. The store decides how the result changes its display. This keeps domain events free of display data and avoids a full quest-list read, at the cost of one read after an event. Alternative: a dedicated quest read command; that adds a new RPC and must define repeating-day results too. Do not assume the existing approved filter already supports quest ids. |
 
 A19, the names to rename (owner list already applied: `keep_in_step`,
 `follow_quest_events`, `get_for_quest`, `upsert_for_quest`, `delete_for_quest`,
@@ -1918,9 +1925,10 @@ checks run at the start of step 4. CLI cancellation is specified in step 3
 and local-row discovery in step 7. Their acceptance checks remain to be
 executed during implementation; they are not open design questions.
 
-Before final approval, the owner must answer A32 (empty quest-row payload),
-A33 (metadata-only imports), A34 (several copies after a move), and the new
-A19 rename proposals. Do not report the plan as approved for implementation
-while these answers are absent. A32 affects step 3; A34 affects step 4;
-A33 affects step 6. The early library checks are runtime evidence gates,
-not replacements for those design answers.
+The owner's domain-event correction resolves the event/display boundary;
+A32 is withdrawn. Before final approval, the owner must still answer
+A33 (metadata-only imports), A34 (several copies after a move), A35 (the
+affected-quest read API) and the new A19 rename proposals. Do not report
+the plan as approved for implementation while these answers are absent.
+A34 affects step 4; A33 affects step 6; A35 affects step 8. The early library
+checks are runtime evidence gates, not replacements for those design answers.
