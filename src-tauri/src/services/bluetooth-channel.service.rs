@@ -23,12 +23,11 @@ use ble_gatt::{
 use uuid::Uuid;
 
 use crate::models::{Event, Identity};
-use crate::repositories::{ChannelRepository, DeviceRepository, Repository};
+use crate::repositories::{ChannelRepository, DeviceRepository};
 use crate::services::channel_service::iroh_link::{IrohDataLink, PEER_ALPN, SYNC_ALPN};
 use crate::services::channel_service::{
     ChannelKind, ChannelProblem, ChannelService, DataLink, LinkHandlerSlot, LinkHandlers,
 };
-use crate::services::db::DbPool;
 use crate::services::event_bus_service::EventBus;
 use crate::services::space_sync_service::rejected_by_peer;
 
@@ -57,7 +56,8 @@ use scanner::Purpose;
 /// Bluetooth.
 pub struct BluetoothChannelService {
     identity: Identity,
-    pool: DbPool,
+    devices: Arc<DeviceRepository>,
+    channels: Arc<ChannelRepository>,
     bus: Arc<EventBus>,
     /// This object, for the tasks it starts.
     me: Weak<BluetoothChannelService>,
@@ -87,6 +87,7 @@ pub struct BluetoothChannelService {
     /// When this device last rejected each paired device's session because
     /// the channel was off here (`note_refused`).
     refused_at: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    other_version_peers: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// When a delivery search does not find the device, the next one waits this
@@ -365,8 +366,12 @@ impl ChannelService for BluetoothChannelService {
         ChannelKind::Bluetooth
     }
 
-    fn pool(&self) -> &DbPool {
-        &self.pool
+    fn channels(&self) -> &ChannelRepository {
+        &self.channels
+    }
+
+    fn has_other_version(&self, peer_device_id: &str) -> bool {
+        BluetoothChannelService::has_other_version(self, peer_device_id)
     }
 
     fn set_link_handlers(&self, handlers: LinkHandlers) {
@@ -379,7 +384,7 @@ impl ChannelService for BluetoothChannelService {
         }
         self.advertiser.set_add_mode(on);
         self.scanner.set_add_device_mode(on);
-        tokio::task::block_in_place(|| self.refresh_advertising(&mut self.pool.connection()));
+        tokio::task::block_in_place(|| self.set_advertising());
     }
 
     /// Linux, Windows and Android: the only builds with a Bluetooth channel.
@@ -401,14 +406,14 @@ impl ChannelService for BluetoothChannelService {
 
     fn start_serving(self: Arc<Self>) {
         // Desktop only (Linux and Windows), deliberately. Android starts the
-        // same loop from `keep_serving`, once its Activity context exists --
+        // same loop from `connect_paired_devices`, once its Activity context exists --
         // starting it here as well gave Android two accept loops racing each
         // other.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         tauri::async_runtime::spawn(async move { self.run_server().await });
     }
 
-    fn keep_serving(self: Arc<Self>) {
+    fn connect_paired_devices(self: Arc<Self>) {
         if self.stopping() {
             return;
         }
@@ -422,13 +427,12 @@ impl ChannelService for BluetoothChannelService {
         if crate::services::ble_plugin::permission_granted() {
             self.start_peripheral_once();
         }
-        tokio::task::block_in_place(|| self.refresh_advertising(&mut self.pool.connection()));
+        tokio::task::block_in_place(|| self.set_advertising());
         // Hold a session with every paired device that has Bluetooth on
         // (2026-10-13: green is a live connection). `start_exchange` skips
         // a device that has one, or whose delivery search is not due.
         let peers = tokio::task::block_in_place(|| {
-            ChannelRepository::new(&mut self.pool.connection())
-                .peers_with_channel_enabled(ChannelKind::Bluetooth)
+            self.channels.enabled_channel_peers(ChannelKind::Bluetooth)
         });
         for peer in peers {
             self.start_exchange(&peer);
@@ -451,9 +455,14 @@ impl ChannelService for BluetoothChannelService {
 }
 
 impl BluetoothChannelService {
-    pub fn new(identity: Identity, pool: DbPool, bus: Arc<EventBus>) -> Arc<Self> {
+    pub fn new(
+        identity: Identity,
+        devices: Arc<DeviceRepository>,
+        channels: Arc<ChannelRepository>,
+        bus: Arc<EventBus>,
+    ) -> Arc<Self> {
         BluetoothAdapter::this_device().set_bus(bus.clone());
-        Arc::new_cyclic(|me| Self {
+        let service = Arc::new_cyclic(|me| Self {
             scanner: Arc::new(Scanner::new(bus.clone(), me.clone())),
             advertiser: Arc::new(Advertiser::new(&identity)),
             delivery: DeliverySchedule::new(bus.clone()),
@@ -467,12 +476,21 @@ impl BluetoothChannelService {
             pairing_links: std::sync::Mutex::default(),
 
             refused_at: std::sync::Mutex::default(),
+            other_version_peers: std::sync::Mutex::default(),
             identity,
-            pool,
+            devices,
+            channels,
             bus,
             me: me.clone(),
             handlers: LinkHandlerSlot::default(),
-        })
+        });
+        let events = service.bus.subscribe();
+        let stopping = service.stopping.subscribe();
+        let owner = service.me.clone();
+        tauri::async_runtime::spawn(async move {
+            Self::receive_session_events(owner, events, stopping).await;
+        });
+        service
     }
 
     /// This object as an `Arc`, for a task it starts.
@@ -576,11 +594,68 @@ impl BluetoothChannelService {
         self.handlers.has_session(peer_id, ChannelKind::Bluetooth)
     }
 
+    pub fn has_other_version(&self, peer_id: &str) -> bool {
+        self.other_version_peers
+            .lock()
+            .is_ok_and(|peers| peers.contains(peer_id))
+    }
+
+    fn set_other_version(&self, peer_id: &str, value: bool) {
+        let changed = self.other_version_peers.lock().is_ok_and(|mut peers| {
+            if value {
+                peers.insert(peer_id.to_string())
+            } else {
+                peers.remove(peer_id)
+            }
+        });
+        if changed {
+            self.bus.publish(Event::SyncQueueChanged);
+        }
+    }
+
+    async fn receive_session_events(
+        owner: Weak<Self>,
+        mut events: tokio::sync::broadcast::Receiver<Event>,
+        mut stopping: tokio::sync::watch::Receiver<bool>,
+    ) {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stopping| *stopping) => return,
+                event = events.recv() => event,
+            };
+            let Some(service) = owner.upgrade() else {
+                return;
+            };
+            match event {
+                Ok(Event::SessionChanged {
+                    peer_device_id,
+                    established: true,
+                    ..
+                }) => service.set_other_version(&peer_device_id, false),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let peers = service
+                        .other_version_peers
+                        .lock()
+                        .map(|peers| peers.iter().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    for peer in peers {
+                        if service.has_session(&peer)
+                            || service.handlers.has_session(&peer, ChannelKind::Network)
+                        {
+                            service.set_other_version(&peer, false);
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    }
+
     /// The iroh key pinned for the pair, if any.
     fn pinned_key(&self, peer_id: &str) -> Option<String> {
-        tokio::task::block_in_place(|| {
-            DeviceRepository::new(&mut self.pool.connection()).pinned_key(peer_id)
-        })
+        tokio::task::block_in_place(|| self.devices.pinned_key(peer_id))
     }
 
     /// Follow advertisement state. Incoming requests have their own task.
@@ -836,7 +911,7 @@ impl BluetoothChannelService {
         if let Some(channel) = self.remove_pairing_link(peer_id) {
             let address = channel.peer().0;
             let guard = self.scanner.acquire_connect().await;
-            let connected = self.connect_for_session(peer_id, &address).await;
+            let connected = self.connect_session(peer_id, &address).await;
             if let Err(err) = channel.release().await {
                 log::warn!("[transport][ble] pairing channel release failed: {err}");
             }
@@ -846,7 +921,7 @@ impl BluetoothChannelService {
                     log::info!(
                         "[transport][ble] first session with {peer_id} over the pairing link"
                     );
-                    return self.run_exchange(peer_id, link, &address).await;
+                    return self.start_link_exchange(peer_id, link, &address).await;
                 }
                 Err(err) => {
                     log::info!("[transport][ble] the pairing link to {address} is gone: {err}");
@@ -861,10 +936,10 @@ impl BluetoothChannelService {
                 return;
             }
             let guard = self.scanner.acquire_connect().await;
-            match self.connect_for_session(peer_id, &address).await {
+            match self.connect_session(peer_id, &address).await {
                 Ok(link) => {
                     drop(guard);
-                    return self.run_exchange(peer_id, link, &address).await;
+                    return self.start_link_exchange(peer_id, link, &address).await;
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -897,7 +972,7 @@ impl BluetoothChannelService {
                     // The peer was heard, but no connect to it finished. That
                     // is not an absent peer: waiting `DELIVERY_RETRY` after it
                     // kept the devices grey for 60 s more. A refusal by the
-                    // peer is not here: `run_exchange` records it.
+                    // peer is not here: `start_link_exchange` records it.
                     Some(err) => {
                         log::info!("[transport][ble] no connect to {peer_id} finished: {err}");
                         self.delivery.retry_after_failed_connect(peer_id);
@@ -917,11 +992,11 @@ impl BluetoothChannelService {
             {
                 return;
             }
-            match self.connect_for_session(peer_id, &found.address).await {
+            match self.connect_session(peer_id, &found.address).await {
                 Ok(link) => {
                     let address = found.address.clone();
                     drop(found);
-                    return self.run_exchange(peer_id, link, &address).await;
+                    return self.start_link_exchange(peer_id, link, &address).await;
                 }
                 Err(err) => last_error = Some(err),
             }
@@ -993,7 +1068,7 @@ impl BluetoothChannelService {
     /// The connect also stops when the pair or the channel goes while it
     /// runs: a connect that went on to its timeout after an unpair stopped
     /// the Add Device scan for up to 20 s.
-    async fn connect_for_session(
+    async fn connect_session(
         &self,
         peer_id: &str,
         address: &str,
@@ -1001,7 +1076,7 @@ impl BluetoothChannelService {
         let _connect_mark = self.scanner.begin_session_connect(peer_id);
         let connect = tokio::time::timeout(
             CONNECT_CANDIDATE_TIMEOUT,
-            self.connect_session(peer_id, address, SYNC_ALPN),
+            self.connect(peer_id, address, SYNC_ALPN),
         );
         let attempt = tokio::select! {
             biased;
@@ -1040,7 +1115,7 @@ impl BluetoothChannelService {
         }
     }
 
-    async fn run_exchange(&self, peer_id: &str, link: Box<dyn DataLink>, address: &str) {
+    async fn start_link_exchange(&self, peer_id: &str, link: Box<dyn DataLink>, address: &str) {
         self.delivery.forget_delivery_misses(peer_id);
         // The switch could have been turned off during the search.
         if !self.is_on(peer_id) {
@@ -1051,11 +1126,8 @@ impl BluetoothChannelService {
         };
         // Diagnostics only: nothing connects to a stored address.
         tokio::task::block_in_place(|| {
-            ChannelRepository::new(&mut self.pool.connection()).note_address(
-                peer_id,
-                ChannelKind::Bluetooth,
-                address,
-            );
+            self.channels
+                .record_address(peer_id, ChannelKind::Bluetooth, address);
         });
         let held = handlers
             .session
@@ -1064,6 +1136,7 @@ impl BluetoothChannelService {
                 peer_id,
                 ChannelKind::Bluetooth,
                 Box::new(|| {
+                    self.set_other_version(peer_id, false);
                     self.scanner.note_connected(peer_id);
                     log::info!("[transport][ble] holding a session with {peer_id} via {address}");
                 }),
@@ -1077,12 +1150,11 @@ impl BluetoothChannelService {
         // Endpoint hooks release only the ended iroh user.
     }
 
-    /// Works out again whether to advertise, from the stored channels and
-    /// the setups open now. Cheap; called whenever one of these can change.
-    /// The caller gives its connection (docs/db.md, rule 2).
-    pub fn refresh_advertising(&self, conn: &mut diesel::SqliteConnection) {
-        let any_channel_on = !ChannelRepository::new(conn)
-            .peers_with_channel_enabled(ChannelKind::Bluetooth)
+    /// Set advertisement visibility from the channel switches and Add Device mode.
+    pub fn set_advertising(&self) {
+        let any_channel_on = !self
+            .channels
+            .enabled_channel_peers(ChannelKind::Bluetooth)
             .is_empty();
         let advertiser = &self.advertiser;
         let wanted = any_channel_on || advertiser.in_add_mode();
@@ -1093,6 +1165,8 @@ impl BluetoothChannelService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repositories::{DbDataSource, DieselDbDataSource};
+    use crate::services::db::DbPool;
 
     /// ADR-0008 D12: a device not found is searched for again after 1, 5 and
     /// 15 minutes, then every 15 minutes.
@@ -1210,7 +1284,11 @@ mod tests {
     fn fixture(label: &str, device_id: &str) -> Fixture {
         let db_path =
             std::env::temp_dir().join(format!("fini-test-bluetooth-{label}-{}.db", Uuid::new_v4()));
-        pair_with_peer(&mut crate::services::db::open_db_at_path(&db_path));
+        let db: Arc<dyn DbDataSource> =
+            Arc::new(DieselDbDataSource::new(DbPool::open_for_test(&db_path)));
+        let devices = Arc::new(DeviceRepository::new(db.clone()));
+        let channels = Arc::new(ChannelRepository::new(db));
+        pair_with_peer(&devices, &channels);
         let secret_key = iroh::SecretKey::generate();
         let identity = Identity {
             device_id: device_id.to_string(),
@@ -1220,7 +1298,8 @@ mod tests {
         };
         let service = BluetoothChannelService::new(
             identity,
-            DbPool::open_for_test(&db_path),
+            devices,
+            channels,
             Arc::new(EventBus::default()),
         );
         let sessions = Arc::new(TestSessions::default());
@@ -1236,22 +1315,10 @@ mod tests {
     }
 
     /// Pairs with `PEER`, with its Bluetooth channel on.
-    fn pair_with_peer(conn: &mut diesel::SqliteConnection) {
-        use crate::schema::paired_devices;
-        use diesel::prelude::*;
-
-        diesel::insert_into(paired_devices::table)
-            .values((
-                paired_devices::peer_device_id.eq(PEER),
-                paired_devices::display_name.eq("Peer A"),
-                paired_devices::paired_at.eq("2026-04-07T00:00:00Z"),
-                paired_devices::last_seen_at.eq(Option::<String>::None),
-                paired_devices::pair_state.eq("paired"),
-            ))
-            .execute(conn)
-            .unwrap();
-        ChannelRepository::new(conn)
-            .configure(PEER, ChannelKind::Bluetooth, true, None)
+    fn pair_with_peer(devices: &DeviceRepository, channels: &ChannelRepository) {
+        devices.update(PEER, "Peer A", None).unwrap();
+        channels
+            .update(PEER, ChannelKind::Bluetooth, true, None)
             .unwrap();
     }
 
@@ -1340,9 +1407,7 @@ mod tests {
             "the exchange runs its delivery search"
         );
 
-        DeviceRepository::new(&mut service.pool.connection())
-            .remove(PEER)
-            .unwrap();
+        service.devices.delete(PEER).unwrap();
         wait_until("the exchange ends", Duration::from_secs(3), || {
             let ended = service.scanner.begin_exchange(PEER);
             if ended {
@@ -1352,7 +1417,7 @@ mod tests {
         })
         .await;
 
-        pair_with_peer(&mut service.pool.connection());
+        pair_with_peer(&service.devices, &service.channels);
         service.scanner.record_paired_heard(PEER, PEER_ADDRESS);
         service.start_exchange(PEER);
         wait_until(

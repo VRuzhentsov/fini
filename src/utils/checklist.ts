@@ -1,62 +1,33 @@
+export const ChecklistMode = { Draft: "draft", Active: "active", Compact: "compact", Readonly: "readonly" } as const;
+export type ChecklistMode = (typeof ChecklistMode)[keyof typeof ChecklistMode];
+
 export interface ChecklistItem {
-  id: string;
   text: string;
   checked: boolean;
 }
 
-/** New checklist item id. Falls back when `crypto.randomUUID` is unavailable (e.g. jsdom in
- * tests) — mirrors the same guard already used in src/stores/device.ts. */
-export function newChecklistItemId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
-}
-
-/**
- * Parses task-list lines (`- [ ] text` / `- [x] text`) with an optional trailing hidden id token
- * (`<!--k=id-->`) out of a quest's `description`. Mirrors src-tauri/src/models/checklist.rs
- * `parse` — kept in sync manually since the two run in different languages.
- */
+/** Task lines are text, with no stored item ids. */
 export function parseChecklist(src: string | null | undefined): ChecklistItem[] {
   if (!src) return [];
-  const items: ChecklistItem[] = [];
-  for (const rawLine of src.split("\n")) {
-    const line = rawLine.trim();
-    let checked: boolean;
-    let rest: string;
-    if (line.startsWith("- [ ] ")) {
-      checked = false;
-      rest = line.slice(6);
-    } else if (line.startsWith("- [x] ") || line.startsWith("- [X] ")) {
-      checked = true;
-      rest = line.slice(6);
-    } else {
-      continue;
-    }
-
-    const idMatch = rest.match(/<!--k=([^>]*)-->$/);
-    if (idMatch) {
-      items.push({
-        id: idMatch[1],
-        text: rest.slice(0, idMatch.index).trimEnd(),
-        checked,
-      });
-    } else {
-      items.push({ id: newChecklistItemId(), text: rest, checked });
-    }
-  }
-  return items;
+  return src.split("\n").flatMap((line) => {
+    const match = line.trim().match(/^- \[([ xX])\] (.*)$/);
+    return match ? [{ text: match[2], checked: match[1].toLowerCase() === "x" }] : [];
+  });
 }
 
-export function serializeChecklist(items: ChecklistItem[]): string {
-  return items
-    .map((it) => `- [${it.checked ? "x" : " "}] ${it.text} <!--k=${it.id}-->`)
-    .join("\n");
+export function serializeChecklist(items: ChecklistItem[], source?: string | null): string {
+  const lines = items.map((item) => `- [${item.checked ? "x" : " "}] ${item.text}`);
+  if (!source) return lines.join("\n");
+  let index = 0;
+  const text = source.split("\n").flatMap((line) => {
+    if (!/^- \[([ xX])\] /.test(line.trim())) return [line];
+    const value = lines[index++];
+    return value === undefined ? [] : [value];
+  });
+  return [...text, ...lines.slice(index)].join("\n");
 }
 
-/** `[done, total]` counts, for list/editor badges. */
 export function checklistCounts(src: string | null | undefined): [number, number] {
   const items = parseChecklist(src);
-  return [items.filter((it) => it.checked).length, items.length];
+  return [items.filter((item) => item.checked).length, items.length];
 }

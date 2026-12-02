@@ -163,7 +163,7 @@ watch(
 );
 
 onMounted(() => {
-  void spaceStore.fetchSpaces();
+  void spaceStore.listSpaces();
 });
 
 function dismissDialog() {
@@ -210,8 +210,8 @@ async function confirmDialog() {
 
   try {
     if (dialog.kind === "approve") {
-      await spaceSyncStore.approvePendingSpaceSyncRequest(dialog.peerDeviceId, dialog.spaceId);
-      await spaceStore.fetchSpaces();
+      await spaceSyncStore.acceptPendingSpaceSyncRequest(dialog.peerDeviceId, dialog.spaceId);
+      await spaceStore.listSpaces();
       deferredKey.value = null;
       return;
     }
@@ -223,14 +223,14 @@ async function confirmDialog() {
       return;
     }
 
-    await spaceSyncStore.resolveCustomSpaceMapping(
+    await spaceSyncStore.setCustomSpaceMapping(
       dialog.peerDeviceId,
       incomingSpace.space_id,
       activeResolutionMode.value,
       activeResolutionMode.value === "use_existing" ? existingSpaceId : undefined,
       incomingSpace.name,
     );
-    await spaceStore.fetchSpaces();
+    await spaceStore.listSpaces();
     deferredKey.value = null;
   } catch (err) {
     error.value = String(err);

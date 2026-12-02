@@ -176,8 +176,8 @@ impl BluetoothChannelService {
     /// connection over Bluetooth to the key pinned for the pair, which TLS
     /// proves (ADR-0009 D8). A device at that address holding another key
     /// fails the handshake, so this also confirms the candidate is the peer.
-    /// `alpn`: `SYNC_ALPN` for a session, `PEER_ALPN` for `AddChannel`.
-    pub async fn connect_session(
+    /// `alpn`: `SYNC_ALPN` for a session, `PEER_ALPN` for paired-device identify.
+    pub async fn connect(
         &self,
         peer_id: &str,
         address: &str,
@@ -201,7 +201,27 @@ impl BluetoothChannelService {
             tokio::time::timeout(SESSION_CONNECT_TIMEOUT, endpoint.connect(addr, alpn))
                 .await
                 .map_err(|_| format!("bluetooth connect to {address} timed out"))?
-                .map_err(|err| format!("bluetooth connect to {address} failed: {err}"))?;
+                .map_err(|err| {
+                    use iroh::endpoint::{
+                        ConnectError, ConnectingError, ConnectionError, TransportErrorCode,
+                    };
+                    let connection_error = match &err {
+                        ConnectError::Connecting {
+                            source: ConnectingError::ConnectionError { source, .. },
+                            ..
+                        }
+                        | ConnectError::Connection { source, .. } => Some(source),
+                        _ => None,
+                    };
+                    if alpn == SYNC_ALPN
+                        && matches!(connection_error,
+                            Some(ConnectionError::ConnectionClosed(close))
+                                if close.error_code == TransportErrorCode::crypto(0x78))
+                    {
+                        self.set_other_version(peer_id, true);
+                    }
+                    format!("bluetooth connect to {address} failed: {err}")
+                })?;
         let link = IrohDataLink::open(
             ChannelKind::Bluetooth,
             connection,

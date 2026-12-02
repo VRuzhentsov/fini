@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use crate::models::channel::ChannelKind;
-use crate::repositories::{ChannelRepository, Repository};
+use crate::repositories::ChannelRepository;
 
 /// A live, point-to-point connection to one peer. Moves whole byte
 /// messages; framing is the link's concern, not the caller's.
@@ -136,17 +136,15 @@ pub trait ChannelService: Send + Sync {
     /// The kind of this channel.
     fn kind(&self) -> ChannelKind;
 
-    /// The database this channel reads the pairs from.
-    fn pool(&self) -> &crate::services::db::DbPool;
+    /// The injected repository of this channel's local settings.
+    fn channels(&self) -> &ChannelRepository;
 
-    /// Whether the pair with `peer_device_id` has this channel and it is on
-    /// now, read from the database each time. A removed pair, a removed
-    /// channel, and a channel that is off all give `false`.
     fn is_on(&self, peer_device_id: &str) -> bool {
-        tokio::task::block_in_place(|| {
-            let mut conn = self.pool().connection();
-            ChannelRepository::new(&mut conn).is_enabled(peer_device_id, self.kind())
-        })
+        self.channels().is_enabled(peer_device_id, self.kind())
+    }
+
+    fn has_other_version(&self, _peer_device_id: &str) -> bool {
+        false
     }
 
     /// The handlers of the links this channel gives (D15). The app start
@@ -176,7 +174,7 @@ pub trait ChannelService: Send + Sync {
 
     /// Keeps a session with every paired device that has this channel on:
     /// called on each SpaceSync tick.
-    fn keep_serving(self: Arc<Self>) {}
+    fn connect_paired_devices(self: Arc<Self>) {}
 
     /// Whether this device connects to the peer on this channel now: to
     /// settle two connections that cross.
@@ -492,8 +490,9 @@ pub mod iroh_link {
     /// handshake fails. Who the peer is, is the key the handshake proved; there
     /// is no auth frame (2026-10-13: TLS only). Version 5: a repeating quest is
     /// one quest with its occurrence marks (ADR-0012 D11). Version 6: a
-    /// quest's `order_rank` is a rank key (text), not a decimal.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/6";
+    /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
+    /// space version vectors and Loro updates replace entity events.
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/7";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.
@@ -700,39 +699,6 @@ pub mod iroh_link {
 // ---- The data that the channels carry and give ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncEventEnvelope {
-    pub event_id: String,
-    pub correlation_id: String,
-    pub origin_device_id: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub space_id: String,
-    pub op_type: String,
-    pub payload: Option<String>,
-    pub updated_at: String,
-    pub created_at: String,
-}
-
-impl SyncEventEnvelope {
-    /// Whether this change wins over `existing`, a change to the same
-    /// entity: the newer `updated_at` wins; on a tie the lower
-    /// `origin_device_id`, then the lower `event_id`.
-    pub fn wins_over(&self, existing: &SyncEventEnvelope) -> bool {
-        match self.updated_at.cmp(&existing.updated_at) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => {
-                match self.origin_device_id.cmp(&existing.origin_device_id) {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Greater => false,
-                    std::cmp::Ordering::Equal => self.event_id < existing.event_id,
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomSpaceDescriptor {
     pub space_id: String,
     pub name: String,
@@ -812,17 +778,13 @@ pub enum PeerFrame {
     PairAccept(PairAcceptPayload),
     #[serde(rename = "pair_complete")]
     PairComplete(PairCompletePayload),
-    #[serde(rename = "sync_event")]
-    SyncEvent(SyncEventEnvelope),
-    #[serde(rename = "ack")]
-    Ack { event_id: String },
-    #[serde(rename = "bootstrap_start")]
-    BootstrapStart { space_id: String },
-    #[serde(rename = "bootstrap_end")]
-    BootstrapEnd {
+    #[serde(rename = "space_version_vector")]
+    SpaceVersionVector {
         space_id: String,
-        completed_at: String,
+        version_vector: String,
     },
+    #[serde(rename = "space_updates")]
+    SpaceUpdates { space_id: String, updates: String },
     #[serde(rename = "space_mapping_update")]
     SpaceMappingUpdate {
         mapped_space_ids: Vec<String>,

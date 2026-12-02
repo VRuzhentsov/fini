@@ -1,21 +1,17 @@
-//! The quest commands: the UI's calls that read and change quests. A write
-//! saves the quest and its sync outbox rows in one transaction, then
-//! publishes `QuestChanged` or `QuestDeleted`; the reminders and sync react
-//! to the event (docs/db.md, rules 4-7).
+//! Quest commands publish facts from the selected state before and after a write.
 
 use std::sync::Arc;
 
 use chrono::Utc;
+#[cfg(test)]
 use diesel::sqlite::SqliteConnection;
 use tauri::{Manager, State};
 
 use crate::models::{
-    CreateQuestInput, EditScope, Event, Quest, QuestFieldPatch, QuestPlacement, QuestUpdatePatch,
+    CreateQuestInput, EditScope, ListQuestsInput, Quest, QuestPlacement, QuestUpdatePatch,
     UpdateQuestCommandInput, UpdateQuestInputBuilder, OCCURRENCE_COMPLETED,
 };
-use crate::repositories::quest_repository::{append_focus_history, QuestChange};
-use crate::repositories::{OutboxRepository, QuestRepository, ReminderRepository, Repository};
-use crate::services::db::{DbPool, WriteTransaction};
+use crate::repositories::{QuestRepository, ReminderRepository, SpaceDocDataSource};
 use crate::services::event_bus_service::EventBus;
 use crate::services::space_sync_service::SpaceSyncService;
 
@@ -26,29 +22,26 @@ type SpaceSync<'a> = State<'a, Arc<SpaceSyncService>>;
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn get_quests(state: State<DbPool>) -> Result<Vec<Quest>, String> {
-    let mut conn = state.get()?;
-    QuestRepository::new(&mut conn).all()
+pub fn quest_list(
+    quests: State<Arc<QuestRepository>>,
+    input: ListQuestsInput,
+) -> Result<Vec<Quest>, String> {
+    quests.list(input)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn create_quest(
-    pool: State<DbPool>,
+pub fn quest_create(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
     input: CreateQuestInput,
 ) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
-    let quest = pool.get()?.write_transaction(|conn| {
-        let quest = QuestRepository::new(conn).create(input)?;
-        OutboxRepository::new(conn).record_quest(device_id, &quest.space_id, &quest.id)?;
-        Ok(quest)
-    })?;
-    bus.publish(Event::QuestChanged {
-        quest: quest.clone(),
-    });
-    Ok(quest)
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.create(input)
+    })
 }
 
 /// Complete a quest from a notification action. Logs errors rather than
@@ -56,9 +49,11 @@ pub fn create_quest(
 /// repeating quest it closes the oldest open occurrence, as a tap on
 /// Complete does (ADR-0012 D6, D7).
 #[cfg(any(feature = "ui-plane", test))]
-pub fn complete_quest_for_notification(app: &tauri::AppHandle, quest_id: &str) {
-    let (Some(db), Some(space_sync), Some(bus)) = (
-        app.try_state::<DbPool>(),
+pub fn complete_quest(app: &tauri::AppHandle, quest_id: &str) {
+    let (Some(quests), Some(docs), Some(reminders), Some(space_sync), Some(bus)) = (
+        app.try_state::<Arc<QuestRepository>>(),
+        app.try_state::<Arc<dyn SpaceDocDataSource>>(),
+        app.try_state::<Arc<ReminderRepository>>(),
         app.try_state::<Arc<SpaceSyncService>>(),
         app.try_state::<Arc<EventBus>>(),
     ) else {
@@ -66,82 +61,58 @@ pub fn complete_quest_for_notification(app: &tauri::AppHandle, quest_id: &str) {
         return;
     };
 
-    let mut conn = db.connection();
-    let device_id = space_sync.identity().device_id.clone();
-
-    let quest: Quest = match QuestRepository::new(&mut conn).get(quest_id) {
-        Ok(q) => q,
-        Err(e) => {
-            eprintln!("[notification] complete: quest not found {quest_id}: {e}");
-            return;
-        }
-    };
-    let patch = QuestUpdatePatch {
-        input: UpdateQuestInputBuilder::default()
+    let patch = QuestUpdatePatch::unchanged(
+        UpdateQuestInputBuilder::default()
             .status(OCCURRENCE_COMPLETED)
             .build(),
-        description: QuestFieldPatch::Unchanged,
-        due: QuestFieldPatch::Unchanged,
-        due_time: QuestFieldPatch::Unchanged,
-        repeat_rule: QuestFieldPatch::Unchanged,
-    };
-    let written = conn.write_transaction(|conn| {
-        let change = QuestRepository::new(conn).update(
-            quest_id,
-            patch,
-            EditScope::All,
-            None,
-            Some(&device_id),
-        )?;
-        OutboxRepository::new(conn).record_change(&device_id, &quest.space_id, &change)?;
-        Ok(change.quest)
+    );
+    let written = update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.update(quest_id, patch, EditScope::All, None, None)
     });
-    match written {
-        Ok(quest) => bus.publish(Event::QuestChanged { quest }),
-        Err(e) => eprintln!("[notification] complete: update failed for {quest_id}: {e}"),
+    if let Err(error) = written {
+        eprintln!("[notification] complete: update failed for {quest_id}: {error}");
     }
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn get_active_focus(state: State<DbPool>) -> Result<Option<Quest>, String> {
-    let mut conn = state.get()?;
-    QuestRepository::new(&mut conn).focus(Utc::now())
+pub fn quest_find_focus(quests: State<Arc<QuestRepository>>) -> Result<Option<Quest>, String> {
+    quests.focus(Utc::now())
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn set_focus(state: State<DbPool>, id: String) -> Result<Quest, String> {
-    let mut conn = state.get()?;
-    QuestRepository::new(&mut conn).set_focus(&id, "manual")
+pub fn quest_set_focus(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
+    space_sync: SpaceSync,
+    bus: Bus,
+    id: String,
+) -> Result<Quest, String> {
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.set_focus(&id, "manual")
+    })
 }
 
 /// `input.scope` and `input.period_key` apply to a repeating quest only
 /// (ADR-0012 D8).
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn update_quest(
-    pool: State<DbPool>,
+pub fn quest_update(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
     id: String,
     input: UpdateQuestCommandInput,
 ) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
     let scope = EditScope::parse(input.scope.as_deref())?;
     let period_key = input.period_key.clone();
-    write_change(&pool, &bus, device_id, &id, |conn| {
-        let change = QuestRepository::new(conn).update(
-            &id,
-            input.into_patch(),
-            scope,
-            period_key.as_deref(),
-            Some(device_id),
-        )?;
-        if change.restore_should_focus {
-            append_focus_history(conn, &change.quest.id, &change.quest.space_id, "restore")?;
-        }
-        Ok(change)
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        let change = quests.update(&id, input.into_patch(), scope, period_key.as_deref(), None)?;
+        Ok(change.quest)
     })
 }
 
@@ -150,217 +121,107 @@ pub fn update_quest(
 /// moved quest, all quests after a rebalance.
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn move_quest(
-    pool: State<DbPool>,
+pub fn quest_move(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
     id: String,
     placement: QuestPlacement,
 ) -> Result<Vec<Quest>, String> {
-    let device_id = &space_sync.identity().device_id;
-    let quests = pool.get()?.write_transaction(|conn| {
-        let written = QuestRepository::new(conn).move_quest(&id, &placement)?;
-        OutboxRepository::new(conn).record_quests(device_id, &written)?;
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        let written = quests.move_quest(&id, &placement)?;
         written
             .iter()
-            .map(|quest_id| QuestRepository::new(conn).resolved(quest_id))
+            .map(|quest_id| quests.resolved(quest_id))
             .collect::<Result<Vec<_>, _>>()
-    })?;
-    for quest in &quests {
-        bus.publish(Event::QuestChanged {
-            quest: quest.clone(),
-        });
-    }
-    Ok(quests)
+    })
 }
 
 /// "Complete through today" (ADR-0012 D7).
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn complete_quest_through_today(
-    pool: State<DbPool>,
+pub fn quest_complete_open_days(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
     id: String,
 ) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
-    write_change(&pool, &bus, device_id, &id, |conn| {
-        QuestRepository::new(conn).complete_through_today(&id, Some(device_id))
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests
+            .complete_open_days(&id, None)
+            .map(|change| change.quest)
     })
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn delete_quest(
-    pool: State<DbPool>,
+pub fn quest_delete(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
     id: String,
 ) -> Result<(), String> {
-    let reminders = pool.get()?.write_transaction(|conn| {
-        let quest = QuestRepository::new(conn).get(&id)?;
-        let reminders = ReminderRepository::new(conn).list_for_quest(&id)?;
-        OutboxRepository::new(conn).emit_sync_event(
-            &space_sync.identity().device_id,
-            "quest",
-            &id,
-            &quest.space_id,
-            "delete",
-            None,
-        )?;
-        QuestRepository::new(conn).delete(&id)?;
-        Ok(reminders)
-    })?;
-    bus.publish(Event::QuestDeleted {
-        quest_id: id,
-        reminders,
-    });
-    Ok(())
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.delete(&id).map(|_| ())
+    })
 }
 
-/// Writes one change of quest `id` and its outbox rows in one transaction,
-/// then publishes `QuestChanged`. `write` makes the change on the
-/// transaction's connection.
+/// Compare domain state even when a device-row write fails after the doc write.
 #[cfg(any(feature = "ui-plane", test))]
-fn write_change(
-    pool: &DbPool,
+fn update_quest<T>(
+    docs: &dyn SpaceDocDataSource,
+    reminders: &ReminderRepository,
+    space_sync: &SpaceSyncService,
     bus: &EventBus,
-    device_id: &str,
-    id: &str,
-    write: impl FnOnce(&mut SqliteConnection) -> Result<QuestChange, String>,
-) -> Result<Quest, String> {
-    let quest = pool.get()?.write_transaction(|conn| {
-        let previous_space_id = QuestRepository::new(conn).get(id)?.space_id;
-        let change = write(conn)?;
-        OutboxRepository::new(conn).record_change(device_id, &previous_space_id, &change)?;
-        Ok(change.quest)
-    })?;
-    bus.publish(Event::QuestChanged {
-        quest: quest.clone(),
-    });
-    Ok(quest)
+    write: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _ = (docs, reminders, bus);
+    space_sync.update_local(false, write)
 }
-
-// ── Checklist commands (issue #128) ─────────────────────────────────────────
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn add_checklist_item(
-    pool: State<DbPool>,
+pub fn quest_restore(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
-    quest_id: String,
-    text: String,
-    scope: Option<String>,
+    id: String,
 ) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
-    let scope = EditScope::parse(scope.as_deref())?;
-    write_change(&pool, &bus, device_id, &quest_id, |conn| {
-        QuestRepository::new(conn).add_checklist_item(&quest_id, &text, scope, Some(device_id))
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.restore(&id)
     })
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn toggle_checklist_item(
-    pool: State<DbPool>,
-    space_sync: SpaceSync,
-    bus: Bus,
-    quest_id: String,
-    item_id: String,
-    checked: bool,
-    period_key: Option<String>,
-) -> Result<Quest, String> {
-    write_change(
-        &pool,
-        &bus,
-        &space_sync.identity().device_id,
-        &quest_id,
-        |conn| {
-            QuestRepository::new(conn).toggle_checklist_item(
-                &quest_id,
-                &item_id,
-                checked,
-                period_key.as_deref(),
-            )
-        },
-    )
+pub fn quest_list_history(
+    quests: State<Arc<QuestRepository>>,
+    id: String,
+    field: String,
+) -> Result<Vec<Quest>, String> {
+    quests.list_history(&id, &field)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn edit_checklist_item(
-    pool: State<DbPool>,
+pub fn quest_purge(
+    quests: State<Arc<QuestRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
     space_sync: SpaceSync,
     bus: Bus,
-    quest_id: String,
-    item_id: String,
-    text: String,
-    scope: Option<String>,
-) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
-    let scope = EditScope::parse(scope.as_deref())?;
-    write_change(&pool, &bus, device_id, &quest_id, |conn| {
-        QuestRepository::new(conn).edit_checklist_item_text(
-            &quest_id,
-            &item_id,
-            &text,
-            scope,
-            Some(device_id),
-        )
+) -> Result<Vec<String>, String> {
+    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
+        quests.purge()
     })
-}
-
-#[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn remove_checklist_item(
-    pool: State<DbPool>,
-    space_sync: SpaceSync,
-    bus: Bus,
-    quest_id: String,
-    item_id: String,
-    scope: Option<String>,
-) -> Result<Quest, String> {
-    let device_id = &space_sync.identity().device_id;
-    let scope = EditScope::parse(scope.as_deref())?;
-    write_change(&pool, &bus, device_id, &quest_id, |conn| {
-        QuestRepository::new(conn).remove_checklist_item(
-            &quest_id,
-            &item_id,
-            scope,
-            Some(device_id),
-        )
-    })
-}
-
-#[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reorder_checklist(
-    pool: State<DbPool>,
-    space_sync: SpaceSync,
-    bus: Bus,
-    quest_id: String,
-    ordered_item_ids: Vec<String>,
-    scope: Option<String>,
-) -> Result<Quest, String> {
-    let scope = EditScope::parse(scope.as_deref())?;
-    write_change(
-        &pool,
-        &bus,
-        &space_sync.identity().device_id,
-        &quest_id,
-        |conn| QuestRepository::new(conn).reorder_checklist(&quest_id, &ordered_item_ids, scope),
-    )
-}
-
-#[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn get_checklist_activity(
-    state: State<DbPool>,
-    quest_id: String,
-) -> Result<Vec<crate::models::ChecklistActivity>, String> {
-    let mut conn = state.get()?;
-    QuestRepository::new(&mut conn).get_checklist_activity(&quest_id)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

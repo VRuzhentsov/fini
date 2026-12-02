@@ -1,14 +1,12 @@
 import { computed, onMounted, ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useBackupStore, type BackupConflict, type BackupConflictResolutionInput, type BackupSpaceMappingInput, type BackupSpaceMappingRequest } from "../stores/backup";
-import { useQuestStore } from "../stores/quest";
 import { useSpaceStore, isBuiltinSpace } from "../stores/space";
 import { useToast } from "./useToast";
 
 export function useBackupImport(onSuccess?: () => void) {
   const backupStore = useBackupStore();
   const spaceStore = useSpaceStore();
-  const questStore = useQuestStore();
   const toast = useToast();
 
   const path = ref<string | null>(null);
@@ -24,7 +22,7 @@ export function useBackupImport(onSuccess?: () => void) {
 
   const selectableSpaces = computed(() => spaceStore.spaces.filter((s) => !isBuiltinSpace(s.id)));
 
-  onMounted(() => { void spaceStore.fetchSpaces(); });
+  onMounted(() => { void spaceStore.listSpaces(); });
 
   async function startImport() {
     error.value = null;
@@ -53,7 +51,7 @@ export function useBackupImport(onSuccess?: () => void) {
     loading.value = true;
     error.value = null;
     try {
-      const result = await backupStore.preflightImport(path.value, mappings.value);
+      const result = await backupStore.compareImport(path.value, mappings.value);
       const pending = result.required_space_mappings;
       totalMappings.value = pending.length;
 
@@ -108,8 +106,8 @@ export function useBackupImport(onSuccess?: () => void) {
     applying.value = true;
     error.value = null;
     try {
-      await backupStore.applyImport(path.value, mappings.value, resolutions);
-      await Promise.all([spaceStore.fetchSpaces(), questStore.fetchQuests(), questStore.fetchActiveQuest()]);
+      await backupStore.importBackup(path.value, mappings.value, resolutions);
+
       toast.show("Backup imported", "success", 3000);
       cancelImport();
       onSuccess?.();

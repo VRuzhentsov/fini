@@ -4,7 +4,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useBackupStore } from "../../stores/backup";
 import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
-import { useQuestStore } from "../../stores/quest";
+import { Deleted, QuestOrder, useQuestStore } from "../../stores/quest";
 import { useToast } from "../../composables/useToast";
 
 const emit = defineEmits<{ close: []; exported: [path: string] }>();
@@ -90,8 +90,8 @@ async function exportSelected() {
 }
 
 onMounted(() => {
-  void spaceStore.fetchSpaces();
-  void questStore.fetchQuests();
+  void spaceStore.listSpaces();
+  void questStore.listQuests({ filter: { deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null });
 });
 </script>
 

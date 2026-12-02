@@ -1,92 +1,126 @@
-use diesel::sqlite::SqliteConnection;
+use std::sync::Arc;
+
+#[cfg(any(feature = "ui-plane", test))]
+use std::collections::HashSet;
+#[cfg(all(any(feature = "ui-plane", test), not(mobile)))]
+use tauri::Manager;
 #[cfg(any(feature = "ui-plane", test))]
 use tauri::{AppHandle, State};
 
-#[cfg(any(feature = "ui-plane", test))]
-use crate::models::Space;
-use crate::models::{CreateReminderInput, Quest, Reminder};
-use crate::repositories::{ReminderRepository, Repository};
-
-use crate::repositories::QuestRepository;
-#[cfg(any(feature = "ui-plane", test))]
+use crate::models::{CreateReminderInput, Quest, Reminder, UpdateReminderInput};
+use crate::repositories::{QuestRepository, ReminderRepository, SpaceDocDataSource};
 use crate::services::db::DbPool;
 #[cfg(any(feature = "ui-plane", test))]
 use crate::services::notification;
 
-/// Owns reminder reconciliation after quest persistence succeeds.
-pub struct ReminderService<'a> {
-    repository: ReminderRepository<'a>,
+/// Keeps device reminders consistent with the selected quest.
+pub struct ReminderService {
+    reminders: Arc<ReminderRepository>,
+    quests: Arc<QuestRepository>,
+    docs: Arc<dyn SpaceDocDataSource>,
+    #[cfg(any(feature = "ui-plane", test))]
+    pool: DbPool,
 }
 
-impl<'a> ReminderService<'a> {
-    pub fn new(conn: &'a mut SqliteConnection) -> Self {
+impl ReminderService {
+    pub fn new(
+        reminders: Arc<ReminderRepository>,
+        quests: Arc<QuestRepository>,
+        docs: Arc<dyn SpaceDocDataSource>,
+        pool: DbPool,
+    ) -> Self {
+        #[cfg(not(any(feature = "ui-plane", test)))]
+        let _ = pool;
         Self {
-            repository: ReminderRepository::new(conn),
+            reminders,
+            quests,
+            docs,
+            #[cfg(any(feature = "ui-plane", test))]
+            pool,
         }
     }
 
-    #[cfg(feature = "cli-plane")]
-    pub fn reconcile(&mut self, quest: &Quest) -> Result<(), String> {
-        if quest.status == "active" && quest.due.is_some() {
-            self.upsert_for_quest(quest).map(|_| ())
-        } else {
-            self.repository.delete_for_quest(&quest.id)
+    /// The CLI changes rows only. A deleted stored key keeps its rows.
+    pub fn update_reminders(&self, quest_id: &str) -> Result<(), String> {
+        match self.reminder_target(quest_id)? {
+            Some(_) => self.update_due_reminder(quest_id).map(|_| ()),
+            None => {
+                if self
+                    .docs
+                    .get_quest(quest_id)?
+                    .is_some_and(|quest| quest.deleted_at.is_some())
+                {
+                    return Ok(());
+                }
+                self.delete_quest_reminders(quest_id)
+            }
         }
     }
 
-    pub fn upsert_for_quest(&mut self, quest: &Quest) -> Result<Reminder, String> {
-        self.repository.upsert_for_quest(&quest.id)
+    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Reminder, String> {
+        self.quests.get(quest_id)?;
+        self.reminders.update_due_reminder(quest_id)
     }
 
-    #[cfg(feature = "cli-plane")]
-    pub fn delete_for_quest(&mut self, quest_id: &str) -> Result<(), String> {
-        self.repository.delete_for_quest(quest_id)
+    pub fn delete_quest_reminders(&self, quest_id: &str) -> Result<(), String> {
+        self.reminders.delete_quest_reminders(quest_id)
     }
 
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn get(&mut self, id: &str) -> Result<Reminder, String> {
-        self.repository.get(id)
+    pub fn get(&self, id: &str) -> Result<Reminder, String> {
+        let reminder = self.reminders.get(id)?;
+        self.quests.get(&reminder.quest_id)?;
+        Ok(reminder)
     }
 
-    /// The reminders of a quest as the CLI and the UI read them: each with
-    /// its moment in `due_at_utc`, also when the moment is computed.
-    pub fn list_for_quest(&mut self, quest_id: &str) -> Result<Vec<Reminder>, String> {
-        let reminders = self.repository.list_for_quest(quest_id)?;
-        let shown = self.shown_quest(quest_id)?;
-        Ok(reminders
+    /// Read moments through a live quest, never through an orphan row.
+    pub fn list(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
+        let Some(stored) = self.docs.get_quest(quest_id)? else {
+            self.delete_quest_reminders(quest_id)?;
+            return Ok(Vec::new());
+        };
+        if stored.deleted_at.is_some() {
+            return Ok(Vec::new());
+        }
+        let target = self.shown_quest(quest_id)?;
+        Ok(self
+            .reminders
+            .list(quest_id)?
             .into_iter()
-            .map(|reminder| match &shown {
+            .map(|reminder| match &target {
                 Some(quest) => reminder.with_moment(quest),
                 None => reminder,
             })
             .collect())
     }
 
-    #[cfg(feature = "cli-plane")]
-    pub fn create(&mut self, input: CreateReminderInput) -> Result<Reminder, String> {
-        let reminder = self.repository.create(input)?;
-        self.readable(reminder)
+    pub fn create(&self, input: CreateReminderInput) -> Result<Reminder, String> {
+        self.quests.get(&input.quest_id)?;
+        let reminder = self.reminders.create(input)?;
+        self.shown_reminder(reminder)
     }
 
-    /// The quest that a reminder's moment is computed from: the quest, or
-    /// for a repeating quest its next open day (ADR-0012 D9). `None` for a
-    /// repeating quest with no open day left.
-    fn shown_quest(&mut self, quest_id: &str) -> Result<Option<Quest>, String> {
-        if QuestRepository::new(self.repository.conn).is_repeating(quest_id)? {
-            return self.armed_day(quest_id);
+    pub fn update(&self, id: &str, input: UpdateReminderInput) -> Result<Reminder, String> {
+        self.get(id)?;
+        self.reminders.update(id, input)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        self.reminders.delete(id)
+    }
+
+    fn shown_quest(&self, quest_id: &str) -> Result<Option<Quest>, String> {
+        if self.quests.is_repeating(quest_id)? {
+            self.armed_day(quest_id)
+        } else {
+            self.quests.get(quest_id).map(Some)
         }
-        QuestRepository::new(self.repository.conn)
-            .get(quest_id)
-            .map(Some)
     }
 
-    /// The day a repeating quest's reminders are armed for (ADR-0012 D9):
-    /// the first open day from today on on which one of its reminders is
-    /// still to come. With no reminder yet, the day's due moment counts.
-    pub fn armed_day(&mut self, quest_id: &str) -> Result<Option<Quest>, String> {
-        let reminders = self.repository.list_for_quest(quest_id)?;
+    /// The first open day with a reminder moment still to come.
+    pub fn armed_day(&self, quest_id: &str) -> Result<Option<Quest>, String> {
+        let reminders = self.reminders.list(quest_id)?;
         let now = chrono::Utc::now();
-        QuestRepository::new(self.repository.conn).reminder_occurrence(quest_id, |day| {
+        self.quests.reminder_occurrence(quest_id, |day| {
             if reminders.is_empty() {
                 return day.due_at().is_some_and(|at| at > now);
             }
@@ -96,293 +130,376 @@ impl<'a> ReminderService<'a> {
         })
     }
 
-    /// One reminder as the readers get it (see `list_for_quest`).
-    fn readable(&mut self, reminder: Reminder) -> Result<Reminder, String> {
+    fn shown_reminder(&self, reminder: Reminder) -> Result<Reminder, String> {
         Ok(match self.shown_quest(&reminder.quest_id)? {
             Some(quest) => reminder.with_moment(&quest),
             None => reminder,
         })
     }
 
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn update(
-        &mut self,
-        id: &str,
-        input: crate::models::UpdateReminderInput,
-    ) -> Result<Reminder, String> {
-        self.repository.update(id, input)
-    }
-
-    #[cfg(feature = "cli-plane")]
-    pub fn delete(&mut self, id: &str) -> Result<(), String> {
-        self.repository.delete(id)
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    fn cancel_scheduled(&mut self, app: &AppHandle, reminder: &Reminder) {
-        if let Some(notification_id) = &reminder.scheduled_notification_id {
-            notification::cancel_reminder(app, notification_id);
+    fn reminder_target(&self, quest_id: &str) -> Result<Option<Quest>, String> {
+        let Some(stored) = self.docs.get_quest(quest_id)? else {
+            return Ok(None);
+        };
+        if stored.deleted_at.is_some() {
+            return Ok(None);
         }
-        notification::cancel_in_process(app, &reminder.id);
+        let quest = self.quests.get(quest_id)?;
+        if quest.status != "active" {
+            return Ok(None);
+        }
+        if self.quests.is_repeating(quest_id)? {
+            return self.armed_day(quest_id);
+        }
+        Ok(quest.due.is_some().then_some(quest))
     }
 
     #[cfg(any(feature = "ui-plane", test))]
-    pub fn reconcile_with_notifications(
-        &mut self,
+    pub(crate) fn import_notification_data(&self, app: &AppHandle) -> Result<(), String> {
+        #[cfg(not(mobile))]
+        {
+            use crate::services::space_sync_service::SpaceSyncService;
+
+            if let Some(sync) = app.try_state::<Arc<SpaceSyncService>>() {
+                for id in sync.compare_cli_updates()? {
+                    self.schedule_reminders(app, &id)?;
+                }
+            } else {
+                // Startup can precede the event bus and SpaceSync composition.
+                self.docs.compare_update_files()?;
+            }
+        }
+        #[cfg(mobile)]
+        let _ = app;
+        Ok(())
+    }
+
+    /// Import durable CLI writes before reading a notification target.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn notification_context(
+        &self,
         app: &AppHandle,
-        quest: &Quest,
-        space: &Space,
+        id: &str,
+    ) -> Result<Option<(Reminder, Quest, crate::models::Space)>, String> {
+        self.import_notification_data(app)?;
+        let reminder = self.reminders.get(id)?;
+        let Some(stored) = self.docs.get_quest(&reminder.quest_id)? else {
+            self.delete_quest_reminders(&reminder.quest_id)?;
+            return Ok(None);
+        };
+        if stored.deleted_at.is_some() {
+            return Ok(None);
+        }
+        let (stored, space) = self.quests.get_quest_space(&reminder.quest_id)?;
+        if stored.status != "active" {
+            return Ok(None);
+        }
+        let now = chrono::Utc::now();
+        let target = self.quests.missed_reminder_occurrence(&stored, |day| {
+            reminder.moment(day).is_some_and(|at| at <= now)
+        })?;
+        let target = match target {
+            Some(quest) => Some(quest),
+            None => self.reminder_target(&stored.id)?,
+        };
+        Ok(target
+            .filter(|quest| {
+                quest.status == "active" && quest.due.is_some() && reminder.moment(quest).is_some()
+            })
+            .map(|quest| (reminder, quest, space)))
+    }
+
+    /// Read the current row and the same open day immediately before delivery.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn notification_target(
+        &self,
+        app: &AppHandle,
+        expected: &Reminder,
+        target: &Quest,
+    ) -> Result<Option<(Quest, crate::models::Space)>, String> {
+        use crate::models::{parse_period_key, RepeatingQuest};
+
+        self.import_notification_data(app)?;
+        let current = self.reminders.get(&expected.id)?;
+        if current.quest_id != expected.quest_id
+            || current.kind != expected.kind
+            || current.mm_offset != expected.mm_offset
+            || current.due_at_utc != expected.due_at_utc
+        {
+            return Ok(None);
+        }
+        let Some(stored) = self.docs.get_quest(&current.quest_id)? else {
+            self.delete_quest_reminders(&current.quest_id)?;
+            return Ok(None);
+        };
+        if stored.deleted_at.is_some() {
+            return Ok(None);
+        }
+        let (stored, space) = self.quests.get_quest_space(&current.quest_id)?;
+        if stored.status != "active" {
+            return Ok(None);
+        }
+        let marks = self.quests.occurrences(&stored.id)?;
+        let quest = match RepeatingQuest::new(&stored, &marks) {
+            Some(repeating) => {
+                let Some(day) = target.due.as_deref().and_then(parse_period_key) else {
+                    return Ok(None);
+                };
+                let Some(key) = repeating
+                    .open_from(day)
+                    .next()
+                    .filter(|key| Some(key.as_str()) == target.due.as_deref())
+                else {
+                    return Ok(None);
+                };
+                repeating.on_day(&key)
+            }
+            None => stored,
+        };
+        let moment = current.moment(&quest);
+        if quest.status != "active"
+            || quest.due.is_none()
+            || moment.is_none()
+            || moment != expected.moment(target)
+        {
+            return Ok(None);
+        }
+        Ok(Some((quest, space)))
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn cancel_scheduled(&self, app: &AppHandle, reminder: &Reminder) {
+        if let Some(id) = &reminder.scheduled_notification_id {
+            notification::cancel_reminder(app, id);
+        }
+        notification::cancel_timer(app, &reminder.id);
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn cancel_notifications(
+        &self,
+        app: &AppHandle,
+        quest_id: &str,
+        captured: &[Reminder],
     ) -> Result<(), String> {
-        if quest.status != "active" || quest.due.is_none() {
+        // Timer ids survive a CLI removal of the corresponding reminder row.
+        let mut ids: HashSet<String> = notification::cancel_quest_timers(app, quest_id)
+            .into_iter()
+            .collect();
+        // Read device rows before a quest read can delete rows for an absent quest.
+        let rows = self.reminders.stored_reminders(quest_id);
+        for reminder in captured.iter().chain(rows.as_deref().unwrap_or_default()) {
+            self.cancel_scheduled(app, reminder);
+            ids.insert(reminder.id.clone());
+        }
+        let mut conn = self.pool.connection();
+        for id in ids {
+            notification::cancel_snooze(&mut conn, app, &id);
+        }
+        rows.map(|_| ())
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn cancel_quest_notifications(
+        &self,
+        app: &AppHandle,
+        quest_id: &str,
+    ) -> Result<(), String> {
+        self.cancel_notifications(app, quest_id, &[])
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn delete_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
+        self.cancel_quest_notifications(app, quest_id)?;
+        self.delete_quest_reminders(quest_id)
+    }
+
+    /// Schedule every current row, after cancelling all old timers and snoozes.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn schedule_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
+        self.cancel_quest_notifications(app, quest_id)?;
+        let Some(quest) = self.reminder_target(quest_id)? else {
+            if self
+                .docs
+                .get_quest(quest_id)?
+                .is_some_and(|quest| quest.deleted_at.is_some())
+            {
+                return Ok(());
+            }
+            return self.delete_quest_reminders(quest_id);
+        };
+        let (_, space) = self.quests.get_quest_space(quest_id)?;
+        self.update_due_reminder(quest_id)?;
+        for reminder in self.reminders.list(quest_id)? {
+            self.cancel_scheduled(app, &reminder);
+            let id = reminder
+                .moment(&quest)
+                .filter(|at| *at > chrono::Utc::now())
+                .and_then(|_| notification::schedule_reminder(app, &reminder, &quest, &space));
+            self.reminders
+                .set_scheduled_notification_id(&reminder.id, id.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Schedule the next day for the delivered row. Other alarms and snoozes keep their timers.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn schedule_next_reminder(
+        &self,
+        app: &AppHandle,
+        expected: &Reminder,
+    ) -> Result<(), String> {
+        let reminder = self.reminders.get(&expected.id)?;
+        if reminder.quest_id != expected.quest_id
+            || reminder.kind != expected.kind
+            || reminder.mm_offset != expected.mm_offset
+            || reminder.due_at_utc != expected.due_at_utc
+        {
             return Ok(());
         }
-        if let Some(existing) = self.repository.get_for_quest(&quest.id)? {
-            self.cancel_scheduled(app, &existing);
+        let Some(stored) = self.docs.get_quest(&reminder.quest_id)? else {
+            return self.delete_reminders(app, &reminder.quest_id);
+        };
+        if stored.deleted_at.is_some() || stored.status != "active" {
+            return Ok(());
         }
-        let reminder = self.upsert_for_quest(quest)?;
-        let notification_id = notification::schedule_reminder(app, &reminder, quest, space);
-        self.repository
+        let now = chrono::Utc::now();
+        let next = self.quests.reminder_occurrence(&stored.id, |day| {
+            reminder.moment(day).is_some_and(|at| at > now)
+        })?;
+        let notification_id = match next {
+            Some(quest) => {
+                let (_, space) = self.quests.get_quest_space(&quest.id)?;
+                notification::schedule_reminder(app, &reminder, &quest, &space)
+            }
+            None => None,
+        };
+        self.reminders
             .set_scheduled_notification_id(&reminder.id, notification_id.as_deref())?;
         Ok(())
     }
 
     #[cfg(any(feature = "ui-plane", test))]
-    pub fn reconcile_with_notifications_for_quest(
-        &mut self,
-        app: &AppHandle,
-        quest: &Quest,
-    ) -> Result<(), String> {
-        let (_, space) =
-            QuestRepository::new(self.repository.conn).load_quest_and_space(&quest.id)?;
-        self.reconcile_with_notifications(app, quest, &space)
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn cancel_for_quest_notifications(
-        &mut self,
-        app: &AppHandle,
-        quest_id: &str,
-    ) -> Result<(), String> {
-        for reminder in self.repository.list_for_quest(quest_id)? {
-            self.cancel_scheduled(app, &reminder);
-        }
-        Ok(())
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn delete_for_quest_with_notifications(
-        &mut self,
-        app: &AppHandle,
-        quest_id: &str,
-    ) -> Result<(), String> {
-        let reminders = self.repository.list_for_quest(quest_id)?;
-        for reminder in &reminders {
-            self.cancel_scheduled(app, reminder);
-            notification::cancel_snooze_with_conn(self.repository.conn, app, &reminder.id);
-        }
-        self.repository.delete_for_quest(quest_id)
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn create_with_notifications(
-        &mut self,
-        app: &AppHandle,
-        input: CreateReminderInput,
-        quest: &Quest,
-        space: &Space,
-    ) -> Result<Reminder, String> {
-        let reminder = self.repository.create(input)?;
-        // A repeating quest's reminder is for its next open day, not the rule's start (D9).
-        let quest = &self
-            .shown_quest(&quest.id)?
-            .unwrap_or_else(|| quest.clone());
-        if reminder.moment(quest).is_none() {
-            return self.readable(reminder);
-        }
-        let notification_id = notification::schedule_reminder(app, &reminder, quest, space);
-        let reminder = self
-            .repository
-            .set_scheduled_notification_id(&reminder.id, notification_id.as_deref())?;
-        self.readable(reminder)
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn create_with_notifications_for_quest(
-        &mut self,
+    pub fn create_quest_reminder(
+        &self,
         app: &AppHandle,
         input: CreateReminderInput,
     ) -> Result<Reminder, String> {
-        let (quest, space) =
-            QuestRepository::new(self.repository.conn).load_quest_and_space(&input.quest_id)?;
-        self.create_with_notifications(app, input, &quest, &space)
+        let quest_id = input.quest_id.clone();
+        self.quests.get(&quest_id)?;
+        let reminder = self.reminders.create(input)?;
+        self.schedule_reminders(app, &quest_id)?;
+        self.shown_reminder(self.reminders.get(&reminder.id)?)
     }
 
     #[cfg(any(feature = "ui-plane", test))]
-    pub fn update_with_notifications(
-        &mut self,
+    pub fn update_scheduled_reminder(
+        &self,
         app: &AppHandle,
         id: &str,
-        input: crate::models::UpdateReminderInput,
-        quest: &Quest,
-        space: &Space,
-    ) -> Result<Reminder, String> {
-        let existing = self.repository.get(id)?;
-        self.cancel_scheduled(app, &existing);
-        let updated = self.update(id, input)?;
-        let quest = &self
-            .shown_quest(&quest.id)?
-            .unwrap_or_else(|| quest.clone());
-        let notification_id = updated
-            .moment(quest)
-            .and_then(|_| notification::schedule_reminder(app, &updated, quest, space));
-        let updated = self
-            .repository
-            .set_scheduled_notification_id(&updated.id, notification_id.as_deref())?;
-        self.readable(updated)
-    }
-
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn update_with_notifications_for_reminder(
-        &mut self,
-        app: &AppHandle,
-        id: &str,
-        input: crate::models::UpdateReminderInput,
+        input: UpdateReminderInput,
     ) -> Result<Reminder, String> {
         let existing = self.get(id)?;
-        let (quest, space) =
-            QuestRepository::new(self.repository.conn).load_quest_and_space(&existing.quest_id)?;
-        self.update_with_notifications(app, id, input, &quest, &space)
+        self.cancel_scheduled(app, &existing);
+        self.update(id, input)?;
+        self.schedule_reminders(app, &existing.quest_id)?;
+        self.shown_reminder(self.reminders.get(id)?)
     }
 
     #[cfg(any(feature = "ui-plane", test))]
-    pub fn delete_with_notifications(&mut self, app: &AppHandle, id: &str) -> Result<(), String> {
-        if let Ok(reminder) = self.repository.get(id) {
+    pub fn delete_reminder(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        if let Ok(reminder) = self.reminders.get(id) {
             self.cancel_scheduled(app, &reminder);
         }
-        self.repository.delete(id)
+        notification::cancel_snooze(&mut self.pool.connection(), app, id);
+        self.delete(id)
     }
 
-    // ---- Reminders in step with the quest events of the bus (docs/db.md, rule 7) ----
-
-    /// Hears the event bus until it closes. Started once, at app start.
+    /// Receive domain events from local writes, CLI imports and peers.
     #[cfg(any(feature = "ui-plane", test))]
-    pub async fn follow_quest_events(
+    pub async fn receive_events(
+        &self,
         mut events: tokio::sync::broadcast::Receiver<crate::models::Event>,
         app: AppHandle,
-        pool: DbPool,
     ) {
         use crate::models::Event;
         use tokio::sync::broadcast::error::RecvError;
         loop {
-            match events.recv().await {
-                Ok(Event::QuestChanged { quest }) => tokio::task::block_in_place(|| {
-                    if let Err(e) =
-                        ReminderService::new(&mut pool.connection()).keep_in_step(&app, &quest.id)
-                    {
-                        log::warn!(
-                            "[reminder] could not keep the reminder of {} in step: {e}",
-                            quest.id
-                        );
-                    }
+            let result = match events.recv().await {
+                Ok(
+                    Event::QuestCreated { quest_id }
+                    | Event::QuestUpdated { quest_id }
+                    | Event::QuestRestored { quest_id },
+                ) => tokio::task::block_in_place(|| self.schedule_reminders(&app, &quest_id)),
+                Ok(Event::QuestDeleted {
+                    quest_id,
+                    reminders,
+                }) => tokio::task::block_in_place(|| {
+                    self.cancel_notifications(&app, &quest_id, &reminders)
                 }),
-                Ok(Event::QuestDeleted { reminders, .. }) => tokio::task::block_in_place(|| {
-                    let mut conn = pool.connection();
-                    let mut service = ReminderService::new(&mut conn);
-                    for reminder in &reminders {
-                        service.cancel_scheduled(&app, reminder);
-                        notification::cancel_snooze_with_conn(
-                            service.repository.conn,
-                            &app,
-                            &reminder.id,
-                        );
-                    }
-                }),
-                Ok(_) => {}
+                Ok(Event::QuestPurged { quest_id }) => {
+                    tokio::task::block_in_place(|| self.cancel_quest_notifications(&app, &quest_id))
+                }
+                Ok(_) => continue,
                 Err(RecvError::Lagged(missed)) => {
-                    log::warn!("[reminder] missed {missed} events; the reconciler puts reminders in step at the next start");
+                    log::warn!("[reminder] missed {missed} events");
+                    continue;
                 }
                 Err(RecvError::Closed) => return,
+            };
+            if let Err(error) = result {
+                log::warn!("[reminder] could not update notifications: {error}");
             }
         }
     }
-
-    /// Puts the reminder of one quest in step with it: a one-time quest that
-    /// is active with a date has one; a repeating quest has one for the
-    /// next open day on which it is still to come (ADR-0012 D9); any other
-    /// quest has none.
-    #[cfg(any(feature = "ui-plane", test))]
-    pub fn keep_in_step(&mut self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
-        let target = if QuestRepository::new(self.repository.conn).is_repeating(quest_id)? {
-            self.armed_day(quest_id)?
-        } else {
-            let quest = QuestRepository::new(self.repository.conn).get(quest_id)?;
-            (quest.status == "active" && quest.due.is_some()).then_some(quest)
-        };
-        match target {
-            Some(quest) => self.reconcile_with_notifications_for_quest(app, &quest),
-            None => self.delete_for_quest_with_notifications(app, quest_id),
-        }
-    }
-}
-
-#[cfg(any(feature = "ui-plane", test))]
-/// Upsert a Reminder row and schedule (or reschedule) the OS notification.
-pub fn upsert_reminder_for_quest(
-    conn: &mut SqliteConnection,
-    app: &AppHandle,
-    quest: &Quest,
-) -> Result<(), String> {
-    ReminderService::new(conn).reconcile_with_notifications_for_quest(app, quest)
-}
-
-// ── Tauri commands ───────────────────────────────────────────────────────────
-
-#[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn get_reminders(state: State<DbPool>, quest_id: String) -> Result<Vec<Reminder>, String> {
-    let mut conn = state.get()?;
-    ReminderService::new(&mut conn).list_for_quest(&quest_id)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn create_reminder(
+pub fn reminder_list(
+    state: State<Arc<ReminderService>>,
+    quest_id: String,
+) -> Result<Vec<Reminder>, String> {
+    state.list(&quest_id)
+}
+
+#[cfg(any(feature = "ui-plane", test))]
+#[tauri::command]
+pub fn reminder_create(
     app: AppHandle,
-    state: State<DbPool>,
+    state: State<Arc<ReminderService>>,
     input: CreateReminderInput,
 ) -> Result<Reminder, String> {
-    let mut conn = state.get()?;
-    ReminderService::new(&mut conn).create_with_notifications_for_quest(&app, input)
+    state.create_quest_reminder(&app, input)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn update_reminder(
+pub fn reminder_update(
     app: AppHandle,
-    state: State<DbPool>,
+    state: State<Arc<ReminderService>>,
     id: String,
-    input: crate::models::UpdateReminderInput,
+    input: UpdateReminderInput,
 ) -> Result<Reminder, String> {
-    let mut conn = state.get()?;
-    ReminderService::new(&mut conn).update_with_notifications_for_reminder(&app, &id, input)
+    state.update_scheduled_reminder(&app, &id, input)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-/// Cancel all scheduled OS notifications for every reminder belonging to a quest.
-/// Call this when a quest is completed, abandoned, or deleted.
 #[tauri::command]
-pub fn cancel_quest_notifications(
+pub fn reminder_cancel_notifications(
     app: AppHandle,
-    state: State<DbPool>,
+    state: State<Arc<ReminderService>>,
     quest_id: String,
 ) -> Result<(), String> {
-    let mut conn = state.get()?;
-    ReminderService::new(&mut conn).cancel_for_quest_notifications(&app, &quest_id)
+    state.cancel_quest_notifications(&app, &quest_id)
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn delete_reminder(app: AppHandle, state: State<DbPool>, id: String) -> Result<(), String> {
-    let mut conn = state.get()?;
-    ReminderService::new(&mut conn).delete_with_notifications(&app, &id)
+pub fn reminder_delete(
+    app: AppHandle,
+    state: State<Arc<ReminderService>>,
+    id: String,
+) -> Result<(), String> {
+    state.delete_reminder(&app, &id)
 }

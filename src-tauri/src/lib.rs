@@ -11,9 +11,15 @@ mod utils;
 // mod model_download; // postponed
 
 #[cfg(feature = "ui-plane")]
-use services::backup::{backup_apply_import, backup_export, backup_preflight_import};
+use repositories::{
+    ChannelRepository, DbDataSource, DeviceRepository, DieselDbDataSource, LoroSpaceDocDataSource,
+    QuestRepository, ReminderRepository, SpaceDocDataSource, SpaceMappingRepository,
+    SpaceRepository,
+};
 #[cfg(feature = "ui-plane")]
-use services::db::{app_data_dir, app_db_path, DbPool};
+use services::backup::{backup_compare_import, backup_export, backup_import};
+#[cfg(feature = "ui-plane")]
+use services::db::{app_db_path, DbPool};
 #[cfg(feature = "ui-plane")]
 mod commands;
 #[cfg(feature = "ui-plane")]
@@ -22,39 +28,38 @@ use commands::channel_commands::channel_probe_bluetooth;
 use commands::channel_commands::channel_set_test_switch;
 #[cfg(feature = "ui-plane")]
 use commands::device_commands::{
-    device_available_devices, device_channel_statuses, device_debug_status, device_enter_add_mode,
-    device_get_identity, device_heard_devices, device_identify_bluetooth_device,
-    device_leave_add_mode, device_pair_accept_request, device_pair_acknowledge_request,
+    device_available_devices, device_debug_status, device_enter_add_mode, device_get_identity,
+    device_heard_devices, device_identify_bluetooth_device, device_leave_add_mode,
+    device_list_channel_statuses, device_pair_accept_request, device_pair_acknowledge_request,
     device_pair_complete_request, device_pair_incoming_requests, device_pair_outgoing_completions,
-    device_pair_outgoing_updates, device_paired_devices, device_save_paired_device,
-    device_send_pair_request, device_send_pair_request_bluetooth, device_set_channel_enabled,
-    device_set_primary_channel, device_unpair, device_update_last_seen,
+    device_pair_outgoing_updates, device_paired_devices, device_send_pair_request,
+    device_send_pair_request_bluetooth, device_set_channel_enabled, device_set_primary_channel,
+    device_unpair, device_update_last_seen, device_update_paired_device,
 };
 #[cfg(feature = "ui-plane")]
 use commands::space_sync_commands::{
-    space_sync_apply_remote_mappings, space_sync_list_mappings, space_sync_queue_summary,
-    space_sync_resolve_custom_space_mapping, space_sync_session_channel, space_sync_status,
-    space_sync_take_mapping_updates, space_sync_tick, space_sync_update_mappings,
-};
-#[cfg(feature = "ui-plane")]
-use services::notification::{
-    dispatch_action, setup_notifications, SchedulerState, FOREGROUND_FIRE_EVENT, TAP_EVENT,
+    space_sync_accept_remote_mappings, space_sync_compare, space_sync_list_mappings,
+    space_sync_queue_summary, space_sync_session_channel, space_sync_set_custom_space_mapping,
+    space_sync_status, space_sync_take_mapping_updates, space_sync_update_mappings,
 };
 #[cfg(all(feature = "ui-plane", feature = "devtools"))]
 use services::notification::{
-    e2e_clear_notification_events, e2e_dispatch_notification_action, e2e_list_notification_events,
+    e2e_clear_notification_events, e2e_list_notification_events, e2e_receive_notification_action,
     NotificationObserverState,
+};
+#[cfg(feature = "ui-plane")]
+use services::notification::{
+    receive_action, setup_notifications, SchedulerState, FOREGROUND_FIRE_EVENT, TAP_EVENT,
 };
 #[cfg(feature = "ui-plane")]
 mod resume_watcher;
 #[cfg(feature = "ui-plane")]
 use commands::quest_commands::{
-    add_checklist_item, complete_quest_through_today, create_quest, delete_quest,
-    edit_checklist_item, get_active_focus, get_checklist_activity, get_quests, move_quest,
-    remove_checklist_item, reorder_checklist, set_focus, toggle_checklist_item, update_quest,
+    quest_complete_open_days, quest_create, quest_delete, quest_find_focus, quest_list,
+    quest_list_history, quest_move, quest_purge, quest_restore, quest_set_focus, quest_update,
 };
 #[cfg(feature = "ui-plane")]
-use commands::space_commands::{create_space, delete_space, get_spaces, update_space};
+use commands::space_commands::{space_create, space_delete, space_list, space_update};
 #[cfg(feature = "ui-plane")]
 use services::bluetooth_channel_service::BluetoothChannelService;
 #[cfg(feature = "ui-plane")]
@@ -65,12 +70,13 @@ use services::network_channel_service::NetworkChannelService;
 use services::reconciler;
 #[cfg(feature = "ui-plane")]
 use services::reminder::{
-    cancel_quest_notifications, create_reminder, delete_reminder, get_reminders, update_reminder,
+    reminder_cancel_notifications, reminder_create, reminder_delete, reminder_list,
+    reminder_update, ReminderService,
 };
 #[cfg(feature = "ui-plane")]
 use services::settings::{self, ThemeMode};
 #[cfg(feature = "ui-plane")]
-use services::space_sync_service::SpaceSyncService;
+use services::space_sync_service::{SpaceSyncService, UPDATES_COMPARE_INTERVAL};
 #[cfg(feature = "ui-plane")]
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(all(
@@ -131,13 +137,13 @@ fn startup_recovery(
 #[cfg(feature = "ui-plane")]
 #[tauri::command]
 fn notification_action(app: AppHandle, action_id: String, reminder_id: String) {
-    dispatch_action(&app, &action_id, &reminder_id);
+    receive_action(&app, &action_id, &reminder_id);
 }
 
 #[cfg(feature = "ui-plane")]
 #[tauri::command]
 fn notification_tap(app: AppHandle, reminder_id: String) {
-    dispatch_action(&app, "tap", &reminder_id);
+    receive_action(&app, "tap", &reminder_id);
 }
 
 // Suppress unused-constant warnings; these are used by frontend listeners.
@@ -207,10 +213,10 @@ fn sync_native_theme(app: AppHandle, theme: String) {
 #[cfg(feature = "ui-plane")]
 const FINI_EVENT: &str = "fini-event";
 
-/// Forwards each event of the bus to the UI. A subscriber that lagged
+/// Send each event of the bus to the UI. A subscriber that lagged
 /// misses some events; the stores read the state again on the next one.
 #[cfg(feature = "ui-plane")]
-async fn forward_events_to_ui(
+async fn receive_events(
     mut events: tokio::sync::broadcast::Receiver<models::Event>,
     app: AppHandle,
 ) {
@@ -226,11 +232,11 @@ async fn forward_events_to_ui(
 }
 
 #[cfg(feature = "cli-plane")]
-pub fn run_cli() -> i32 {
-    services::cli::run(std::env::args().collect())
+pub fn start_cli() -> i32 {
+    services::cli::start(std::env::args().collect())
 }
 
-/// The log level everything below `run`'s explicit per-target overrides is
+/// The log level everything below `app_builder`'s explicit per-target overrides is
 /// filtered at: `Info`, unless `FINI_LOG_LEVEL` names another one.
 ///
 /// Pinned to `Info` outright before. That is the right default -- `debug` and
@@ -260,13 +266,7 @@ fn base_log_level() -> log::LevelFilter {
 }
 
 #[cfg(feature = "ui-plane")]
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    // iroh builds rustls with ring only, and that leaves rustls without a
-    // process-wide provider: reqwest 0.13 (pulled in by iroh, and used by
-    // tauri's mobile dev-server proxy) panics "No provider set" the first
-    // time it makes a client -- on Android, at launch.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+fn app_builder() -> tauri::Builder<tauri::Wry> {
     let builder = tauri::Builder::default()
         // Registered first, and unconditionally (not gated on
         // `debug_assertions`) -- on Android that guard is exactly what
@@ -381,122 +381,219 @@ pub fn run() {
         },
     ));
     builder
-        .setup(|app| {
-            #[cfg(target_os = "android")]
-            services::ble_plugin::install(app.handle());
-            let app_handle = app.handle();
+}
 
-            let db_path = app_db_path(app_handle)?;
-            match DbPool::open(&db_path) {
-                Ok(pool) => {
-                    app.manage(StartupRecoveryState(std::sync::Mutex::new(None)));
-                    let auto_updates_enabled =
-                        settings::automatic_updates_enabled(&mut *pool.get()?).unwrap_or(true);
-                    app.manage(pool);
-                    services::desktop_update::spawn_startup_auto_update(
-                        app_handle,
-                        auto_updates_enabled,
-                    );
-                    #[cfg(target_os = "linux")]
-                    if let Err(error) =
-                        services::appimage_desktop::self_register_appimage_desktop_entry()
-                    {
-                        eprintln!("[appimage-desktop] self-registration failed: {error}");
-                    }
-                }
-                Err(error) => match unsupported_schema_startup_recovery(error.clone()) {
-                    Some(recovery) => {
-                        services::desktop_update::spawn_startup_auto_update(app_handle, true);
-                        app.manage(StartupRecoveryState(std::sync::Mutex::new(Some(recovery))));
-                        return Ok(());
-                    }
-                    None => return Err(std::io::Error::other(error).into()),
-                },
+#[cfg(feature = "ui-plane")]
+fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "android")]
+    services::ble_plugin::install(app.handle());
+    let app_handle = app.handle();
+
+    let db_path = app_db_path(app_handle)?;
+    match DbPool::open(&db_path) {
+        Ok(pool) => {
+            app.manage(StartupRecoveryState(std::sync::Mutex::new(None)));
+            let auto_updates_enabled =
+                settings::automatic_updates_enabled(&mut *pool.get()?).unwrap_or(true);
+            app.manage(pool);
+            services::desktop_update::spawn_startup_auto_update(app_handle, auto_updates_enabled);
+            #[cfg(target_os = "linux")]
+            if let Err(error) = services::appimage_desktop::self_register_appimage_desktop_entry() {
+                eprintln!("[appimage-desktop] self-registration failed: {error}");
             }
-            app.manage(SchedulerState::new());
-            #[cfg(feature = "devtools")]
-            app.manage(NotificationObserverState::new());
+        }
+        Err(error) => match unsupported_schema_startup_recovery(error.clone()) {
+            Some(recovery) => {
+                services::desktop_update::spawn_startup_auto_update(app_handle, true);
+                app.manage(StartupRecoveryState(std::sync::Mutex::new(Some(recovery))));
+                return Ok(());
+            }
+            None => return Err(std::io::Error::other(error).into()),
+        },
+    }
+    let pool = app.state::<DbPool>().inner().clone();
+    let data_dir = db_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let docs: std::sync::Arc<dyn SpaceDocDataSource> =
+        std::sync::Arc::new(LoroSpaceDocDataSource::new(data_dir)?);
+    let local: std::sync::Arc<dyn DbDataSource> =
+        std::sync::Arc::new(DieselDbDataSource::new(pool.clone()));
+    let quests = std::sync::Arc::new(QuestRepository::new(docs.clone(), local.clone()));
+    let spaces = std::sync::Arc::new(SpaceRepository::new(docs.clone(), local.clone()));
+    let reminders = std::sync::Arc::new(ReminderRepository::new(local.clone(), docs.clone()));
+    let paired_devices = std::sync::Arc::new(DeviceRepository::new(local.clone()));
+    let channels = std::sync::Arc::new(ChannelRepository::new(local.clone()));
+    let mappings = std::sync::Arc::new(SpaceMappingRepository::new(local.clone()));
+    let reminder_service = std::sync::Arc::new(ReminderService::new(
+        reminders.clone(),
+        quests.clone(),
+        docs.clone(),
+        pool.clone(),
+    ));
+    app.manage(docs.clone());
+    app.manage(local);
+    app.manage(quests.clone());
+    app.manage(spaces.clone());
+    app.manage(reminders.clone());
+    app.manage(paired_devices.clone());
+    app.manage(channels.clone());
+    app.manage(mappings.clone());
+    app.manage(reminder_service.clone());
+    app.manage(SchedulerState::new());
+    #[cfg(feature = "devtools")]
+    app.manage(NotificationObserverState::new());
 
-            setup_notifications(app_handle);
+    setup_notifications(app_handle);
 
-            let pool = app.state::<DbPool>().inner().clone();
-            let initial_theme = settings::theme_hint(&mut *pool.get()?);
-            settings::apply_native_theme(app_handle, &initial_theme);
-            settings::spawn_theme_watcher(app_handle);
+    let initial_theme = settings::theme_hint(&mut *pool.get()?);
+    settings::apply_native_theme(app_handle, &initial_theme);
+    settings::spawn_theme_watcher(app_handle);
 
-            #[cfg(all(
-                feature = "ui-plane",
-                any(target_os = "linux", target_os = "macos", target_os = "windows"),
-                not(debug_assertions)
-            ))]
-            if std::env::var_os("FLATPAK_ID").is_none() {
-                if let Err(e) = app_handle.autolaunch().enable() {
-                    eprintln!("[autostart] enable failed: {e}");
+    #[cfg(all(
+        feature = "ui-plane",
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        not(debug_assertions)
+    ))]
+    if std::env::var_os("FLATPAK_ID").is_none() {
+        if let Err(e) = app_handle.autolaunch().enable() {
+            eprintln!("[autostart] enable failed: {e}");
+        }
+    }
+
+    reconciler::start(
+        app_handle,
+        &pool,
+        &quests,
+        &reminders,
+        docs.as_ref(),
+        &reminder_service,
+    );
+
+    resume_watcher::start(
+        app_handle,
+        pool.clone(),
+        quests.clone(),
+        reminders.clone(),
+        docs.clone(),
+        reminder_service.clone(),
+    );
+
+    // The composition root (ADR-0010 D5, D15): the identity first,
+    // then the channels, then the services that use them, and the
+    // channels' link handlers last.
+    use services::channel_service::{ChannelService, LinkHandlers};
+    let identity = paired_devices.update_identity(data_dir)?;
+    let bus = std::sync::Arc::new(services::event_bus_service::EventBus::default());
+    let network = NetworkChannelService::new(
+        identity.clone(),
+        paired_devices.clone(),
+        channels.clone(),
+        bus.clone(),
+    );
+    let bluetooth = BluetoothChannelService::new(
+        identity.clone(),
+        paired_devices.clone(),
+        channels.clone(),
+        bus.clone(),
+    );
+    let space_sync = SpaceSyncService::new(
+        identity.clone(),
+        docs.clone(),
+        quests.clone(),
+        reminders.clone(),
+        spaces.clone(),
+        mappings,
+        paired_devices.clone(),
+        channels.clone(),
+        bus.clone(),
+        network.clone(),
+        bluetooth.clone(),
+    )?;
+    let devices = DeviceService::new(
+        identity,
+        paired_devices,
+        channels,
+        bus.clone(),
+        network.clone(),
+        bluetooth.clone(),
+    );
+    let handlers = LinkHandlers {
+        peer: devices.clone(),
+        session: space_sync.clone(),
+    };
+    network.set_link_handlers(handlers.clone());
+    bluetooth.set_link_handlers(handlers);
+
+    tauri::async_runtime::spawn(receive_events(bus.subscribe(), app_handle.clone()));
+    let reminder_events = bus.subscribe();
+    let reminder_app = app_handle.clone();
+    let receiver = reminder_service.clone();
+    tauri::async_runtime::spawn(async move {
+        receiver.receive_events(reminder_events, reminder_app).await;
+    });
+    space_sync.update_local(false, || {
+        let rows = spaces.local_data().read(|db| db.list_reminders())?;
+        for id in quests.purge()? {
+            if docs.get_quest(&id)?.is_none() {
+                let captured = rows
+                    .iter()
+                    .filter(|row| row.quest_id == id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                reminder_service.cancel_notifications(app_handle, &id, &captured)?;
+            }
+        }
+        Ok(())
+    })?;
+    for space in docs.list_spaces()? {
+        spaces.export_snapshot_file(&space.id)?;
+    }
+    #[cfg(not(mobile))]
+    {
+        let sync = space_sync.clone();
+        let app = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(UPDATES_COMPARE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let result = tokio::task::block_in_place(|| {
+                    for quest_id in sync.compare_cli_updates()? {
+                        reminder_service.schedule_reminders(&app, &quest_id)?;
+                    }
+                    Ok::<(), String>(())
+                });
+                if let Err(error) = result {
+                    log::warn!("[space-sync] could not import CLI changes: {error}");
                 }
             }
+        });
+    }
+    network.clone().start_discovery();
+    network.clone().start_serving();
+    bluetooth.clone().start_discovery();
+    bluetooth.clone().start_serving();
+    // Sync runs from app start, not from the frontend's first tick:
+    // held connections come up while the frontend still loads.
+    space_sync.start();
+    space_sync.wake();
+    app.manage(bus);
+    app.manage(network);
+    app.manage(bluetooth);
+    app.manage(space_sync);
+    app.manage(devices);
+    Ok(())
+}
 
-            reconciler::run(app_handle, &pool);
-
-            resume_watcher::spawn(app_handle);
-
-            // The composition root (ADR-0010 D5, D15): the identity first,
-            // then the channels, then the services that use them, and the
-            // channels' link handlers last.
-            use repositories::Repository;
-            use services::channel_service::{ChannelService, LinkHandlers};
-            let data_dir = app_data_dir(app_handle);
-            let identity = repositories::DeviceRepository::new(&mut *pool.get()?)
-                .load_or_create_identity(&data_dir)?;
-            let bus = std::sync::Arc::new(services::event_bus_service::EventBus::default());
-            let network = NetworkChannelService::new(identity.clone(), pool.clone(), bus.clone());
-            let bluetooth =
-                BluetoothChannelService::new(identity.clone(), pool.clone(), bus.clone());
-            let space_sync = SpaceSyncService::new(
-                identity.clone(),
-                pool.clone(),
-                bus.clone(),
-                network.clone(),
-                bluetooth.clone(),
-            );
-            // ADR-0012 D11: the quests and occurrence marks that a migration
-            // wrote have no sync events yet; sync sends only what has one.
-            repositories::QuestRepository::new(&mut *pool.get()?)
-                .emit_missing_sync_events(&identity.device_id)?;
-            let devices = DeviceService::new(
-                identity,
-                pool,
-                bus.clone(),
-                network.clone(),
-                bluetooth.clone(),
-            );
-            let handlers = LinkHandlers {
-                peer: devices.clone(),
-                session: space_sync.clone(),
-            };
-            network.set_link_handlers(handlers.clone());
-            bluetooth.set_link_handlers(handlers);
-
-            tauri::async_runtime::spawn(forward_events_to_ui(bus.subscribe(), app_handle.clone()));
-            tauri::async_runtime::spawn(services::reminder::ReminderService::follow_quest_events(
-                bus.subscribe(),
-                app_handle.clone(),
-                app.state::<DbPool>().inner().clone(),
-            ));
-            network.clone().start_discovery();
-            network.clone().start_serving();
-            bluetooth.clone().start_discovery();
-            bluetooth.clone().start_serving();
-            // Sync runs from app start, not from the frontend's first tick:
-            // held connections come up while the frontend still loads.
-            space_sync.start();
-            space_sync.wake();
-            app.manage(bus);
-            app.manage(network);
-            app.manage(bluetooth);
-            app.manage(space_sync);
-            app.manage(devices);
-            Ok(())
-        })
+#[cfg(feature = "ui-plane")]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn start() {
+    // Install the shared TLS provider before channels or webviews start.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    app_builder()
+        .setup(start_services)
         // The webview starts to load: on Android the Activity is up, so
         // Bluetooth and the foreground service may start now, not when the
         // frontend mounts.
@@ -509,32 +606,29 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_spaces,
+            space_list,
             backup_export,
-            backup_preflight_import,
-            backup_apply_import,
-            create_space,
-            update_space,
-            delete_space,
-            get_quests,
-            get_active_focus,
-            create_quest,
-            set_focus,
-            update_quest,
-            move_quest,
-            delete_quest,
-            complete_quest_through_today,
-            add_checklist_item,
-            toggle_checklist_item,
-            edit_checklist_item,
-            remove_checklist_item,
-            reorder_checklist,
-            get_checklist_activity,
-            get_reminders,
-            create_reminder,
-            update_reminder,
-            delete_reminder,
-            cancel_quest_notifications,
+            backup_compare_import,
+            backup_import,
+            space_create,
+            space_update,
+            space_delete,
+            quest_list,
+            quest_find_focus,
+            quest_create,
+            quest_set_focus,
+            quest_update,
+            quest_move,
+            quest_delete,
+            quest_complete_open_days,
+            quest_restore,
+            quest_purge,
+            quest_list_history,
+            reminder_list,
+            reminder_create,
+            reminder_update,
+            reminder_delete,
+            reminder_cancel_notifications,
             device_get_identity,
             device_enter_add_mode,
             device_leave_add_mode,
@@ -551,20 +645,20 @@ pub fn run() {
             device_pair_acknowledge_request,
             device_debug_status,
             device_paired_devices,
-            device_save_paired_device,
+            device_update_paired_device,
             device_unpair,
             device_update_last_seen,
-            device_channel_statuses,
+            device_list_channel_statuses,
             device_set_channel_enabled,
             device_set_primary_channel,
             channel_probe_bluetooth,
             space_sync_list_mappings,
             space_sync_update_mappings,
-            space_sync_apply_remote_mappings,
-            space_sync_resolve_custom_space_mapping,
+            space_sync_accept_remote_mappings,
+            space_sync_set_custom_space_mapping,
             space_sync_take_mapping_updates,
             space_sync_session_channel,
-            space_sync_tick,
+            space_sync_compare,
             space_sync_status,
             space_sync_queue_summary,
             theme_hint,
@@ -582,7 +676,7 @@ pub fn run() {
             #[cfg(feature = "devtools")]
             e2e_clear_notification_events,
             #[cfg(feature = "devtools")]
-            e2e_dispatch_notification_action,
+            e2e_receive_notification_action,
             #[cfg(feature = "devtools")]
             channel_set_test_switch,
         ])

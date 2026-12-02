@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::schema::spaces;
 
-#[derive(Queryable, Selectable, Serialize, Deserialize)]
+#[derive(Queryable, Selectable, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[diesel(table_name = spaces)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Space {

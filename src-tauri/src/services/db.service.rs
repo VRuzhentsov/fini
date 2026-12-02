@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::services::update_recovery::unsupported_schema_guidance;
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
+#[path = "db/space-docs-import.rs"]
+pub mod space_docs_import;
+pub use space_docs_import::Migrations;
 #[cfg(target_os = "android")]
 pub const APP_DATA_DIR_NAME: &str = "com.fini.app";
 #[cfg(not(target_os = "android"))]
@@ -31,6 +34,37 @@ impl DbPool {
     /// are needed, and sets the pragmas on each one.
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_sized(path, None)
+    }
+
+    /// Read-only CLI reports must not run migrations or reset space files.
+    #[cfg(feature = "cli-plane")]
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        let absolute = path.canonicalize().map_err(|err| err.to_string())?;
+        let mut uri =
+            url::Url::from_file_path(absolute).map_err(|()| "invalid database file path")?;
+        uri.set_query(Some("mode=ro"));
+        let mut conn = SqliteConnection::establish(uri.as_str()).map_err(|err| err.to_string())?;
+        ReadOnlyPragmas
+            .on_acquire(&mut conn)
+            .map_err(|err| err.to_string())?;
+        ensure_database_schema_is_supported(&mut conn)?;
+        let pending = conn
+            .pending_migrations(Migrations::new(path))
+            .map_err(|err| err.to_string())?;
+        if !pending.is_empty() {
+            return Err(
+                "database needs startup migrations; open Fini normally before a read-only report"
+                    .into(),
+            );
+        }
+        drop(conn);
+        let manager = ConnectionManager::<SqliteConnection>::new(uri.to_string());
+        Pool::builder()
+            .min_idle(Some(1))
+            .connection_customizer(Box::new(ReadOnlyPragmas))
+            .build(manager)
+            .map(Self)
+            .map_err(|err| err.to_string())
     }
 
     /// A pool of one connection, as Diesel's documentation gives for tests.
@@ -75,7 +109,6 @@ impl DbPool {
 /// repositories): it begins `IMMEDIATE` (docs/db.md, rule 5), commits when
 /// the closure returns `Ok`, and rolls back and gives the closure's error
 /// when it returns `Err`.
-#[cfg(any(feature = "ui-plane", feature = "cli-plane", test))]
 pub trait WriteTransaction {
     fn write_transaction<T>(
         &mut self,
@@ -83,7 +116,6 @@ pub trait WriteTransaction {
     ) -> Result<T, String>;
 }
 
-#[cfg(any(feature = "ui-plane", feature = "cli-plane", test))]
 impl WriteTransaction for SqliteConnection {
     fn write_transaction<T>(
         &mut self,
@@ -103,6 +135,26 @@ impl WriteTransaction for SqliteConnection {
 /// Sets the pragmas on each connection that the pool opens.
 #[derive(Debug)]
 struct Pragmas;
+
+#[cfg(feature = "cli-plane")]
+#[derive(Debug)]
+struct ReadOnlyPragmas;
+
+#[cfg(feature = "cli-plane")]
+impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for ReadOnlyPragmas {
+    fn on_acquire(&self, conn: &mut SqliteConnection) -> Result<(), diesel::r2d2::Error> {
+        for pragma in [
+            "PRAGMA busy_timeout = 15000",
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA query_only = ON",
+        ] {
+            diesel::sql_query(pragma)
+                .execute(conn)
+                .map_err(diesel::r2d2::Error::QueryError)?;
+        }
+        Ok(())
+    }
+}
 
 impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for Pragmas {
     fn on_acquire(&self, conn: &mut SqliteConnection) -> Result<(), diesel::r2d2::Error> {
@@ -233,9 +285,46 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
     // something to wait with -- otherwise this open, which previously
     // "succeeded" by silently applying nothing, would now fail outright.
     set_pragmas(&mut conn)?;
-    ensure_database_schema_is_supported(&mut conn)?;
-    conn.run_pending_migrations(MIGRATIONS)
-        .map_err(|err| format!("failed to run database migrations: {err}"))?;
+    // Historical table rebuilds require foreign keys off before BEGIN.
+    // Validate all keys before commit and restore enforcement afterwards.
+    diesel::sql_query("PRAGMA foreign_keys = OFF")
+        .execute(&mut conn)
+        .map_err(|err| err.to_string())?;
+    let mut failure = None;
+    let migration_result = conn
+        .immediate_transaction::<(), diesel::result::Error, _>(|conn| {
+            // Check the versions only after obtaining startup write access.
+            // A waiting app or CLI must not reset already migrated space docs.
+            let result = ensure_database_schema_is_supported(conn).and_then(|()| {
+                conn.run_pending_migrations(Migrations::new(path))
+                    .map(|_| ())
+                    .map_err(|err| format!("failed to run database migrations: {err}"))
+                    .and_then(|()| {
+                        let violations =
+                            diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                                "(SELECT COUNT(*) FROM pragma_foreign_key_check)",
+                            ))
+                            .get_result::<i64>(conn)
+                            .map_err(|err| err.to_string())?;
+                        if violations == 0 {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "database migration has {violations} foreign key violations"
+                            ))
+                        }
+                    })
+            });
+            result.map_err(|err| {
+                failure = Some(err);
+                diesel::result::Error::RollbackTransaction
+            })
+        })
+        .map_err(|err| failure.unwrap_or_else(|| err.to_string()));
+    diesel::sql_query("PRAGMA foreign_keys = ON")
+        .execute(&mut conn)
+        .map_err(|err| err.to_string())?;
+    migration_result?;
     Ok(conn)
 }
 
@@ -274,7 +363,7 @@ fn ensure_database_schema_is_supported(conn: &mut SqliteConnection) -> Result<()
 }
 
 fn embedded_migration_versions() -> Result<BTreeSet<String>, String> {
-    <EmbeddedMigrations as MigrationSource<Sqlite>>::migrations(&MIGRATIONS)
+    <Migrations as MigrationSource<Sqlite>>::migrations(&Migrations::new(Path::new("fini.db")))
         .map_err(|err| format!("failed to read embedded database migrations: {err}"))
         .map(|migrations| {
             migrations
@@ -307,7 +396,9 @@ pub fn temp_db_path(label: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("time went backwards")
         .as_nanos();
-    std::env::temp_dir().join(format!("fini-{label}-{unique}.db"))
+    let folder = std::env::temp_dir().join(format!("fini-{label}-{unique}"));
+    std::fs::create_dir_all(&folder).expect("create the test data folder");
+    folder.join("fini.db")
 }
 
 #[cfg(test)]

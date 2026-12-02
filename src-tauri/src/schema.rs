@@ -185,13 +185,13 @@ diesel::table! {
 
 diesel::joinable!(quests -> spaces (space_id));
 diesel::joinable!(quest_occurrences -> quests (quest_id));
-diesel::joinable!(reminders -> quests (quest_id));
+
 diesel::joinable!(pair_space_mappings -> paired_devices (peer_device_id));
 diesel::joinable!(peer_control_outbox -> paired_devices (peer_device_id));
-diesel::joinable!(pair_space_mappings -> spaces (space_id));
+
 diesel::joinable!(channels -> paired_devices (device_id));
 diesel::joinable!(channels -> channel_kinds (channel_kind));
-diesel::joinable!(focus_history -> quests (quest_id));
+
 diesel::joinable!(checklist_activity -> quests (quest_id));
 
 diesel::allow_tables_to_appear_in_same_query!(

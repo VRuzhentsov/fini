@@ -160,7 +160,7 @@ impl Advertiser {
         *self.wanted.borrow()
     }
 
-    /// Records whether to advertise; see `refresh_advertising`.
+    /// Records whether to advertise; see `set_advertising`.
     pub fn set_wanted(&self, wanted: bool) {
         self.wanted.send_if_modified(|current| {
             let changed = *current != wanted;

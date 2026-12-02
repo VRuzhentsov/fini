@@ -2092,3 +2092,79 @@ real user data folder, confirm migration and recovery on a disposable copy.
 These are real-use checks, not a prerequisite automated test suite or a
 CI/Snyk status. The working-version exit is the actual PC/phone/CLI flow
 in section 2; no automated test phase is part of this stage.
+
+## 14. Implementation record — 2026-12-02
+
+The implementation is on this PR branch. The results below distinguish code
+changes from actual runtime checks. They do not change the approval ledger.
+Keep the PR a draft while the device-to-device checks remain incomplete.
+
+### Actual working paths
+
+- Both locked native builds succeeded on Linux x86_64:
+  `cargo build --manifest-path src-tauri/Cargo.toml --locked --features cli-plane --bin fini`
+  and
+  `cargo build --manifest-path src-tauri/Cargo.toml --locked --features ui-plane,desktop-updater,devtools --bin fini-app`.
+  Both builds reported warnings.
+- All runtime writes used separate, disposable data folders with an explicit
+  `FINI_DB_PATH`. Real user data was not used.
+- Separate CLI processes created, changed, moved, completed, deleted and
+  restored quests. They also changed and deleted spaces. Each write had a
+  get or list readback.
+- Repeating-day changes survived restore, move and source-space deletion.
+  The checked days were November 30, December 1 and December 2, 2026.
+- A running desktop showed CLI title changes, deletion, restoration and a
+  space-name change without a restart.
+- Description history first showed partial text operations. The corrected
+  implementation reads complete changes and keeps their commit boundaries.
+  Real CLI writes of `First description`, `Second description`,
+  `Third description` and null returned complete earlier values.
+- The final desktop startup compacted 15 update files into a full snapshot.
+  A new CLI process still returned all three earlier description values.
+  The final desktop also showed a later CLI title change without a restart.
+- Real backup export, inspection, import and repeated import succeeded.
+  The checked archive retained live and deleted quests, local reminders and
+  Focus history. Repeated import did not add duplicate rows or document edits.
+- A live repeating quest was exported from space `2`, moved and changed in
+  space `1`, then imported with `--force`. The rebuilt CLI returned the backup
+  title in space `2`, with the completed day still closed.
+
+### Review corrections
+
+Startup now calls purge through the selected-state comparison and writes a
+snapshot for each loaded space. It keeps reminder rows for cancellation
+before purge removes device rows. Orphan cleanup reads persisted alarm ids
+before a repository read can remove those rows. Startup schedules snoozes
+after that cleanup.
+
+Backup import uses the shared comparison lock and advances the reminder
+rules already scheduled by the app. An explicit live backup choice writes
+the target before soft-deleting other known live copies. Source values,
+day marks and Loro history remain stored.
+
+The checklist editor resets its draft when the scope sheet closes or a
+deferred write fails. The export dialog explicitly reads all spaces for its
+counts. These two interaction fixes have source-review evidence only.
+
+### Limits and checks not completed
+
+- Two real desktop processes started with separate data and Network ports.
+  Their devtools bridge timed out on returned evaluations, including a
+  constant expression. Pairing did not complete. No authenticated session,
+  bidirectional sync or equal peer vectors was demonstrated.
+- Android tooling and a phone were unavailable. Bluetooth and persisted
+  Android-alarm cancellation remain unverified on hardware.
+- A deleted backup copy cannot become selected in a larger space id while
+  another stored copy remains in a smaller id. Import now reports this
+  conflict before writing that quest. It preserves A34 and the stored copies
+  instead of reporting a false successful choice. This case is not supported.
+- Startup snapshot compaction was exercised. The 30-day purge timing was
+  not exercised with an aged quest. Historical archive import and the final
+  concurrent losing-value history cases also remain unverified.
+- The normal frontend typecheck still includes old test-source references
+  to removed APIs. Those sources and the check configuration stay unchanged.
+  A later direct bundle-build attempt was blocked by the tool's dependency
+  scan size limit. The limit was not bypassed.
+- CI, Snyk and automated test suites were not run for this stage. Scripts,
+  skills and build orchestration were not changed. Two existing Rust test
+  callers received only the constructor rename; their tests were not run.

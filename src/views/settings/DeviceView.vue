@@ -82,8 +82,8 @@ const mappedSpaceNames = computed(() =>
 // The rows and the sync queue follow the backend's events through the
 // stores; this page reads them once when it opens.
 onMounted(() => {
-  void spaceStore.fetchSpaces();
-  void spaceSyncStore.runSpaceSyncTick();
+  void spaceStore.listSpaces();
+  void spaceSyncStore.compareSpaceSync();
   void loadDeviceState();
 });
 
@@ -111,7 +111,7 @@ async function loadDeviceState() {
   try {
     mappedSelection.value = await spaceSyncStore.loadMappedSpaces(deviceId.value);
     await spaceSyncStore.refreshSpaceSyncStatus(deviceId.value);
-    await deviceStore.refreshChannelStatuses(deviceId.value);
+    await deviceStore.listChannelStatuses(deviceId.value);
     await spaceSyncStore.refreshSyncQueue(deviceId.value);
     mappingsDirty.value = false;
   } catch (error) {
@@ -154,7 +154,7 @@ async function toggleChannel(kind: ChannelKind, enabled: boolean) {
     await deviceStore.setChannelEnabled(deviceId.value, kind, enabled);
   } catch (error) {
     channelError.value = String(error);
-    await deviceStore.refreshChannelStatuses(deviceId.value);
+    await deviceStore.listChannelStatuses(deviceId.value);
   } finally {
     busyChannel.value = null;
   }
