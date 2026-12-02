@@ -52,6 +52,12 @@ Other proposals remain proposals; this preparation does not change an ADR.
 
 ## 1. Decisions that this plan uses
 
+- Current owner instruction: deliver a working version first. Confirm it by
+  running the app and CLI and using the real features on the PC and phone.
+  CI, Snyk and automated tests are outside this stage. Their results are not
+  prerequisites for the working version. Keep correctness requirements;
+  check behavior during implementation rather than build a test project
+  before the feature works. Later automated test work needs a separate scope.
 - Owner correction, 2026-12-01: quest events state domain facts, such as
   "quest X was deleted". They do not tell the frontend what to show. The
   frontend decides its response; no list of screen items travels in these
@@ -167,13 +173,15 @@ Other proposals remain proposals; this preparation does not change an ADR.
 
 ## 2. Steps of the pull request
 
-Each step is one commit. Follow the repository's `dev` process: compile
-and manually verify each step, then update and run tests in Stabilize.
-The test cases below define the acceptance criteria for that phase.
-During the implementation, change test code only to compile a changed
-signature; keep changed expectations for Stabilize. Steps 4 and 5 change
-the storage under `fini/sync/6`, so intermediate multi-device failures
-are expected. The final pull request must pass all the checks below.
+Each step is one commit. Compile, run and manually check the changed flow.
+First make the complete feature work; fix defects found through actual use.
+The acceptance scenarios below describe required behavior, not an automated
+test phase. Existing test paths are references for possible later automation.
+Write and run no unit, integration or e2e test suites in this stage. Make
+only test-code signature changes needed to compile the working app.
+This plan does not schedule an automatic Stabilize or test phase.
+Steps 4 and 5 change storage under `fini/sync/6`, so intermediate multi-device
+failures are expected until step 6 connects the new storage to sync.
 
 | Step | Content |
 |---|---|
@@ -186,16 +194,15 @@ are expected. The final pull request must pass all the checks below.
 | 7 | The CLI as a Loro writer; the app reads CLI writes |
 | 8 | Frontend |
 
-Exit check of the pull request: `make pr-gate-be-unit`,
-`make pr-gate-fe-unit`, `make pr-gate-e2e`, `npm run lint`, `npm run build`
-and `make android-build`. Run the standard Rust checks of
-`.github/workflows/ci.yml:134-135` in its Linux build image:
-`cargo fmt --manifest-path src-tauri/Cargo.toml --all --check` and
-`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features cli-plane,ui-plane,desktop-updater -- -D warnings`.
-The Windows app build is CI's `desktop-bundle-windows` job on its native
-runner (`docs/ci.md`, `docs/container.md`), not a Windows Podman image.
-A cross-compile check is not a Windows
-app build or a runtime check. On the PC and the phone:
+Working-version exit check: build and launch the actual PC and phone apps,
+then use the flows below. Use the existing build and run commands from
+`docs/development.md` and `docs/android.md` only as needed to run those apps.
+Record the devices, commands, observed behavior and any remaining defect.
+CI, Snyk, linters and automated test suites are not exit gates. Do not start,
+monitor or wait for them as implementation work. Leave their configuration
+unchanged; this instruction does not request disabling repository services.
+A compile or cross-compile result alone does not prove that the app works.
+On the PC and the phone:
 - offline edits on both devices merge;
 - a delete on one and an edit on the other give a quest in "Recently
   deleted" with the edit;
@@ -213,9 +220,16 @@ app build or a runtime check. On the PC and the phone:
 Files: `docs/naming.md`, `docs/glossary.md`, `docs/planning.md` (new,
 owner decision), `docs/architecture/code-design.md`,
 `docs/architecture/data.md` (new, owner decision), `docs/db.md` (the links),
-`docs/documentation.md` (the rows), and the removal of the custom checks
-below: `scripts/ci-gate.mts`, `package.json`, `src-tauri/Cargo.toml` (a
-comment), `docs/code-style.md`, `docs/ci.md`. No app code.
+`docs/documentation.md` (the rows). No app code. Keep these changes limited
+to the rules needed for implementation; they are not a separate tooling project.
+
+### Deferred tooling cleanup
+
+The earlier owner decisions below remain recorded, but their implementation
+is outside the working-version stage. They are not step 1 prerequisites.
+Change these files only in a separately agreed cleanup:
+`scripts/ci-gate.mts`, `package.json`, `src-tauri/Cargo.toml` (a comment),
+`docs/code-style.md`, `docs/ci.md`, and related check references in docs.
 
 Custom checks (owner decision: no custom checks of our own; only standard
 tools: clippy, rustfmt, ESLint with its recommended sets, vue-tsc/tsc):
@@ -241,6 +255,8 @@ tools: clippy, rustfmt, ESLint with its recommended sets, vue-tsc/tsc):
   and impl rules" keeps clippy `too_many_lines` and `multiple_inherent_impl`
   and ESLint only). `docs/documentation.md` has no such text.
 
+### Planning document
+
 `docs/planning.md`: a new file with this text, as it is:
 
 ```markdown
@@ -253,7 +269,8 @@ Rules for a plan of work in Fini.
 - Use plain words and the names in `naming.md` and `glossary.md`.
 - Take every word first from Fini's code, docs and glossary; then from the best-practice source of the topic. Never make up a word.
 - Start with the context: the problem, the result, how to check it.
-- For each step, give the files it changes, its tests and its exit check.
+- For each step, give the files it changes and how to run and check its behavior.
+- Deliver a working version first. Use real app and CLI flows for evidence. Automated tests, CI and security-service status are not prerequisites for that stage.
 - End with "Needs approval" and "Open questions".
 
 ## Choose a design
@@ -553,7 +570,7 @@ so without this a reminder for a quest made after step 4 fails.
   `services/cli.service.rs:1432`, `services/reminder.service.rs:31-178`,
   `services/space-sync/apply.rs:167`, `services/space-sync.service.rs:1094`).
 
-Tests: the migration keeps every row of the three tables and leaves only the
+Manual acceptance scenarios: the migration keeps every row of the three tables and leaves only the
 keys listed above (pattern of `services/db/migrations-tests.rs`); a reminder
 or `focus_history` create for a quest that is not there gives an error.
 
@@ -673,7 +690,8 @@ changes. Step 7 uses the same events for CLI edits. The frontend reads
 the quest events from step 8 on (`src/stores/device.store.ts:145-157` gets
 the five types).
 
-Tests (ADR "Test strategy", "Reminder tests"): `receive_events` calls
+Manual acceptance scenarios (behavior from ADR "Test strategy" and
+"Reminder tests"): `receive_events` calls
 `schedule_reminders` for each of the three events and cancels for
 `QuestDeleted` and `QuestPurged`; a removed CLI reminder still cancels its
 timer and snooze; replacing a timer aborts its old task; a CLI completion
@@ -684,23 +702,26 @@ still to come and none for a row in the past, and a second call leaves one
 notification for each row (the old one is cancelled first); a completed
 quest has no reminder rows after it; each of the five public events
 serializes with its `type` (`quest-created` …) and `questId`, and no
-display list; the captured Rust reminder data is not serialized; the existing
-tests of `reminder.service.rs` and `quest.commands.rs` pass with the new
-events. A repeating quest with no displayed day still publishes the same
+display list; the captured Rust reminder data is not serialized.
+The existing tests of `reminder.service.rs` and `quest.commands.rs` are
+references for later automation, not work in this stage. A repeating quest
+with no displayed day still publishes the same
 domain event with its id and reaches the correct backend subscriber.
 
 ## 6. Step 4 - Space docs
 
 Dependency: `loro = "1"` in `Cargo.toml`; commit the resolved `Cargo.lock`.
-Before changing persistence, use that version and the existing build-image
-Rust toolchains to compile and exercise the APIs this step needs. Read the
+During step 4, use that version and the existing Rust toolchains to build
+and run the storage implementation against temporary data. Exercise the
+APIs through the app or CLI as they become available. This is part of
+making storage work, not a separate automated spike or test suite. Read the
 versioned Rust API, not a local note's line number. Verify independent
 migration of equal rows, mergeable quest/day maps, description-child
 conflicts, unchanged writes, reverse-order update import, restart after
 snapshot export, frontier diff and history checkout. Use temporary data
 only. History must include a value that lost a concurrent conflict, also
 after a full snapshot and restart; earlier visible states alone do not
-prove D6. The existing correctness cases below define the expected results;
+prove D6. The acceptance scenarios below define the expected results;
 record real command output in the pull request. Stop and resolve a library
 mismatch before changing app data. Recovery of the old spike is optional.
 
@@ -1143,7 +1164,8 @@ Docs: the `docs/db.md` changes of the repository architecture above, and
 rule 6 (`:91-93`, the sync outbox rows), which links to "Data ownership"
 in its place.
 
-Tests (ADR "Test strategy"): convergence of two and three space docs with
+Manual acceptance scenarios (behavior from ADR "Test strategy"):
+convergence of two and three space docs with
 random edits, rule changes and day marks (equal `get_deep_value()`, a second
 exchange sends nothing); the import of the same rows on two devices gives no
 duplicate quest, mark, line or rule; each field of `Quest` and
@@ -1161,8 +1183,10 @@ its built-in spaces once (pattern of `services/db/migrations-tests.rs`);
 after the import the old
 tables are unchanged (rows and schema); `list` gives the same rows
 as today's `all` for the default filter, and each condition of
-`QuestFilter` (space ids, quest ids, status, deleted, text) narrows them; the repository tests in
-`quest.repository.rs` pass on a temporary data folder; backup round trip;
+`QuestFilter` (space ids, quest ids, status, deleted, text) narrows them;
+repository reads and writes work on a temporary data folder, with the
+existing `quest.repository.rs` tests as references for later automation;
+backup round trip;
 old archive import; a failed update-file write followed by another edit
 loses neither a saved edit nor the correct starting vector; a CLI load
 overlapping snapshot replacement/removal retries to a complete state;
@@ -1316,7 +1340,7 @@ changes for it. The CLI `SpaceCommand::Delete` (`cli.service.rs:1272`) calls
 the same `SpaceRepository::delete`; the app tells the peers at its next
 session.
 
-Tests: a reminder row and a `focus_history` row whose quest id is in no
+Manual acceptance scenarios: a reminder row and a `focus_history` row whose quest id is in no
 space doc are not shown and not scheduled, and the next read of that quest
 id deletes them; the rows of a soft-deleted quest are not deleted by this;
 a stop after the Loro write and before the SQLite transaction (of an
@@ -1561,7 +1585,7 @@ soft deletes and restores (ADR "Test strategy").
 - Docs: `docs/architecture/communication.md` ("SpaceSync", "Spaces that a
   pair syncs", "Close codes"), `docs/glossary.md` `PeerFrame` (`:222-224`).
 
-Tests: an empty version vector gets the full state; equal vectors send
+Manual acceptance scenarios: an empty version vector gets the full state; equal vectors send
 nothing; the Bluetooth wrapper and endpoint have distinct names and both
 the sync and paired-device identify paths compile and keep their behavior;
 a space that is not active is ignored; an end reaches the peer at
@@ -1580,17 +1604,17 @@ pair has the new field set, and of other pairs not; `queue_summary` gives
 `synced` true when the peer's last vector of each active space is equal,
 false after a local commit or when no vector came, and `last_synced_at` as
 the newest `last_synced_at` of the active mappings (A14);
-a Jest test of `SyncQueueSection.vue`: the yellow dot and the text with the
+in `SyncQueueSection.vue`, the yellow dot and the text with the
 field set, also with no change waiting; green "Everything synced" with the
 last sync time when `synced`, "Changes waiting" with no count when not, and
 no toggle and no list of entries (A14);
-`device-page.spec.ts` with a devtools hook that makes one test device use
-the other ALPN (approved by the user): the other device shows the yellow
+with an installed build of the other sync version, the device shows the yellow
 sync queue status and the text (`data-testid="sync-queue-section"`,
 `SyncQueueSection.vue:42`), and the rest of the app works.
-Multi-device specs from ADR "Test strategy": `personal-space-sync.spec.ts`,
+Later automation references from ADR "Test strategy": `personal-space-sync.spec.ts`,
 `zz-personal-space-live-quest-sync.spec.ts`, `peer-sync-over-ble.spec.ts`,
-`device-page.spec.ts`.
+`device-page.spec.ts`. The previously approved different-ALPN devtools hook
+is deferred with that automation; it is not needed for this manual flow.
 
 ## 9. Step 7 - The CLI as a Loro writer; the app reads CLI writes
 
@@ -1677,7 +1701,8 @@ no modification time):
   and Linux.
 - The phone has no CLI and does not run this check.
 
-Tests: `services/cli/tests.rs`: two CLI runs at the same time write two
+Manual acceptance scenarios (later automation reference:
+`services/cli/tests.rs`): two CLI runs at the same time write two
 update files with two different peer ids and no shared peer-id lock, and a fresh load has
 both edits; a new update file is imported by the running app at the next 1 s
 check. With the app running, a CLI create or due-date edit schedules each
@@ -1697,8 +1722,8 @@ After selecting the same quest from two spaces, an edit to the unselected
 copy emits no quest event but changes queue status and reaches a peer.
 CLI space removal checks zero-day repeating quests and deleted keys once
 per id, keeps rows for surviving copies, and cancels ineligible timers.
-`specs/e2e/feature-plane-cli.spec.ts` stops reading `outbox_event_count`
-(ADR "Test strategy").
+For later automation, `specs/e2e/feature-plane-cli.spec.ts` must stop reading
+`outbox_event_count` (ADR "Test strategy"). This is deferred test work.
 
 ## 10. Step 8 - Frontend
 
@@ -1777,7 +1802,7 @@ per id, keeps rows for surviving copies, and cancels ineligible timers.
   keep its separate mount and time-based behavior. Do not retain both
   paths and read all quests twice.
 
-Tests: Jest tests of the changed stores and components: a quest event
+Manual acceptance scenarios for the changed stores and components: a quest event
 identifies the changed quest, the store reads its current data and updates
 that quest's items in one new array, removes the ordinary-list items for
 `quest-deleted` and `quest-purged`, and keeps
@@ -1790,9 +1815,10 @@ the next candidate without a full quest read; `setFocus` still refreshes
 Focus; `space-data-changed` refreshes both stores with Focus unmounted;
 `space-updated` refreshes names without a full quest read; an
 action does not read all again after its write; `listQuests` sends the
-`ListQuestsInput` of each screen; `specs/e2e/ui/**` for the
-checklist, delete, restore and history; a multi-device spec: an edit on one
-device changes that one row on the other, with no full read.
+`ListQuestsInput` of each screen; checklist, delete, restore and history work
+in the UI; an edit on one device changes that one row on the other, with no
+full read. `specs/e2e/ui/**` is a reference for later automation, not work
+required for this stage.
 
 ## 11. Next release: drop the old synced tables (follow-up pull request)
 
@@ -1823,7 +1849,8 @@ archive is still read, from the archive's own SQLite file (step 4).
 - The reader of the old tables and its row types stay (step 4).
 - Docs: `docs/db.md` (the tables of each repository, `:40-49`).
 
-Tests of the follow-up (pattern of `services/db/migrations-tests.rs`): an
+Acceptance scenarios of the follow-up (outside this stage; later automation
+reference: `services/db/migrations-tests.rs`): an
 upgrade of a data folder of a `main` build (this release skipped): the
 data migration runs before the drop, and the space docs hold the old rows;
 an upgrade of a data folder of this release: the drop runs with no import;
@@ -2058,6 +2085,10 @@ A34's exact ordering, A35 and the additional A19 renames are technical
 choices under the owner's delegation. No unanswered product decision
 remains in this polishing pass. The plan can proceed to implementation;
 this document does not claim that implementation or validation has run.
-The early pinned-Loro checks, migration interruption/concurrency checks,
-pending-update persistence and backup checks, and cross-space selection
-checks remain mandatory runtime evidence before storage cutover.
+The resolved-Loro behavior, migrations, pending-update persistence, backup
+and cross-space selection remain correctness requirements. Check them with
+temporary data while making the actual app and CLI work. Before using a
+real user data folder, confirm migration and recovery on a disposable copy.
+These are real-use checks, not a prerequisite automated test suite or a
+CI/Snyk status. The working-version exit is the actual PC/phone/CLI flow
+in section 2; no automated test phase is part of this stage.
