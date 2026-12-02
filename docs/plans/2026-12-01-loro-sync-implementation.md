@@ -61,10 +61,19 @@ Other proposals remain proposals; this preparation does not change an ADR.
   asking another approval question. Record the choice and its reason;
   do not call an agent choice a direct owner decision. This covers the
   standard event naming, scoped read filter and touched-function renames
-  below. It does not settle the user-visible concurrent-move behavior in A34.
+  below. The owner separately answered A34: automatically choose one space,
+  without a conflict dialog and without erasing the other copy's values.
+  A later unanswered repeat does not change that submitted answer.
 - Planning continuation: an explanation answers the clarification and then
   returns to the pending decision or next step. Do not treat clarification
   as a request to pause or wait for a separate "continue" message.
+- Owner workflow correction: use parallel workers for independent issues.
+  Decide routine technical details without questions. Recover and respect
+  answers already given, including answers in clarification tool results;
+  a later unanswered or timed-out prompt does not erase an earlier answer.
+  Batch genuinely unresolved independent questions in one `clarify` call.
+  Ask sequentially only when one answer changes the next question. This
+  replaces the older one-question-at-a-time planning rule below.
 - Items marked 'auto' were decided by Claude on the owner's request, not by
   the owner; the owner may change them.
 - ADR 0014 D1-D16, with the user decisions of 2026-11-25:
@@ -264,7 +273,9 @@ Use a project as a source only when it is maintained and trusted:
 Stars alone do not show this. Do not recommend a project that only matches the task but has no such signs.
 
 ## Decide
-- The project owner decides. Ask one question at a time.
+- Work independent issues in parallel with workers. Decide obvious technical details from existing code, library guidance and the owner's standing decisions; record the reason without calling an agent choice a direct owner decision.
+- Recover answers already given before asking. An unanswered repeat does not cancel an earlier answer.
+- The project owner decides unresolved product choices. Ask independent questions together in one `clarify` call; ask sequentially only when the next question depends on an answer.
 - Put the recommended option first and say why, with its source.
 - Write a decision into the plan only after the owner gives it.
 ```
@@ -565,13 +576,16 @@ with the cutover in this pull request; there is no `fini/sync/6` change.
 - `QuestUpdated { quest_id }`: `complete_quest_for_notification` (`:100`),
   `move_quest` (`:170`), `write_change` (`:238`) and an import that changes
   a quest.
-- `QuestDeleted { quest_id, reminders }`: as today (`:214`), and an import
-  that sets `deleted_at`. The captured reminders stay private to Rust
+- `QuestDeleted { quest_id, reminders }`: a local delete or import that
+  changes the selected identity from live to deleted (step 5), or the
+  local space-removal case there. The captured reminders stay private to Rust
   cancellation; exclude that field from serialization with `#[serde(skip)]`.
   The frontend receives only the fact and quest id, not cancellation data.
-- `QuestRestored { quest_id }` (step 5): the restore command, and an import
-  that clears `deleted_at`.
-- `QuestPurged { quest_id }` (step 5): the purge.
+- `QuestRestored { quest_id }` (step 5): a local restore or import that
+  changes the selected identity from deleted to live.
+- `QuestPurged { quest_id }` (step 5): a purge that leaves no stored copy.
+Apply step 5's selected-state comparison to local commands as well as
+imports. A changed stored copy alone does not determine the event type.
 The comments say "on this device, including a CLI import, or by a peer".
 
 The existing `forward_events_to_ui` (`lib.rs:213-226`) sends each event as
@@ -712,6 +726,9 @@ Loading and writing, as the Loro docs show (`notes/persistence.mdx:20-35`):
   files, then read the snapshot again. If it changed or a listed file went
   away, retry from the snapshot. This also covers a snapshot replaced
   before the first update listing; a filename comparison alone does not.
+  Keep the original bytes of files with pending dependency updates even
+  when the selected quest state has not changed. The pending-data checks
+  below use those bytes; a cache comparison is not proof of persistence.
 - Write: within one in-process critical section for the space, read
   `oplog_vv()`, change the doc, `commit()`, then
   `export(ExportMode::updates(&vv_before))` (spike `main.rs:267`). Write the
@@ -929,9 +946,18 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
   the id's effective state across the loaded spaces for events; an old
   source tombstone cannot cancel a live destination's reminders or remove
   its UI rows. Multiple live copies after simultaneous moves, source
-  restoration or a stop between writes still need a selection rule: A34
-  proposes one. Do not select by map iteration order or assume that Loro
-  merges independent space docs into one quest.
+  restoration or a stop between writes use A34's automatic selection:
+  prefer a live copy; among copies with the same live/deleted state, choose
+  the bytewise-smallest `space_id`. This ordering is an agent technical
+  choice under the owner's delegation, not the owner's exact wording or
+  a guarantee that the later move wins. Keep unselected values.
+  Select one copy per quest id across all loaded spaces before applying
+  space, deleted, status, text or quest-id filters. Read day marks and
+  field history from that selected copy. Do not select by map iteration
+  order or assume Loro merges independent docs into one quest.
+  An interrupted move may leave two live copies. Apply this read rule
+  without an automatic repair write. There is no cross-space transaction
+  and no guarantee that an interrupted operation's destination is selected.
 - Removed (D8, R4): `sync_upsert_quest` `:1165`, `sync_upsert_occurrence`
   `:1182`, `emit_missing_sync_events` `:1189`, `sync_merge_occurrence_checklist`
   `:1226`, `sync_merge_quest_checklist` `:1268`, the checklist item methods
@@ -1010,7 +1036,8 @@ Import of the old tables (ADR "Migration" step 2):
     `SpaceDocsImport`).
 - What stays of the start: it runs in order with the SQL migrations, so
   there is no second stage and no stop before a marker. `DbPool::open`
-  keeps its one call at `services/db.service.rs:237`, with the new source in
+  keeps one migration-source call at `services/db.service.rs:237`, now
+  inside the outer `IMMEDIATE` transaction below, with the new source in
   place of `MIGRATIONS`. `ensure_database_schema_is_supported` (`:255-274`)
   and `embedded_migration_versions` (`:276-285`) read the versions of the
   new source, so that an applied data migration is not "unknown". The
@@ -1018,9 +1045,10 @@ Import of the old tables (ADR "Migration" step 2):
   ("The migrations run once, before the pool is shared") stays true.
   It replaces `emit_missing_sync_events` (`lib.rs:461-464`).
 - App and CLI can open the same old database together. Obtain SQLite write
-  access with the existing `IMMEDIATE` transaction pattern
-  (`services/db.service.rs:74-99`) before checking pending versions and
-  running the migration source. Check again under that access: only a
+  access with one outer `IMMEDIATE` transaction, using the existing pattern
+  and busy timeout (`services/db.service.rs:74-99`), before checking pending
+  versions and running the combined SQL/Rust migration source. Check again
+  under that access: only a
   process that still finds migration 32 pending can reset `spaces/`.
   Keep this access through the durable file writes and migration-version
   commit. A waiting process then sees it as applied and does not reset
@@ -1101,6 +1129,10 @@ Backup (`services/backup.service.rs`):
   SQLite file for the selected local data; do not copy the whole live
   database and its stale quest tables. Keep manifest counts consistent
   with the snapshot contents.
+- A snapshot excludes imports waiting for dependencies. If a selected doc
+  still has such updates, fail the backup export rather than report a
+  complete backup with their bytes missing. Keep the approved archive
+  layout; do not silently add an update-file archive format.
 - Remove the checklist activity parts (`:693-708`, `:832-853`).
 
 Removed: `models/checklist_activity.rs`; `models/checklist.rs` keeps `parse`,
@@ -1121,13 +1153,15 @@ migration runs in order after the step 2 migration and is recorded in
 `__diesel_schema_migrations`; a second start does not run it; a stop
 during `run` leaves a partial `spaces/` and the migration pending, and the
 next start removes the partial `spaces/`, runs it again and records it;
+the same recovery holds after the last snapshot is flushed but before
+the outer transaction commits the migration version;
 `ensure_database_schema_is_supported` accepts a
 database where the data migration ran; a new, empty database runs it for
 its built-in spaces once (pattern of `services/db/migrations-tests.rs`);
 after the import the old
 tables are unchanged (rows and schema); `list` gives the same rows
 as today's `all` for the default filter, and each condition of
-`QuestFilter` (space ids, status, deleted, text) narrows them; the repository tests in
+`QuestFilter` (space ids, quest ids, status, deleted, text) narrows them; the repository tests in
 `quest.repository.rs` pass on a temporary data folder; backup round trip;
 old archive import; a failed update-file write followed by another edit
 loses neither a saved edit nor the correct starting vector; a CLI load
@@ -1136,7 +1170,8 @@ pending out-of-order imports survive snapshot, file cleanup and restart;
 simultaneous app/CLI first opens run the data migration once; independent
 test databases cannot delete each other's space files; old and new archive
 validation, selected-space export, mappings and each conflict choice work,
-including an explicit choice of an older backup value.
+including an explicit choice of an older backup value; pending dependency
+updates cause an incomplete backup export to fail, not report success.
 
 ## 7. Step 5 - Soft delete, restore, purge, field history, space delete
 
@@ -1146,19 +1181,24 @@ including an explicit choice of an older backup value.
   `deleted: Include` for both (step 1; AIP-160).
 - The reminder rows, the `focus_history` rows and the day marks of a
   soft-deleted quest stay until the purge (user decision).
-  - At the soft delete, the delete command reads the reminders and
-    publishes `QuestDeleted` as today (`commands/quest.commands.rs:200-217`).
-    The handler (`services/reminder.service.rs:288-299`) cancels each
+  - At the soft delete, capture the reminders and compare the selected
+    states before and after (the rule below). Publish `QuestDeleted` only
+    when the selected identity changes from live to deleted. If another
+    live copy becomes selected, publish `QuestUpdated` for its changed
+    state and schedule against it. An unchanged selected state gives no
+    quest event. The `QuestDeleted` handler
+    (`services/reminder.service.rs:288-299`) cancels each
     scheduled notification and in-process timer (`cancel_scheduled`,
     `:122-127`) and removes each snooze row (`cancel_snooze_with_conn`,
-    `services/notification.service.rs:642-648`). No alarm fires for the
-    deleted quest.
-  - This holds only while every read leaves out a soft-deleted quest:
-    `schedule_reminders` (`reminder.service.rs:314-325`) on a later
-    `QuestUpdated` for that quest must find no quest (`QuestRepository::get`
-    gives an error), and `reconciler::run`
-    (`services/reconciler.service.rs:24-30`, `:70-82`) must not fire or
-    schedule its reminders.
+    `services/notification.service.rs:642-648`). No alarm fires for a
+    deleted selected identity.
+  - Public eligibility reads apply A34's selection first. When the
+    selected identity is deleted or absent, `QuestRepository::get` gives
+    an error. Neither `schedule_reminders` (`reminder.service.rs:314-325`)
+    nor `reconciler::run` (`services/reconciler.service.rs:24-30`, `:70-82`)
+    fires or schedules its reminders. When a live copy survives, read and
+    schedule against that selected copy instead. A source tombstone
+    alone does not make `get` fail.
 - Device rows whose quest is not in Loro (owner decision, "Data ownership"
   of step 1; for example after a stop between the Loro write and the SQLite
   transaction): they stay, and nothing shows or schedules them, because
@@ -1173,10 +1213,12 @@ including an explicit choice of an older backup value.
   `QuestRepository::delete_focus_history(quest_id)`. No scan and no repair
   job.
 - `restore` (D4; step 1): clears `deleted_at`. The restore command (A6)
-  publishes `QuestRestored`. `receive_events` calls `schedule_reminders`
-  (step 3), which schedules every reminder row of the quest again; the
-  command has no loop of its own. A restore from a peer arrives as an import
-  that publishes `QuestRestored` (step 6) and goes the same path.
+  uses the selected-state comparison below. Publish `QuestRestored` for
+  an effective deleted-to-live transition, `QuestUpdated` for other changed
+  selected state, and no quest event for unchanged selected state.
+  `receive_events` calls `schedule_reminders` (step 3) against the selected
+  quest; the command has no loop of its own. A restore from a peer or CLI
+  uses the same comparison and subscriber path.
 - `purge` (owner decision, step 1): removes for good each quest whose
   `deleted_at` is more than 30 days ago (user decision; written as
   `chrono::Duration::days(30)`, as `cleanup_old_tombstones`,
@@ -1188,8 +1230,21 @@ including an explicit choice of an older backup value.
   SQLite `write_transaction` ("Data ownership" of step 1). It is a synced
   edit. It runs at app start in `lib.rs` setup, after the event bus is made
   (`lib.rs:450`), as the snapshot of step 4 does; no new timer, and
-  `reconciler::run` gets no new job. The setup publishes `QuestPurged` for
-  each purged quest.
+  `reconciler::run` gets no new job. Removing a stored copy removes its
+  day marks, but shared device rows are deleted only when no copy of that
+  id remains, including no deleted copy. The setup publishes events from
+  the selected states before and after, not an unconditional purge event
+  for removal of one copy.
+- For an affected quest id, compare selected domain state and day marks
+  before and after the operation. Publish `QuestPurged` only when a purge
+  leaves no copy. A live-to-deleted change gives `QuestDeleted`; a
+  deleted-to-live change gives `QuestRestored`. A changed selected copy
+  with unchanged live/deleted state gives `QuestUpdated`; unchanged
+  selected state gives no quest event. A new selected identity gives
+  `QuestCreated`. The local space-removal case below keeps its existing
+  `QuestDeleted` meaning when the quest leaves this device. These rules
+  also govern peer and CLI imports; a removed unselected source cannot
+  cancel a live destination's reminders.
 - Field history (D6): a list of up to 10 earlier values of one field from
   Loro's history (checkout or diff). The person picks one value, and the app
   writes it with `update`, as a new edit (owner decision: not a restore).
@@ -1215,15 +1270,18 @@ Personal (`ON DELETE SET DEFAULT`, `migrations/00000000000028_quest_occurrences/
 this stops. `SpaceRepository::delete` does these steps, Loro first and then
 the device rows in one `write_transaction` ("Data ownership" of step 1;
 `docs/db.md` rule 4), and gives back the reminders of each removed quest:
-1. Read the quests of the space with `QuestRepository::list` (filter: the
-   space id, `deleted: Include`), and the reminders of each with
-   `ReminderRepository::list(quest_id)` (`reminder.repository.rs:78`).
+1. Read every stored quest key through
+   `SpaceDocDataSource::list_quests(space_id)`, including deleted keys.
+   Do not enumerate through the UI list: one repeating quest can have
+   several displayed days or none (`quest.repository.rs:591-606`).
+   Deduplicate quest ids, capture their selected states, and read their
+   reminders with `ReminderRepository::list(quest_id)` (`:78`).
 2. Remove the folder `spaces/<id>/` and its doc from the loaded docs.
 Then, in one `write_transaction`:
-3. Remove the reminder rows of each quest with
+3. For each quest id with no remaining copy, remove its reminder rows with
    `ReminderRepository::delete_quest_reminders` (`reminder.repository.rs:71`),
    as the old key did (`migrations/00000000000009_reminders/up.sql:3`).
-4. Remove the `focus_history` rows of each quest with
+4. For those same quest ids, remove the `focus_history` rows with
    `QuestRepository::delete_focus_history(quest_id)` (A6), as the old key
    did (`migrations/00000000000012_focus_history_as_source_of_truth/up.sql:36`).
 5. Stop each mapping of the space with `SpaceMappingRepository::stop`
@@ -1237,14 +1295,19 @@ A stop between item 2 and the transaction leaves device rows whose quests
 are not in Loro; they are removed by the lazy cleanup ("Data ownership").
 The next local space read also completes the stopped mappings and removes
 the retained space row, as specified in step 4. In items 1, 3 and 4 and
-the events below, keep the rows and timers of any quest id that still has
-a live copy in another space; publish its effective state, not a delete of
-that id merely because a source copy was removed.
+the events below, keep shared device rows while any copy remains, including
+a soft-deleted copy. Compare each id's selected state before and after to
+determine events and notification changes. A deleted survivor keeps its
+rows but has no eligible notification target; a live survivor keeps its
+eligible reminders. Removing one source does not delete the whole identity.
 
 The space delete command (`commands/space.commands.rs:38-41`; name in A19)
 then publishes, in the pattern of the quest delete command
-(`commands/quest.commands.rs:194-219`), `QuestDeleted { quest_id, reminders }`
-for each quest and `SpaceDataChanged`. The existing handler
+(`commands/quest.commands.rs:194-219`), the selected-state events above and
+`SpaceDataChanged`. When no copy remains after this local space removal,
+publish `QuestDeleted { quest_id, reminders }`; the captured reminders stay
+private to Rust as in step 3. Do not emit it for every stored copy removed.
+The existing handler
 (`reminder.service.rs:288-299`) cancels each scheduled notification and
 removes each snooze row (`cancel_snooze_with_conn`,
 `notification.service.rs:642-648`); `notification_snoozes` has no foreign key
@@ -1257,8 +1320,10 @@ Tests: a reminder row and a `focus_history` row whose quest id is in no
 space doc are not shown and not scheduled, and the next read of that quest
 id deletes them; the rows of a soft-deleted quest are not deleted by this;
 a stop after the Loro write and before the SQLite transaction (of an
-update, a purge, a space delete) leaves the Loro data written and no row
-shown; a soft delete cancels the notifications and snoozes of the quest and
+update, a purge, a space delete) keeps durable Loro changes; orphan device
+rows are neither shown nor scheduled. A still-existing quest is not an
+orphan merely because its later SQL write failed. For a quest with one
+copy, a soft delete cancels its notifications and snoozes and
 keeps its reminder, `focus_history` and day-mark data; `list` leaves out the
 quest, `list` with `deleted: Only` gives only it, and `deleted: Include`
 gives it with the others; a restore of a quest with two
@@ -1267,10 +1332,20 @@ notification again for each row whose moment is still to come; the purge removes
 `focus_history` rows and day marks after 30 days, and not before; device
 rows stay if another copy of that quest id remains in any loaded space;
 move then purge of the old copy, and move then deletion of its old space,
-keep the destination, its day marks, reminders and focus history; the field
-history gives the earlier values, and an `update` with one of them is a new
+keep the destination, its day marks, reminders and focus history;
+concurrent moves, a restored source copy and an interrupted move choose
+one effective copy per id before all filters, regardless of load/import
+order, restart or snapshot. Unselected values remain stored. A surviving
+deleted copy keeps device rows but schedules nothing; removal of an
+unchanged unselected source emits no quest event. Deleting a selected copy
+while another live copy survives keeps `get` valid and schedules against
+the survivor, with `QuestUpdated` rather than `QuestDeleted`. Restoring a
+source emits `QuestRestored` only for an effective deleted-to-live change;
+an unchanged selected state gives no quest event. The field history gives
+the earlier values, and an `update` with one of them is a new
 edit; a space delete removes the space folder, its quests, their reminder,
-snooze and `focus_history` rows, publishes `QuestDeleted` for each quest,
+snooze and `focus_history` rows when no copy survives, publishes the
+selected-state quest events,
 moves no quest to Personal, and leaves the space and its quests on a second
 device; the mapping rows of the space have `end_of_sync_at`; convergence with
 soft deletes and restores (ADR "Test strategy").
@@ -1319,12 +1394,12 @@ soft deletes and restores (ADR "Test strategy").
     doc's vector. When the two are equal, nothing is sent.
   - On updates of an active space: the import of `SpaceRepository`, then
     `record_synced(peer, space, utc_now())` (`:155`), then, from the pairs
-    before and after, the quest events of step 3: `QuestCreated` for a new
-    quest, `QuestDeleted` with its reminders
-    (`ReminderRepository::list(quest_id)`) when the import set `deleted_at`,
-    `QuestRestored` when it cleared `deleted_at`, `QuestPurged` when it
-    removed the quest key, and `QuestUpdated` for the other changes.
-    Step 7 uses these same rules for CLI imports. SpaceSync publishes them;
+    before and after, the selected-state quest events of step 5. Capture
+    reminder cancellation data before removing any device rows; its Rust
+    event field stays private as in step 3. A deleted source copy does not
+    mean the selected identity is deleted, and removing one key is not
+    `QuestPurged` while another copy remains. Step 7 uses the same rules.
+    SpaceSync publishes them;
     the repository publishes nothing (`docs/db.md` rule 7).
   - `SpaceDataChanged` (a full read again of the space in the UI) by the
     kind of change, with no number (owner decision, A28): after a backup
@@ -1348,6 +1423,14 @@ soft deletes and restores (ADR "Test strategy").
   `SpaceSyncService` next to `KEEPER_SETTLE` and `TICK_INTERVAL`
   (`:75-79`). The inbound frames go to `receive_frame` (old `handle_inbound`,
   `:831`), and one pass of sync is `compare` (old `tick`, `:1053`).
+- A durable change in an unselected copy still changes that space's vector.
+  The app caller uses the existing `SpaceSyncService::wake` path (`:292`)
+  and publishes the queue change below even when the selected-state
+  comparison produces no quest event. This covers commands and the CLI
+  import task; peer imports already run in SpaceSync. Startup writes made
+  before service creation are covered by the first session comparison.
+  Repositories still publish no events. Keep peer-vector comparison
+  separate from selected quest comparison: hidden values must reach peers.
 - Mapping ends without a queue (user decision): today an end goes through
   `OutboxRepository::keep_in` (`:1355-1364`) and `send_kept_frames`
   (`:820-829`). Now, at the start of a session, send the existing
@@ -1522,6 +1605,10 @@ CLI (`services/cli.service.rs`):
   `Updates` (`:1465-1513`). `SyncCommand::Mappings` reads and `Status` stay.
   The exact list is A15 (auto).
 - `write_change` (`:770-790`): remove `OutboxRepository::record_change`.
+  Its `update_reminders` distinguishes a soft-deleted stored key from an
+  absent or completed quest. Keep reminder rows for soft deletion; remove
+  them for absence or completion. The CLI writes data only and performs no
+  notification delivery. The running app handles timer cancellation below.
 - Checklist subcommands (`:148-165`, handlers `:949-1030`) are removed (D8).
 
 How the running desktop app reads a CLI write (user decision; design from
@@ -1536,7 +1623,9 @@ no modification time):
   `compare_update_files`, which `LoroSpaceDocDataSource` implements (owner
   decision, A12).
 - A new name: `import_batch` of the new files, then rebuild the cache and
-  return the changed quests before and after the import, as in step 6.
+  return affected stored quest ids. Compare their selected states before
+  and after, as in steps 5 and 6; an imported unselected copy is not itself
+  a changed effective quest.
   The task in `lib.rs` publishes the quest events of step 3 after the
   update bytes are durable; the data source publishes nothing.
   - Use the same event rules as peer imports: created, updated, deleted,
@@ -1545,8 +1634,10 @@ no modification time):
     days (the owner's corrected A29).
   - The reminder subscriber schedules or cancels through step 3. SpaceSync
     hears the same events, waits `EDIT_SETTLE` and compares mapped spaces.
-    It also publishes `SyncQueueChanged` after a changed active space, so a
-    peer's previously equal vector no longer shows green (step 6).
+    The task also uses step 6's wake and `SyncQueueChanged` path after a
+    changed active-space vector, including a change to an unselected copy
+    with no quest event. A peer's previously equal vector no longer shows
+    green. Keep pending dependency bytes even with no selected-state change.
   - A quest-only CLI import does not publish `SpaceDataChanged`. The quest
     events update its UI rows without a full read (step 8). A CLI change to
     the local space list publishes `SpaceDataChanged`; a changed name
@@ -1565,8 +1656,12 @@ no modification time):
   comparison, so the app's own scheduling does not trigger a loop.
   - New or removed space rows add or remove loaded docs before the quest
     comparison. A CLI-created doc is already durable when its local row
-    appears (step 4's write order). Retry a failed read without advancing
-    the previous values. The `spaces` rows remain local, not synced data.
+    appears (step 4's write order). Include every stored quest id of the
+    added or removed doc, including deleted keys, in the selected-state
+    comparison. Use step 5's shared-row and notification rules, even if a
+    CLI space deletion produced no new update file. Retry a failed read
+    without advancing the previous values. The `spaces` rows remain local,
+    not synced data.
   - Reminder-only changes call the same `schedule_reminders` for affected
     quest ids, using the timer metadata of step 3 to cancel removed rows.
     If a quest event in this pass already covers the id, let that event do
@@ -1598,6 +1693,10 @@ new Loro file, and a removed row's timer and snooze are cancelled. A local
 space create or delete updates the running app's loaded docs and list.
 With unchanged file and local-row values, or a duplicate update with no
 state change, no change event or duplicate notification is produced.
+After selecting the same quest from two spaces, an edit to the unselected
+copy emits no quest event but changes queue status and reaches a peer.
+CLI space removal checks zero-day repeating quests and deleted keys once
+per id, keeps rows for surviving copies, and cancels ineligible timers.
 `specs/e2e/feature-plane-cli.spec.ts` stops reading `outbox_event_count`
 (ADR "Test strategy").
 
@@ -1731,15 +1830,16 @@ an upgrade of a data folder of this release: the drop runs with no import;
 a second open has no pending migration; an old backup archive still
 imports after the drop.
 
-## 12. Needs approval
+## 12. Decision ledger
 
 ### Owner decisions already recorded
 
 These are not new approval requests. The dated owner correction in A29
 replaces its earlier display-list payload. A32 is withdrawn. A33 is the
-owner's explicit event choice. A35 and the additional A19 renames are
-agent choices under the owner's delegation, not separate owner approvals.
-A34 remains a proposal and does not replace D2.
+owner's explicit event choice. A34's automatic behavior was also answered.
+Its exact ordering, A35 and the additional A19 renames are agent choices
+under the owner's delegation, not separate owner approvals. A34 keeps D2's
+separate space docs; it defines the app read when the same id is in several.
 
 | # | Item | Why it is needed |
 |---|---|---|
@@ -1748,8 +1848,9 @@ A34 remains a proposal and does not replace D2.
 | A3 | Decided by the owner: composition, ports and adapters, and dependency injection (`docs/architecture/code-design.md:66-69`): the concrete repositories hold the two ports as fields (`Arc<dyn …>`), are made once, and are given to services by constructor injection, to commands as managed state, and to the CLI in `CliContext` (step 4) | — |
 | A26 | Decided by the owner: port `SpaceDocDataSource` with Loro adapter `LoroSpaceDocDataSource`; port `DbDataSource` with Diesel adapter `DieselDbDataSource`; the suffix `…DataSource` and the glossary entry "Data source" (step 1; source: the data layer of the Android guide to app architecture) | — |
 | A27 | Decided by the owner: the file suffix `.data-source.rs` (kebab-case of the role, as `.repository.rs`); the files `space-doc.data-source.rs`, `loro-space-doc.data-source.rs`, `db.data-source.rs`, `diesel-db.data-source.rs` in `repositories/`; the file rule of `docs/naming.md:181-184` widened to `.data-source.rs` (step 1) | — |
-| A28 | Decided by the owner: by the kind of change, no number: `SpaceDataChanged` after a backup import and after the first import of a space from a peer; every other import publishes only the quest events (step 6) | — |
+| A28 | Decided by the owner: by the kind of change, no number: `SpaceDataChanged` after a backup import and after the first import of a space from a peer; every other import publishes only the selected-state quest events, except metadata changes covered by A33 (step 6) | — |
 | A33 | Decided by the owner, 2026-12-01: publish `SpaceUpdated { space_id }` for a changed space name/meta, including a later peer or CLI import. The public event is `space-updated` with `spaceId`. This is a fact about one space, not a display instruction. It extends A28 for metadata changes without using its full-list event. | Follows the same resource/event form as `QuestUpdated`; the frontend updates spaces without rereading quests. |
+| A34 | Decided by the owner, 2026-12-01: automatically choose one space when concurrent moves leave several copies of a quest id, with no conflict dialog and without losing the other copy's values. The submitted answer remains valid; later repeated prompts timed out. | The question stated that this does not guarantee that the later move wins. The exact ordering below is an agent technical choice, not the owner's exact wording. |
 | A29 | Owner correction, 2026-12-01: quest events state what happened and identify the quest; they do not tell the frontend what to show. Public `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored` and `QuestPurged` carry `quest_id`, not display lists. The frontend decides its response. This supersedes the earlier `quests: Vec<Quest>` payload. The targeted read API is the agent's A35 choice under the owner's delegation; it adds no new command. | — |
 | A4 | Decided by the owner: the private helpers `read_quest`, `write_quest`, `read_occurrence`, `write_occurrence` of `LoroSpaceDocDataSource`, in `repositories/loro-space-doc.data-source.rs` (step 1: a private repository helper may use `read`/`write`; STE READ, WRITE) | — |
 | A5 | Decided by the owner: the per-space quest and day cache is a private field of `LoroSpaceDocDataSource` (a map from the space id to the quests and day marks), rebuilt after each commit or import; the port `SpaceDocDataSource` gives the cached reads; repositories read quests through the port; no new type and no new name (step 4) | — |
@@ -1768,7 +1869,7 @@ A34 remains a proposal and does not replace D2.
 
 The earlier `auto` choices stay visible as such. They are not new owner
 decisions. Additional A19 renames and A35 are technical choices made under
-the owner's delegation of 2026-12-01.
+the owner's delegation of 2026-12-01, as is A34's ordering below.
 
 | # | Item | Why it is needed |
 |---|---|---|
@@ -1781,14 +1882,14 @@ the owner's delegation of 2026-12-01.
 | A23 | Earlier choice: auto (Claude, not the owner) — `SpaceRepository`: `version_vector`, `compare_version_vector`, `export_updates`, `import_updates`, `export_snapshot`, `import_snapshot`; `SpaceDocDataSource` cached reads: `list_quests(space_id)`, `list_occurrences(space_id)`, `get_quest(id)`. The backup `import_snapshot` reads an isolated doc and writes values selected by the existing mappings and conflict choices; it does not merge an archive into a live doc (step 4). `get_quest` is an internal stored-key read, including deleted keys; public eligibility reads still exclude soft-deleted quests (step 5). | — |
 | A24 | Decided: auto (Claude, not the owner) — private row types `QuestRow` and `QuestOccurrenceRow`; reader functions `list_old_spaces`, `list_old_quests`, `list_old_occurrences` in `services/db/space-docs-import.rs` (step 4) | — |
 | A31 | Decided: auto (Claude, not the owner) — `peer_version_vectors: HashMap<(String, String), Vec<u8>>` in `Sessions` of `SpaceSyncService` (step 6) | — |
+| A34 rule | Agent choice under delegation: prefer a live copy; among copies with the same live/deleted state, choose the bytewise-smallest `space_id`. Select across all loaded spaces before filters. Use that copy for id reads, list rows, day marks, field history and effective event comparisons. Keep unselected values and shared device rows while any copy remains. | This uses existing ids and adds no stored field, timer or service. It is not "latest move wins"; removing the selected copy can reveal another copy. Shared move metadata is an alternative, but changes the approved data layout and is not selected. Loro orders conflicts inside a doc, not across the separate docs of D2. |
 | A35 | Agent choice under the owner's 2026-12-01 delegation: add optional `quest_ids` to the existing `QuestFilter`, following its `space_ids` pattern, and use the approved `quest_list` command with that filter. Add no new RPC. | After `QuestUpdated { quest_id }`, the frontend reads just that quest's current list items under the current screen's filter. An absent or empty id list means no id restriction; a nonempty one narrows the read. The store decides how the result changes its display. This keeps domain events free of display data and avoids a full quest-list read, at the cost of one read after an event. A dedicated read command would add an unnecessary RPC and another repeating-day contract. |
 
-### New proposals awaiting the owner's answer
+### Withdrawn proposal
 
 | # | Proposal | Example and tradeoff |
 |---|---|---|
 | A32 | Withdrawn after the owner's correction of A29 on 2026-12-01. Do not implement `{ quest_id, quests }`. | Screen items do not belong in these events. The public fact carries the quest id; consumers decide what to read or change. |
-| A34 | For the same quest id in several loaded space docs, propose one read rule: prefer a live copy; among copies with the same live/deleted state, choose the bytewise-smallest `space_id`. Use it for id-based reads, UI rows, field history and event comparisons. Keep unselected copies and their values; do not merge fields across space docs or delete shared device rows while any copy remains. | Two offline devices move the same quest from A to B and C, or the app stops after writing B but before deleting A. Both live copies must produce a stable answer instead of map-order-dependent behavior. The proposed rule uses existing ids and adds no stored field, timer or service. It is an app rule, not a feature supplied by Loro: Loro orders conflicts inside a doc, while D2 puts these copies in separate docs. The choice is arbitrary, does not mean "latest move wins", and an unselected copy can become visible if the selected copy is later removed. Alternative: agree on shared move metadata across docs; that changes the approved data layout and needs a separate design before implementation. This proposal is not approved by D2. |
 
 A19, the names to rename (owner list already applied: `keep_in_step`,
 `follow_quest_events`, `get_for_quest`, `upsert_for_quest`, `delete_for_quest`,
@@ -1952,9 +2053,11 @@ and local-row discovery in step 7. Their acceptance checks remain to be
 executed during implementation; they are not open design questions.
 
 The owner's domain-event correction resolves the event/display boundary;
-A32 is withdrawn and A33 is decided. A35 and the additional A19 renames
-are technical choices under the owner's delegation. A34 still changes
-user-visible behavior after concurrent moves and needs a product decision
-before step 4; do not report the plan as fully approved while that answer
-is absent. The early library checks are runtime evidence gates, not a
-replacement for that design answer.
+A32 is withdrawn, A33 is decided, and A34's automatic choice was answered.
+A34's exact ordering, A35 and the additional A19 renames are technical
+choices under the owner's delegation. No unanswered product decision
+remains in this polishing pass. The plan can proceed to implementation;
+this document does not claim that implementation or validation has run.
+The early pinned-Loro checks, migration interruption/concurrency checks,
+pending-update persistence and backup checks, and cross-space selection
+checks remain mandatory runtime evidence before storage cutover.
