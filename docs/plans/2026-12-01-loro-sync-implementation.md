@@ -62,6 +62,9 @@ Other proposals remain proposals; this preparation does not change an ADR.
   do not call an agent choice a direct owner decision. This covers the
   standard event naming, scoped read filter and touched-function renames
   below. It does not settle the user-visible concurrent-move behavior in A34.
+- Planning continuation: an explanation answers the clarification and then
+  returns to the pending decision or next step. Do not treat clarification
+  as a request to pause or wait for a separate "continue" message.
 - Items marked 'auto' were decided by Claude on the owner's request, not by
   the owner; the owner may change them.
 - ADR 0014 D1-D16, with the user decisions of 2026-11-25:
