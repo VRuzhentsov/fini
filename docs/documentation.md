@@ -9,6 +9,7 @@ agent process and link to the documents.
 - [`naming.md`](naming.md): the English that Fini uses (STE), the check of
   each word, and how to write a name.
 - [`glossary.md`](glossary.md): what each word means.
+- [`planning.md`](planning.md): how to write plans and decide independent questions.
 - This file: where each kind of document goes, how to write it, and which
   changes need approval.
 - The `dev` skill, "Use STE"
@@ -23,6 +24,7 @@ All documents are in `docs/`:
 |---|---|
 | Architecture: how a part of the app works | `docs/architecture/<part>.md` (for example `communication.md`) |
 | How code is shaped, in all parts of the app | `docs/architecture/code-design.md` |
+| Data ownership and space-document storage | [`architecture/data.md`](architecture/data.md) |
 | Code style rules, backend and frontend | [`code-style.md`](code-style.md) |
 | Development guidelines: project map, design source, commands, repo automation, agent work | [`development.md`](development.md) |
 | Test surfaces, test commands, how to write tests | [`testing.md`](testing.md); the e2e harness in [`e2e.md`](e2e.md) and [`e2e-android.md`](e2e-android.md) |
@@ -34,6 +36,7 @@ All documents are in `docs/`:
 | What a word means | `docs/glossary.md` |
 | How Fini writes: STE, the check of each word, how names are formed | `docs/naming.md` |
 | Plans of past work | `docs/plans/` |
+| Rules for plans, design sources and decisions | [`planning.md`](planning.md) |
 
 A README or a companion spec next to the code is an older form. When you
 change one, move its content to the right place in `docs/`, delete it from the
@@ -96,6 +99,18 @@ When writing or editing any repo-local skill, `AGENTS.md`/`CLAUDE.md`, spec, or 
   text of the rule.
 - Do not add an example that the reader does not need. It makes the document
   longer and gives no new information.
+
+## Working-version evidence
+
+For the Loro working version, record real app and CLI results in the pull
+request. Give the devices, commands, observed behavior and remaining defects.
+Use the [implementation plan](plans/2026-12-01-loro-sync-implementation.md#2-steps-of-the-pull-request)
+for the PC, phone and CLI acceptance flows. A compile result alone does not
+prove app behavior. State missing evidence instead of reporting a pass.
+
+Keep automated test work, CI, Snyk and tooling cleanup outside this stage.
+Leave their configuration unchanged. Existing test paths are future references,
+not required checks for the working version.
 
 ## Approval
 

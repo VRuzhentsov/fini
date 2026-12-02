@@ -52,12 +52,26 @@ designs.
 
 ### Repository
 
-**The only object that reads and writes one kind of stored data**, for
-example the pairs or the outbox. A service gets data from a repository, not
-from the database. Each repository implements the `Repository` trait.
+**The object that reads and writes one kind of stored data**, for
+example quests or pairs. A service gets data from a repository, not
+from storage. A repository holds the data sources that it needs.
 
 *Elsewhere:* a repository in DDD and Android; a DAO (data access object); a
 store in the Matrix SDK; a registry in Home Assistant.
+
+### Data source
+
+**The port that repositories use to reach one kind of stored data**: the
+synced space docs (`SpaceDocDataSource`) or the SQL data of the device
+(`DbDataSource`). Each adapter adds the name of its library
+(`LoroSpaceDocDataSource`, `DieselDbDataSource`). A repository holds the
+data sources that it needs, given by dependency injection; to change a
+library is a new adapter, and the repositories do not change.
+
+*Elsewhere:* a data source in the data layer of the Android guide to app
+architecture, which repositories hold and get by dependency injection
+(`NewsLocalDataSource`); a port in hexagonal architecture (Alistair
+Cockburn).
 
 ### Model
 
@@ -219,8 +233,8 @@ session      ...carrying an authenticated conversation      (live, identified)
 
 ### PeerFrame
 
-**One message two devices send each other:** `PairStart`, `SyncEvent`,
-`Ack`, `SpaceMappingUpdate`. The application protocol, identical over every
+**One message two devices send each other:** `PairStart`, `SpaceVersionVector`,
+`SpaceUpdates`, `SpaceMappingUpdate`. The application protocol, identical over every
 channel — one copy of it, which is the whole reason `DataLink` exists.
 
 ### Messages that find and pair devices
@@ -316,7 +330,8 @@ The Loro document that holds the synced data of one space.
 
 ### Peer id
 
-The 64-bit id that one writer (an app or CLI installation) puts on its edits.
+The 64-bit id that one document instance puts on its edits. Loro gives each
+document a new random id at each app or CLI start.
 
 *Elsewhere:* a Yjs client id; an Automerge actor id.
 
@@ -389,8 +404,9 @@ One date of a repeating quest, computed from the quest's `repeat_rule`
 
 ### Occurrence mark
 
-The stored row of an occurrence that a person closed (completed or
-abandoned) or changed (a tick, a "This day" edit), in `quest_occurrences`.
+The stored data of an occurrence that a person closed (completed or
+abandoned) or changed (a tick, a "This day" edit), in the space doc's
+`occurrences` map.
 Its fields override the quest's fields for that day; an empty field takes
 the quest's value.
 
@@ -470,6 +486,93 @@ and every test app draws on it, headless. A local `make e2e` draws on the real
 screen, headful.
 
 *Elsewhere:* the headless display of most Linux CI for GUI tests.
+
+## Technical verbs
+
+### Create
+
+**Write one new item.**
+
+*Elsewhere:* Google AIP-133 `Create`.
+
+### List
+
+**Read the items of one parent or one filter.**
+
+*Elsewhere:* Google AIP-132 `List`.
+
+### Update
+
+**Change fields of one item; with "allow missing", create it if it is not there.**
+
+*Elsewhere:* Google AIP-134 `Update`.
+
+### Delete
+
+**Remove one item; if it has `deleted_at`, set it.**
+
+*Elsewhere:* Google AIP-135 `Delete`, AIP-164 soft delete.
+
+### Restore
+
+**Clear `deleted_at` of one item.**
+
+*Elsewhere:* Google AIP-164 `Undelete`; GCS `objects.restore`.
+
+### Purge
+
+**Remove an item that has `deleted_at` for good.**
+
+*Elsewhere:* Google AIP-164 `purge_time`.
+
+### Pair
+
+**Make the trust between two devices: the pinned key and the channel.** See
+[Pairing](architecture/communication.md#pairing).
+
+*Elsewhere:* Bluetooth pairing, but at the level of Fini, not of the operating system (ADR-0006).
+
+### Unpair
+
+**Remove the pair on this device** (`device_unpair`).
+
+*Elsewhere:* "Forget device" in Bluetooth settings.
+
+### Snooze
+
+**Show a notification again after a time** (`notification_snoozes`).
+
+*Elsewhere:* Snooze in Android and calendar alarms.
+
+### Import
+
+**Read data from a file or a peer into this device: a backup, an update file, the old tables.**
+
+*Elsewhere:* Loro `import`; backup import in other apps.
+
+### Export
+
+**Write data of this device to a file or a frame: a backup, a snapshot, updates.**
+
+*Elsewhere:* Loro `export`.
+
+### Publish
+
+**Give an event to the event bus** (`EventBus::publish`).
+
+*Elsewhere:* PubSub publish.
+
+### Subscribe
+
+**Get the events of the event bus** (`EventBus::subscribe`).
+
+*Elsewhere:* PubSub subscribe.
+
+### Abandon
+
+**Stop a quest or a day before it is complete.**
+
+*Elsewhere:* "Won't do" in task apps.
 
 ## Words deliberately not used
 
