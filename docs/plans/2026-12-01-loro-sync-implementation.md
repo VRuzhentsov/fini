@@ -2168,3 +2168,68 @@ counts. These two interaction fixes have source-review evidence only.
 - CI, Snyk and automated test suites were not run for this stage. Scripts,
   skills and build orchestration were not changed. Two existing Rust test
   callers received only the constructor rename; their tests were not run.
+
+## 15. Authorized local e2e follow-up
+
+After the implementation record above, the owner requested local e2e runs,
+kept the service-first command names, and approved fixes for the failures.
+CI and Snyk remained outside this work.
+
+The selected CLI, backup UI and Network tests now use the current commands.
+The CLI rejects session-only mapping writes, as A15 requires. Its removed
+outbox-count assertion was replaced with create/update readbacks from
+separate CLI processes. Network delivery has its own two-app test; CLI
+readback alone is not claimed as proof of peer delivery.
+
+The shared helpers no longer call a sync tick. They wait for sessions and
+state with read-only queries. The Network test pairs through Add Device,
+approves Personal mapping, creates a quest on A and reads it on B, then
+edits it on B and reads the change on A. It checks the id, title,
+description and space, rejects duplicate selected rows, and confirms a
+Network session on both apps. It does not force a comparison to make the
+data arrive.
+
+With a devtools-capability desktop build, the CLI build, Vite and Xvfb,
+the final local runner command was:
+
+```sh
+npx --no-install playwright test \
+  feature-plane-cli.spec.ts reminder-bridge.spec.ts backup-flow.spec.ts \
+  channel-order.spec.ts two-test-devices.spec.ts \
+  --config specs/e2e/playwright.config.ts \
+  --project cli --project ui --project multi-device \
+  --workers=1 --retries=0 --global-timeout=240000 \
+  --output "$FINI_E2E_ROOT/test-results" --reporter=list,json
+```
+
+The run started at `2026-12-03T04:36:43Z`. The observed result was exit 0:
+**16 passed, 0 failed, 0 skipped, 0 flaky**. This is the selected set,
+not the full suite. Its JSON report and the earlier failed-run logs were
+retained outside the repository. No production source changed during this
+test follow-up, and the command names were not rolled back.
+
+### Android on the requested VM
+
+The Android app-start and Bluetooth specs now use the current read commands.
+Playwright successfully listed their four platform/scenario cases. Listing
+is not Android runtime evidence.
+
+The requested local machine is a Hetzner Cloud VM. Read-only inspection
+found no `/dev/kvm`, no AMD `svm` CPU flag, and no loaded KVM module.
+A local container device-passthrough check returned exit 125 with:
+
+```text
+Error: stat /dev/kvm: no such file or directory
+```
+
+The existing Android runner requires this device before its two virtual
+phones can run. No Android image build, APK install or emulator run was
+started after this prerequisite failed. No other host or physical phone
+was used. Android-to-Android e2e remains blocked, not passed or skipped
+as a successful check.
+
+Other multi-device specs still contain old command calls and were not part
+of this selected run. The Bluetooth mock-radio helper's command names were
+updated, but its runtime path was not exercised. Full-suite results, direct
+peer-vector equality, Android alarms, and the other limits recorded above
+remain unverified.

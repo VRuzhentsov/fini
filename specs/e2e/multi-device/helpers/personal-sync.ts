@@ -13,8 +13,7 @@ export async function syncPersonalSpace(
   approverPeerDeviceId: string,
   kind: ChannelKind = ChannelKind.Network,
 ): Promise<void> {
-  // Presence, not a session: an idle pair has no session (ADR-0008 D10).
-  // Saving the mapping below is the work that opens the exchange.
+  // Green means that the channel has a live session, also before a mapping.
   await waitForChannelGreen(requester, requesterPeerDeviceId, kind);
   await waitForChannelGreen(approver, approverPeerDeviceId, kind);
 
@@ -42,15 +41,14 @@ export async function syncPersonalSpace(
     );
     await approver.page.click('[data-testid="approve-space-sync"]');
     await waitForApproveDialogToClose(approver);
-
-    await pollUntil('B persists approved Personal mapping', async () => {
-      await tickTestDevices([requester, approver]);
-      const nextMapped = await approver.invoke<string[]>('space_sync_list_mappings', {
-        peerDeviceId: approverPeerDeviceId,
-      });
-      return nextMapped.includes(PERSONAL_SPACE_ID) || false;
-    }, TIMEOUT_MS, 1_000);
   }
+
+  await pollUntil('B persists approved Personal mapping', async () => {
+    const nextMapped = await approver.invoke<string[]>('space_sync_list_mappings', {
+      peerDeviceId: approverPeerDeviceId,
+    });
+    return nextMapped.includes(PERSONAL_SPACE_ID) || false;
+  }, TIMEOUT_MS, 1_000);
 }
 
 export async function expectNoIncomingSpaceSyncDialog(testDevice: TestDevice): Promise<void> {
@@ -72,9 +70,8 @@ export async function waitForPersonalLastSyncedLabel(
   testDevice: TestDevice,
   peerDeviceId: string,
 ): Promise<string> {
+  await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
   return pollUntil(`${testDevice.slug} Personal last synced label`, async () => {
-    await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
-    await testDevice.invoke('space_sync_tick');
     const label = await testDevice.page.textContent(lastSyncedSelector(PERSONAL_SPACE_ID));
     const value = label?.trim() ?? '';
     return value.includes('last synced:') ? value : false;
@@ -86,9 +83,8 @@ export async function waitForPersonalLastSyncedLabelChange(
   peerDeviceId: string,
   previousLabel: string,
 ): Promise<string> {
+  await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
   return pollUntil(`${testDevice.slug} Personal last synced label update`, async () => {
-    await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
-    await testDevice.invoke('space_sync_tick');
     const label = await testDevice.page.textContent(lastSyncedSelector(PERSONAL_SPACE_ID));
     const value = label?.trim() ?? '';
     if (!value.includes('last synced:')) {
@@ -96,12 +92,6 @@ export async function waitForPersonalLastSyncedLabelChange(
     }
     return value !== previousLabel ? value : false;
   }, TIMEOUT_MS, 1_000);
-}
-
-async function tickTestDevices(testDevices: TestDevice[]): Promise<void> {
-  for (const testDevice of testDevices) {
-    await testDevice.invoke('space_sync_tick');
-  }
 }
 
 export async function waitForMappingControls(testDevice: TestDevice, spaceId: string): Promise<void> {
@@ -120,8 +110,7 @@ interface ChannelStatusRow {
 }
 
 /**
- * Waits until the backend reports `kind` green for this peer: the peer was
- * heard on that channel within its timeout (ADR-0008 D9).
+ * Waits until the backend reports a live session on this channel.
  */
 export async function waitForChannelGreen(
   testDevice: TestDevice,
@@ -129,8 +118,7 @@ export async function waitForChannelGreen(
   kind: ChannelKind,
 ): Promise<void> {
   await pollUntil(`${testDevice.slug} ${kind} channel green`, async () => {
-    await testDevice.invoke('space_sync_tick');
-    const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_channel_statuses', {
+    const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_list_channel_statuses', {
       peerDeviceId,
     });
     return statuses.some((status) => status.kind === kind && status.color === ChannelColor.Green) || false;
