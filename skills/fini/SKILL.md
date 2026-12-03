@@ -54,7 +54,7 @@ If the fetched quest's title or description contains one or more links:
 
 ## Agent Session Links
 
-When the Fini agent plugin is installed, it ships the `fini-agent:fini-sessions` skill. Load it for quest searches, named quest retrieval and session-link requests. If that skill is not in your skill list, skip session links.
+When the Fini agent plugin is installed, it ships the `fini-agent:fini-sessions` skill. Load it for quest searches, named quest retrieval, quest creation and session-link requests. If that skill is not in your skill list, skip session links.
 
 ## Rules
 
