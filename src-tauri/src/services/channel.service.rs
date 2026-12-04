@@ -332,11 +332,26 @@ pub mod codec {
 
         #[test]
         fn round_trips_a_peer_frame() {
-            let frame = PeerFrame::Ack {
-                event_id: "e1".to_string(),
+            let frame = PeerFrame::SpaceUpdates {
+                space_id: "1".to_string(),
+                updates: "AAECA/8=".to_string(),
             };
-            let decoded = decode_frame(&encode_frame(&frame).expect("encode")).expect("decode");
-            assert!(matches!(decoded, PeerFrame::Ack { event_id } if event_id == "e1"));
+            let bytes = encode_frame(&frame).expect("encode");
+            let envelope: FrameEnvelope = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope.v, ENVELOPE_VERSION);
+            assert_eq!(envelope.enc, EncScheme::None);
+            let inner: serde_json::Value = serde_json::from_slice(&envelope.payload).unwrap();
+            assert_eq!(
+                inner,
+                serde_json::json!({
+                    "type": "space_updates", "space_id": "1", "updates": "AAECA/8="
+                })
+            );
+            let decoded = decode_frame(&bytes).expect("decode");
+            assert!(
+                matches!(decoded, PeerFrame::SpaceUpdates { space_id, updates }
+                if space_id == "1" && updates == "AAECA/8=")
+            );
         }
 
         /// A frame `type` this build does not know decodes to `Unknown`, so
@@ -356,14 +371,15 @@ pub mod codec {
             let envelope = FrameEnvelope {
                 v: 99,
                 enc: EncScheme::None,
-                payload: serde_json::to_vec(&PeerFrame::Ack {
-                    event_id: "e1".to_string(),
+                payload: serde_json::to_vec(&PeerFrame::SpaceVersionVector {
+                    space_id: "1".to_string(),
+                    version_vector: "AA==".to_string(),
                 })
                 .unwrap(),
             };
             let err =
                 decode_frame(&serde_json::to_vec(&envelope).unwrap()).expect_err("should reject");
-            assert!(err.contains("unsupported envelope version"));
+            assert_eq!(err, "unsupported envelope version 99");
         }
     }
 }
@@ -835,31 +851,80 @@ impl PeerFrame {
 mod tests {
     use super::*;
 
-    fn change(event_id: &str, origin_device_id: &str, updated_at: &str) -> SyncEventEnvelope {
-        SyncEventEnvelope {
-            event_id: event_id.to_string(),
-            correlation_id: "corr-1".to_string(),
-            origin_device_id: origin_device_id.to_string(),
-            entity_type: "quest".to_string(),
-            entity_id: "q1".to_string(),
-            space_id: "1".to_string(),
-            op_type: "upsert".to_string(),
-            payload: None,
-            updated_at: updated_at.to_string(),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-        }
-    }
-
+    /// ADR-0014 D5: causal edits win; simultaneous edits use Lamport time,
+    /// then the higher Loro peer id. Wall-clock time and event ids are absent.
     #[test]
-    fn the_newer_change_wins_and_ties_go_to_the_lower_ids() {
-        let t1 = "2026-03-01T00:00:00Z";
-        let t2 = "2026-03-02T00:00:00Z";
-        assert!(change("e1", "a", t2).wins_over(&change("e2", "b", t1)));
-        assert!(!change("e1", "a", t1).wins_over(&change("e2", "b", t2)));
-        assert!(change("e1", "aaa", t1).wins_over(&change("e2", "bbb", t1)));
-        assert!(!change("e1", "bbb", t1).wins_over(&change("e2", "aaa", t1)));
-        assert!(change("aaa", "d", t1).wins_over(&change("bbb", "d", t1)));
-        assert!(!change("bbb", "d", t1).wins_over(&change("aaa", "d", t1)));
+    fn causal_edits_win_and_concurrent_ties_use_the_higher_loro_peer_id() {
+        use loro::{ExportMode, LoroDoc};
+        let a = LoroDoc::new();
+        let b = LoroDoc::new();
+        assert_ne!(a.peer_id(), b.peer_id());
+        let (low, high) = if a.peer_id() < b.peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        low.get_map("quest").insert("title", "low").unwrap();
+        low.commit();
+        high.get_map("quest").insert("title", "high").unwrap();
+        high.commit();
+        let low_update = low.export(ExportMode::Snapshot).unwrap();
+        let high_update = high.export(ExportMode::Snapshot).unwrap();
+        low.import(&high_update).unwrap();
+        high.import(&low_update).unwrap();
+        assert_eq!(low.get_deep_value(), high.get_deep_value());
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "high".into()
+        );
+        assert_eq!(
+            high.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "high".into()
+        );
+
+        let before = low.oplog_vv();
+        low.get_map("quest").insert("title", "later-low").unwrap();
+        low.commit();
+        high.import(&low.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-low".into()
+        );
+        assert_eq!(
+            high.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-low".into()
+        );
+        let before = high.oplog_vv();
+        high.get_map("quest").insert("title", "later-high").unwrap();
+        high.commit();
+        low.import(&high.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-high".into()
+        );
+        assert_eq!(low.get_deep_value(), high.get_deep_value());
     }
 
     /// The log line for an unexpected first frame names the frame by its

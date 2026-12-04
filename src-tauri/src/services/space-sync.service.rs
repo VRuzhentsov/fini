@@ -1689,154 +1689,164 @@ pub struct IncomingSpaceSyncEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{pair_space_mappings, paired_devices, quests};
-    use crate::services::db::open_db_at_path;
-    use std::path::PathBuf;
+    use crate::repositories::{DbDataSource, DieselDbDataSource, LoroSpaceDocDataSource};
+    use crate::services::db::DbPool;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
     use uuid::Uuid;
 
-    /// The foreground service start: a call that did not get to Kotlin runs
-    /// again on the next tick, and a call that got there does not run again.
     #[test]
     fn foreground_service_start_runs_again_only_after_a_failure() {
         let started = AtomicBool::new(false);
         let mut calls = 0;
-
         let ran = start_until_success(&started, || {
             calls += 1;
             Err("loading com.fini.app.SyncForegroundService failed".to_string())
         });
-        assert!(!ran, "a failed start must not count as started");
-
+        assert!(!ran);
         let ran = start_until_success(&started, || {
             calls += 1;
             Ok(())
         });
-        assert!(ran, "the start after a failure must run");
-
+        assert!(ran);
         let ran = start_until_success(&started, || {
             calls += 1;
             Ok(())
         });
-        assert!(!ran, "a start after a success must not run");
+        assert!(!ran);
         assert_eq!(calls, 2);
     }
 
     struct Fixture {
         service: Arc<SpaceSyncService>,
-        conn: SqliteConnection,
-        db_path: PathBuf,
         app_dir: PathBuf,
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.db_path);
-            let _ = std::fs::remove_dir_all(&self.app_dir);
+    impl Fixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("fini-space-sync-specs-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self::open(&dir)
+        }
+
+        fn open(dir: &Path) -> Self {
+            let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(
+                DbPool::open_for_test(&dir.join("fini.db")),
+            ));
+            let docs: Arc<dyn SpaceDocDataSource> =
+                Arc::new(LoroSpaceDocDataSource::new(dir).unwrap());
+            let devices = Arc::new(DeviceRepository::new(db.clone()));
+            if !devices.is_paired("peer-a") {
+                devices.update("peer-a", "Peer A", None).unwrap();
+            }
+            let identity = devices.update_identity(dir).unwrap();
+            let channels = Arc::new(ChannelRepository::new(db.clone()));
+            let quests = Arc::new(QuestRepository::new(docs.clone(), db.clone()));
+            let reminders = Arc::new(ReminderRepository::new(db.clone(), docs.clone()));
+            let spaces = Arc::new(SpaceRepository::new(docs.clone(), db.clone()));
+            let mappings = Arc::new(SpaceMappingRepository::new(db));
+            let bus = Arc::new(EventBus::default());
+            let network = Arc::new(NetworkChannelService::create(
+                identity.clone(),
+                devices.clone(),
+                channels.clone(),
+                bus.clone(),
+                0,
+            ));
+            let bluetooth = BluetoothChannelService::new(
+                identity.clone(),
+                devices.clone(),
+                channels.clone(),
+                bus.clone(),
+            );
+            let service = SpaceSyncService::new(
+                identity, docs, quests, reminders, spaces, mappings, devices, channels, bus,
+                network, bluetooth,
+            )
+            .unwrap();
+            Self {
+                service,
+                app_dir: dir.to_path_buf(),
+            }
+        }
+
+        fn reachable(&self) -> mpsc::Receiver<SessionCommand> {
+            let (tx, rx) = mpsc::channel(16);
+            assert!(self
+                .service
+                .try_claim_session("peer-a", ChannelKind::Bluetooth, tx));
+            rx
+        }
+
+        fn map(&self, space: &str, synced: Option<&str>) {
+            self.service
+                .mappings
+                .start("peer-a", &[space.to_string()])
+                .unwrap();
+            if let Some(at) = synced {
+                self.service
+                    .mappings
+                    .record_synced("peer-a", space, at)
+                    .unwrap();
+            }
         }
     }
 
-    /// A service on a temporary database with one paired device, `peer-a`.
-    /// The Network channel listens on a free port, so that the test does
-    /// not meet a running app.
-    fn paired_peer(label: &str) -> Fixture {
-        let db_path = std::env::temp_dir().join(format!(
-            "fini-test-space-sync-{label}-{}.db",
-            Uuid::new_v4()
-        ));
-        let app_dir =
-            std::env::temp_dir().join(format!("fini-test-app-{label}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&app_dir).unwrap();
-        let mut conn = open_db_at_path(&db_path);
-        diesel::insert_into(paired_devices::table)
-            .values((
-                paired_devices::peer_device_id.eq("peer-a"),
-                paired_devices::display_name.eq("Peer A"),
-                paired_devices::paired_at.eq("2026-04-07T00:00:00Z"),
-                paired_devices::last_seen_at.eq(Option::<String>::None),
-                paired_devices::pair_state.eq("paired"),
-            ))
-            .execute(&mut conn)
-            .unwrap();
-        let identity = DeviceRepository::new(&mut conn)
-            .load_or_create_identity(&app_dir)
-            .unwrap();
-        let bus = Arc::new(EventBus::default());
-        let pool = DbPool::open_for_test(&db_path);
-        let network = Arc::new(NetworkChannelService::create(
-            identity.clone(),
-            pool.clone(),
-            bus.clone(),
-            0,
-        ));
-        let bluetooth = BluetoothChannelService::new(identity.clone(), pool.clone(), bus.clone());
-        let service = SpaceSyncService::new(identity, pool, bus, network, bluetooth);
-        Fixture {
-            service,
-            conn,
-            db_path,
-            app_dir,
+    #[derive(Default)]
+    struct Link {
+        frames: Arc<Mutex<Vec<PeerFrame>>>,
+        closed: Arc<Mutex<Option<u32>>>,
+        key: Option<String>,
+    }
+
+    #[async_trait]
+    impl DataLink for Link {
+        fn kind(&self) -> ChannelKind {
+            ChannelKind::Bluetooth
+        }
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            self.frames.lock().unwrap().push(
+                crate::services::channel_service::codec::decode_frame(&payload)?,
+            );
+            Ok(())
+        }
+        async fn recv(&mut self) -> Option<Result<Vec<u8>, String>> {
+            None
+        }
+        fn peer_key(&self) -> Option<String> {
+            self.key.clone()
+        }
+        fn close(&mut self, code: u32, _reason: &str) {
+            *self.closed.lock().unwrap() = Some(code);
         }
     }
 
-    /// The peer is reachable over Network for as long as the returned
-    /// receiver lives.
-    fn reachable(fixture: &mut Fixture) -> mpsc::Receiver<SessionCommand> {
-        ChannelRepository::new(&mut fixture.conn)
-            .configure("peer-a", ChannelKind::Network, true, None)
-            .unwrap();
-        let (tx, rx) = mpsc::channel(16);
-        assert!(fixture
-            .service
-            .try_claim_session("peer-a", ChannelKind::Network, tx));
-        rx
-    }
-
-    fn map_space(conn: &mut SqliteConnection, space_id: &str, last_synced_at: Option<&str>) {
-        diesel::insert_into(pair_space_mappings::table)
-            .values((
-                pair_space_mappings::peer_device_id.eq("peer-a"),
-                pair_space_mappings::space_id.eq(space_id),
-                pair_space_mappings::enabled_at.eq("2026-04-07T00:00:00Z"),
-                pair_space_mappings::last_synced_at.eq(last_synced_at),
-            ))
-            .execute(conn)
-            .unwrap();
-    }
-
-    /// ADR-0007: the person's primary channel is tried first; without one,
-    /// Network first.
     #[test]
     fn the_primary_channel_is_tried_first() {
-        let channel_order = SpaceSyncService::channel_order;
+        let order = SpaceSyncService::channel_order;
+        assert_eq!(order(None), [ChannelKind::Network, ChannelKind::Bluetooth]);
         assert_eq!(
-            channel_order(None),
+            order(Some(ChannelKind::Network)),
             [ChannelKind::Network, ChannelKind::Bluetooth]
         );
         assert_eq!(
-            channel_order(Some(ChannelKind::Network)),
-            [ChannelKind::Network, ChannelKind::Bluetooth]
-        );
-        assert_eq!(
-            channel_order(Some(ChannelKind::Bluetooth)),
+            order(Some(ChannelKind::Bluetooth)),
             [ChannelKind::Bluetooth, ChannelKind::Network]
         );
     }
 
     #[test]
     fn the_status_gives_the_last_sync_of_each_space() {
-        let mut fixture = paired_peer("status-last-synced-by-space");
-        map_space(&mut fixture.conn, "1", Some("2026-04-07T10:01:00Z"));
-        map_space(&mut fixture.conn, "2", Some("2026-04-07T10:06:00Z"));
-
-        let status = fixture
-            .service
-            .status(&mut fixture.conn, Some("peer-a".to_string()))
-            .unwrap();
-
+        let f = Fixture::new();
+        f.map("1", Some("2026-04-07T10:01:00Z"));
+        f.map("2", Some("2026-04-07T10:06:00Z"));
+        let status = f.service.status(Some("peer-a".to_string())).unwrap();
+        assert_eq!(status.peer_device_id.as_deref(), Some("peer-a"));
+        assert_eq!(status.mapped_space_ids, vec!["1", "2"]);
         assert_eq!(
-            status.last_synced_at,
-            Some("2026-04-07T10:06:00Z".to_string())
+            status.last_synced_at.as_deref(),
+            Some("2026-04-07T10:06:00Z")
         );
         assert_eq!(
             status.last_synced_at_by_space.get("1"),
@@ -1848,9 +1858,11 @@ mod tests {
         );
     }
 
+    /// D3 and step 6 discard an inactive-space frame; approval needs a new exchange.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_incoming_change_waits_until_its_space_is_synced() {
-        let mut fixture = paired_peer("tick-gated-incoming");
+    async fn an_incoming_update_is_discarded_until_its_peer_and_space_are_mapped() {
+        let f = Fixture::new();
+        let remote = Fixture::new();
         let quest = crate::models::Quest {
             id: "q-gated".to_string(),
             space_id: "1".to_string(),
@@ -1868,137 +1880,161 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-04-11T20:00:00Z".to_string(),
             is_checklist: false,
-            checklist_base: None,
+            deleted_at: None,
         };
-        let event = SyncEventEnvelope {
-            event_id: "evt-gated".to_string(),
-            correlation_id: Uuid::new_v4().to_string(),
-            origin_device_id: "peer-a".to_string(),
-            entity_type: "quest".to_string(),
-            entity_id: "q-gated".to_string(),
+        remote.service.docs.write_quest("1", &quest).unwrap();
+        let initial = f.service.docs.version_vector("1").unwrap();
+        let updates = remote.service.docs.export_updates("1", &initial).unwrap();
+        let frame = || PeerFrame::SpaceUpdates {
             space_id: "1".to_string(),
-            op_type: "upsert".to_string(),
-            payload: Some(serde_json::to_string(&quest).unwrap()),
-            updated_at: "2026-04-11T20:00:00Z".to_string(),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updates: STANDARD.encode(&updates),
         };
-        fixture
+        let mut link = Link::default();
+        f.service.receive_frame(frame(), &mut link, "peer-a").await;
+        f.service.compare().unwrap();
+        assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
+        assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
+        assert!(f
             .service
             .sessions
             .lock()
             .unwrap()
-            .incoming_sync_events
-            .insert(event.event_id.clone(), event);
-        let quest_count = |conn: &mut SqliteConnection| -> i64 {
-            quests::table
-                .filter(quests::id.eq("q-gated"))
-                .count()
-                .get_result(conn)
-                .unwrap()
-        };
-
-        assert_eq!(fixture.service.tick().unwrap().applied_events, 0);
-        assert_eq!(quest_count(&mut fixture.conn), 0);
-
-        map_space(&mut fixture.conn, "1", None);
-        assert_eq!(fixture.service.tick().unwrap().applied_events, 1);
-        assert_eq!(quest_count(&mut fixture.conn), 1);
+            .incoming_updates
+            .is_empty());
+        f.map("1", None);
+        f.service.compare().unwrap();
+        assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
+        f.service.devices.update("peer-b", "Peer B", None).unwrap();
+        f.service.receive_frame(frame(), &mut link, "peer-b").await;
+        f.service.compare().unwrap();
+        assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
+        assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
+        let other_space = f.service.docs.version_vector("2").unwrap();
+        f.service.receive_frame(frame(), &mut link, "peer-a").await;
+        assert_eq!(f.service.sessions.lock().unwrap().incoming_updates.len(), 1);
+        f.service.compare().unwrap();
+        assert_eq!(f.service.quests.get(&quest.id).unwrap(), quest);
+        assert_ne!(f.service.docs.version_vector("1").unwrap(), initial);
+        assert_eq!(f.service.docs.version_vector("2").unwrap(), other_space);
+        assert!(f.service.docs.list_quests("2").unwrap().is_empty());
+        assert!(f
+            .service
+            .status(Some("peer-a".to_string()))
+            .unwrap()
+            .last_synced_at
+            .is_some());
     }
 
-    /// A sync request needs the other person at their device: with the peer
-    /// out of reach it is refused and nothing is changed, rather than a space
-    /// marked synced here that the peer never hears of.
     #[test]
     fn a_sync_request_to_an_unreachable_peer_changes_nothing() {
-        let mut fixture = paired_peer("sync-request-unreachable");
-        let err = fixture
+        let f = Fixture::new();
+        let err = f
             .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec!["1".into()])
-            .expect_err("refused while the peer is out of reach");
+            .update_mappings("peer-a", vec!["1".into()])
+            .unwrap_err();
         assert_eq!(err, PEER_NOT_REACHABLE);
-        assert!(fixture
-            .service
-            .list_mappings(&mut fixture.conn, "peer-a")
-            .unwrap()
-            .is_empty());
-        assert!(!fixture.service.has_queued_frames("peer-a"));
+        assert!(f.service.list_mappings("peer-a").unwrap().is_empty());
+        assert!(f.service.mappings.rows("peer-a").unwrap().is_empty());
+        assert!(!f.service.has_queued_frames("peer-a"));
     }
 
-    /// ADR-0008 D14: ending a space's sync is one-sided, so the peer hears of
-    /// it however long it is away -- kept in the database, not in memory --
-    /// and needs no peer in reach to do.
-    #[test]
-    fn ending_a_sync_is_kept_until_the_peer_hears_of_it() {
-        let mut fixture = paired_peer("sync-end-kept");
-        let session = reachable(&mut fixture);
-        fixture
-            .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec!["1".into()])
+    /// The mapping row, not an outbox, survives restart and drives session start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ending_a_sync_is_kept_until_the_peer_hears_of_it() {
+        let f = Fixture::new();
+        let session = f.reachable();
+        f.service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, true, None)
+            .unwrap();
+        f.service
+            .update_mappings("peer-a", vec!["1".into()])
             .unwrap();
         drop(session);
-        fixture
+        f.service.release_session("peer-a", ChannelKind::Bluetooth);
+        f.service.update_mappings("peer-a", vec![]).unwrap();
+        let rows = f.service.mappings.rows("peer-a").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "1");
+        let ended_at = rows[0].2.clone().expect("durable end");
+        assert!(f.service.list_mappings("peer-a").unwrap().is_empty());
+        let reopened = Fixture::open(&f.app_dir);
+        assert_eq!(reopened.service.mappings.rows("peer-a").unwrap(), rows);
+        assert!(!reopened.service.has_queued_frames("peer-a"));
+        let rx = reopened.reachable();
+        let link = Link::default();
+        let frames = link.frames.clone();
+        reopened
             .service
-            .release_session("peer-a", ChannelKind::Network);
-
-        fixture
-            .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec![])
-            .unwrap();
-        let kept = OutboxRepository::new(&mut fixture.conn).waiting("peer-a");
+            .start_session(Box::new(link), rx, "peer-a")
+            .await;
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
         assert!(
-            matches!(kept.as_slice(), [(_, PeerFrame::SpaceSyncEnd { space_id, .. })] if space_id == "1"),
-            "the end is kept: {kept:?}"
+            matches!(&frames[0], PeerFrame::SpaceSyncEnd { space_id, ended_at: actual }
+            if space_id == "1" && actual == &ended_at)
         );
-    }
-
-    /// Synced again before the peer heard it had ended: the end no longer
-    /// holds, and arriving late it would undo the new sync.
-    #[test]
-    fn syncing_a_space_again_drops_its_undelivered_end() {
-        let mut fixture = paired_peer("sync-end-superseded");
-        let _session = reachable(&mut fixture);
-        fixture
-            .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec!["1".into()])
-            .unwrap();
-        fixture
-            .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec![])
-            .unwrap();
-        assert_eq!(
-            OutboxRepository::new(&mut fixture.conn)
-                .waiting("peer-a")
-                .len(),
-            1
-        );
-
-        fixture
-            .service
-            .update_mappings(&mut fixture.conn, "peer-a", vec!["1".into()])
-            .unwrap();
-        assert!(OutboxRepository::new(&mut fixture.conn)
-            .waiting("peer-a")
-            .is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_tick_does_not_send_the_mapping_again_when_a_session_starts() {
-        let mut fixture = paired_peer("tick-does-not-replay-mapping-snapshot");
-        map_space(&mut fixture.conn, "1", None);
-        let (tx, mut rx) = mpsc::channel(4);
-        assert!(fixture
+    async fn syncing_a_space_again_drops_its_undelivered_end() {
+        let f = Fixture::new();
+        let session = f.reachable();
+        f.service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, true, None)
+            .unwrap();
+        f.service
+            .update_mappings("peer-a", vec!["1".into()])
+            .unwrap();
+        f.service.update_mappings("peer-a", vec![]).unwrap();
+        let rows = f.service.mappings.rows("peer-a").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "1");
+        assert!(rows[0].2.is_some());
+        f.service
+            .update_mappings("peer-a", vec!["1".into()])
+            .unwrap();
+        let rows = f.service.mappings.rows("peer-a").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "1");
+        assert_eq!(rows[0].2, None);
+        assert_eq!(f.service.list_mappings("peer-a").unwrap(), vec!["1"]);
+        drop(session);
+        f.service.release_session("peer-a", ChannelKind::Bluetooth);
+        let reopened = Fixture::open(&f.app_dir);
+        assert_eq!(reopened.service.mappings.rows("peer-a").unwrap()[0].2, None);
+        let rx = reopened.reachable();
+        let link = Link::default();
+        let frames = link.frames.clone();
+        reopened
             .service
-            .try_claim_session("peer-a", ChannelKind::Network, tx));
+            .start_session(Box::new(link), rx, "peer-a")
+            .await;
+        assert!(
+            frames.lock().unwrap().is_empty(),
+            "the old end must not reach the new session"
+        );
+    }
 
-        assert_eq!(fixture.service.tick().unwrap().sent_events, 0);
-        while let Ok(sent) = rx.try_recv() {
-            assert!(
-                !matches!(
-                    sent,
-                    SessionCommand::Forward(PeerFrame::SpaceMappingUpdate { .. })
-                ),
-                "the mapping must not be sent again"
-            );
-        }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_comparison_sends_vectors_not_a_mapping_snapshot_when_a_session_starts() {
+        let f = Fixture::new();
+        f.map("1", None);
+        let mut rx = f.reachable();
+        let comparison = f.service.compare().unwrap();
+        assert_eq!(comparison.peers.len(), 1);
+        assert_eq!(comparison.peers[0].peer_device_id, "peer-a");
+        assert_eq!(comparison.peers[0].sent_vectors, 1);
+        let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(
+            matches!(&frames[0], SessionCommand::Forward(PeerFrame::SpaceVersionVector { space_id, version_vector })
+            if space_id == "1" && STANDARD.decode(version_vector).unwrap() == f.service.docs.version_vector("1").unwrap())
+        );
+        assert!(!frames.iter().any(|frame| matches!(
+            frame,
+            SessionCommand::Forward(PeerFrame::SpaceMappingUpdate { .. })
+        )));
     }
 }
