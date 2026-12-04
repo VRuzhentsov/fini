@@ -1,4 +1,5 @@
 import { test, expect } from '../fixtures.ts';
+import { Deleted, QuestOrder } from '../../../../src/utils/quest.ts';
 
 type Page = {
   evaluate: <R>(script: string) => Promise<R>;
@@ -96,7 +97,13 @@ test('a quest dragged with the mouse gets its new place in the stored order',asy
   // stored rank keys give the same order.
   await expect.poll(() => tauriPage.evaluate<string[]>(`(async () => {
     const titles = ${JSON.stringify(titles)};
-    const quests = await window.__TAURI__.core.invoke('get_quests');
+    const quests = await window.__TAURI__.core.invoke('quest_list', {
+      input: {
+        filter: { deleted: ${JSON.stringify(Deleted.Exclude)} },
+        order_by: ${JSON.stringify(QuestOrder.Rank)},
+        page: null,
+      },
+    });
     return quests
       .filter((quest) => titles.includes(quest.title))
       .sort((a, b) => (a.order_rank < b.order_rank ? -1 : a.order_rank > b.order_rank ? 1 : 0))

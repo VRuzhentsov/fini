@@ -1391,6 +1391,13 @@ impl SpaceSyncService {
         }
         let mapped =
             mapping::set_mappings(&self.devices, &self.spaces, &self.mappings, peer, desired)?;
+        for (space_id, _, ended_at, _) in self.mappings.rows(peer)? {
+            if before.contains(&space_id) {
+                if let Some(ended_at) = ended_at {
+                    self.queue_for_peer(peer, PeerFrame::SpaceSyncEnd { space_id, ended_at });
+                }
+            }
+        }
         let custom = mapping::custom_space_descriptors(&self.spaces, &requested)?;
         for id in requested {
             let descriptors = custom

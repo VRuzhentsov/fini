@@ -2228,8 +2228,65 @@ started after this prerequisite failed. No other host or physical phone
 was used. Android-to-Android e2e remains blocked, not passed or skipped
 as a successful check.
 
-Other multi-device specs still contain old command calls and were not part
-of this selected run. The Bluetooth mock-radio helper's command names were
-updated, but its runtime path was not exercised. Full-suite results, direct
-peer-vector equality, Android alarms, and the other limits recorded above
-remain unverified.
+### Full local suite and fixes
+
+The owner then requested the full local suite and fixes for its failures.
+The first full run on December 4 found **28 passed, 14 failed and 4
+skipped**. The first blockers were seven `get_quests` calls, two
+`create_quest` calls and five `space_sync_tick` calls.
+
+The remaining specs now use the current commands and explicit quest-list
+inputs. They observe automatic sync through read-only queries and the open
+UI. They do not force a comparison or reopen Focus to make changes appear.
+The notification checks keep the quest list open before each action. They
+read durable snooze rows and check their 30-minute and one-day moments.
+
+The next full run exposed a production defect: ending a mapping persisted
+its end locally but did not send it through an existing session.
+`SpaceSyncService::update_mappings` now forwards each removed mapping's
+stored `SpaceSyncEnd` through `queue_for_peer`. The durable session-start
+resend remains. The test checks the same end moment on both devices, new
+approval, delivery of a quest created while sync was stopped, and a return
+edit. It does not reconnect the devices to hide the defect.
+
+Both native binaries were rebuilt successfully. The desktop build used the
+devtools-capability wrapper. The complete runner used all configured
+projects and spec files:
+
+```sh
+dbus-run-session -- npx --no-install playwright test \
+  --config specs/e2e/playwright.config.ts \
+  --workers=1 --retries=0 --max-failures=0 \
+  --reporter=list,json --output "${FINI_E2E_ROOT}-results"
+```
+
+The environment selected the rebuilt CLI, desktop and Bluetooth mock broker
+with `FINI_CLI_BINARY`, `FINI_APP_BINARY` and
+`FINI_BLE_MOCK_BROKER_BINARY`. Vite and Xvfb supplied the desktop UI.
+`FINI_E2E_VIRTUAL_PLATFORMS=linux` matched the platforms available on this
+VM. Each app used disposable data; no production database was used.
+
+The final full run started at `2026-12-04T06:21:40Z`. It returned exit 0:
+**42 passed, 0 failed, 4 skipped, 0 flaky**, across 46 tests in 18 files:
+
+- CLI: 11 passed.
+- UI: 15 passed.
+- Multi-device: 15 passed, 1 skipped.
+- Device support: 1 passed, 3 skipped.
+
+The four existing skips are Android app start, Windows app start, Android
+Bluetooth pairing, and Bluetooth off/on with two real platform stacks.
+The Linux Bluetooth mock-radio flow passed, including same-id delivery in
+both directions. It does not prove a hardware radio or the Android stack.
+
+The JSON counts agree with the runner totals. Reports, build logs and
+Playwright artifacts are outside the repository in
+`$HOME/.cache/agents/fini-full-e2e-dec04/` (`fix2.json`, `fix2.log` and
+`fix2-results/`). CI, Snyk, unit suites and physical devices were not run.
+No test was removed or newly skipped.
+
+The existing mapping timestamp rule remains: a received end must be newer
+than the local enabled moment. Equal whole-second timestamps preserve the
+start. Equal-time stop/start, clock skew and concurrent re-enabling were
+not validated or changed here. Direct peer-vector equality, Android alarms
+and the other implementation limits recorded above remain unverified.
