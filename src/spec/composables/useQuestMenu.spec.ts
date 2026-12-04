@@ -60,9 +60,9 @@ describe("useQuestMenu", () => {
     expect(shownLabels(items.value)).not.toContain("Complete through today");
   });
 
-  it("calls the store's completeThroughToday for the quest", () => {
+  it("calls the store's completeOpenDays for the quest", () => {
     const store = useQuestStore();
-    const spy = jest.spyOn(store, "completeThroughToday").mockResolvedValue(undefined as never);
+    const spy = jest.spyOn(store, "completeOpenDays").mockResolvedValue(undefined as never);
     const { items } = useQuestMenu(quest({ repeat_rule: DAILY, due: "2020-01-01" }));
     item(items.value, "Complete through today").action?.();
     expect(spy).toHaveBeenCalledWith("q1");

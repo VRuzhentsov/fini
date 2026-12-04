@@ -65,8 +65,7 @@ function pairedDevice(overrides: Record<string, unknown> = {}) {
   };
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function storeMock(overrides: Record<string, unknown> = {}): any {
+function storeMock(overrides: Record<string, unknown> = {}) {
   return {
     findPairedDevice: jest.fn().mockReturnValue(pairedDevice()),
     isDeviceOnline: jest.fn().mockReturnValue(true),
@@ -80,13 +79,12 @@ function storeMock(overrides: Record<string, unknown> = {}): any {
     refreshSyncQueue: jest.fn().mockResolvedValue(null),
     shortDeviceId: jest.fn().mockReturnValue("ce-123"),
     hydrate: jest.fn().mockResolvedValue(undefined),
-    runSpaceSyncTick: jest.fn().mockResolvedValue(undefined),
+    compareSpaceSync: jest.fn().mockResolvedValue(undefined),
     loadMappedSpaces: jest.fn().mockResolvedValue([]),
     refreshSpaceSyncStatus: jest.fn().mockResolvedValue(undefined),
-    refreshChannelStatuses: jest.fn().mockResolvedValue(undefined),
+    listChannelStatuses: jest.fn().mockResolvedValue(undefined),
     setChannelEnabled: jest.fn().mockResolvedValue([]),
     setPrimaryChannel: jest.fn().mockResolvedValue([]),
-    watchPresence: jest.fn().mockResolvedValue(undefined),
     enterAddMode: jest.fn().mockResolvedValue(undefined),
     leaveAddMode: jest.fn().mockResolvedValue(undefined),
     cancelOutgoingRequest: jest.fn(),
@@ -96,7 +94,7 @@ function storeMock(overrides: Record<string, unknown> = {}): any {
     discoveredWithPairedByChannel: { [ChannelKind.Network]: [], [ChannelKind.Bluetooth]: [] },
     pairCompletedAt: null,
     saveMappedSpaces: jest.fn().mockResolvedValue([]),
-    resolveCustomSpaceMapping: jest.fn().mockResolvedValue(undefined),
+    setCustomSpaceMapping: jest.fn().mockResolvedValue(undefined),
     unpairDevice: jest.fn().mockResolvedValue(undefined),
     ...overrides,
   };
@@ -127,7 +125,7 @@ describe("DeviceView shared spaces", () => {
         { id: "2", name: "Family" },
         { id: "foo-space-1", name: "Foo" },
       ],
-      fetchSpaces: jest.fn().mockResolvedValue(undefined),
+      listSpaces: jest.fn().mockResolvedValue(undefined),
     });
   });
 
@@ -155,8 +153,7 @@ describe("DeviceView shared spaces", () => {
 });
 
 describe("DeviceView channels", () => {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let deviceStoreMock: any;
+  let deviceStoreMock: ReturnType<typeof storeMock>;
 
   beforeEach(() => {
     HTMLDialogElement.prototype.showModal ??= jest.fn();
@@ -167,7 +164,7 @@ describe("DeviceView channels", () => {
     (useDeviceStore as unknown as jest.Mock).mockReturnValue(deviceStoreMock);
     (useSpaceStore as unknown as jest.Mock).mockReturnValue({
       spaces: [],
-      fetchSpaces: jest.fn().mockResolvedValue(undefined),
+      listSpaces: jest.fn().mockResolvedValue(undefined),
     });
   });
 
@@ -271,8 +268,7 @@ describe("DeviceView channels", () => {
 });
 
 describe("DeviceView unlink", () => {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let deviceStoreMock: any;
+  let deviceStoreMock: ReturnType<typeof storeMock>;
 
   beforeEach(() => {
     HTMLDialogElement.prototype.showModal ??= jest.fn();
@@ -286,7 +282,7 @@ describe("DeviceView unlink", () => {
     (useDeviceStore as unknown as jest.Mock).mockReturnValue(deviceStoreMock);
     (useSpaceStore as unknown as jest.Mock).mockReturnValue({
       spaces: [{ id: "1", name: "Personal" }],
-      fetchSpaces: jest.fn().mockResolvedValue(undefined),
+      listSpaces: jest.fn().mockResolvedValue(undefined),
     });
   });
 

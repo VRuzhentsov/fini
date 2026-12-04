@@ -8,8 +8,7 @@ import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
 import { useContextMenu } from "../../composables/useContextMenu";
 import { hasMissedDays, useQuestMenu } from "../../composables/useQuestMenu";
 import { useReminderNotifications } from "../../composables/useReminderNotifications";
-import { ChecklistMode, parseChecklist, serializeChecklist, type ChecklistItem } from "../../utils/checklist";
-import ChecklistEditor from "../ChecklistEditor.vue";
+import { checklistCounts } from "../../utils/checklist";
 import QuestEditor from "../QuestEditor.vue";
 import QuestMetadataButton from "../QuestMetadataButton.vue";
 import ReminderMenu from "../QuestsView/ReminderMenu.vue";
@@ -44,7 +43,7 @@ const renderFlags = computed(() => ({
   completeOpenDaysButton:
     hasMissedDays(props.quest) && (props.quest.due ?? "") < localDateStr(new Date()),
 }));
-const checklistItems = computed(() => parseChecklist(props.quest.description));
+const checklistProgress = computed(() => checklistCounts(props.quest.description).join("/"));
 
 const pendingScopeAction = ref<{ quest: Quest; patch: UpdateQuestInput } | null>(null);
 
@@ -62,10 +61,6 @@ async function onScopeChosen(scope: EditScope) {
   pendingScopeAction.value = null;
   if (!action) return;
   await store.updateQuest(action.quest.id, { ...action.patch, scope, period_key: action.quest.due ?? undefined });
-}
-
-function updateChecklist(items: ChecklistItem[], checked: boolean) {
-  void updateQuest({ description: serializeChecklist(items, props.quest.description) || null, scope: checked ? EditScope.Day : undefined });
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -227,13 +222,8 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
       </div>
     </div>
 
-    <!-- Checklist (issue #128): checkable directly from the collapsed hero card. -->
     <div v-if="renderFlags.checklist" class="active-quest-checklist" @click.stop>
-      <ChecklistEditor
-        :items="checklistItems"
-        :mode="ChecklistMode.Compact"
-        @change="updateChecklist"
-      />
+      <span class="badge badge-sm">{{ checklistProgress }}</span>
     </div>
 
     <div class="active-quest-actions" :class="{ 'with-through-today': renderFlags.completeOpenDaysButton }">

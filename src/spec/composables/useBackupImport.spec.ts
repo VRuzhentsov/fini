@@ -32,12 +32,12 @@ function makeWrapper() {
 
 const baseSpaceStore = {
   spaces: [{ id: "custom-1", name: "Work", item_order: 0, created_at: "" }],
-  fetchSpaces: jest.fn().mockResolvedValue(undefined),
+  listSpaces: jest.fn().mockResolvedValue(undefined),
 };
 const baseQuestStore = {
   quests: [],
-  fetchQuests: jest.fn().mockResolvedValue(undefined),
-  fetchActiveQuest: jest.fn().mockResolvedValue(undefined),
+  listQuests: jest.fn().mockResolvedValue(undefined),
+  findFocus: jest.fn().mockResolvedValue(undefined),
 };
 const FILE_PATH = "test-backup.zip";
 
@@ -50,7 +50,7 @@ describe("useBackupImport", () => {
 
   it("does nothing when file picker is cancelled", async () => {
     const preflightMock = jest.fn();
-    (useBackupStore as unknown as jest.Mock).mockReturnValue({ preflightImport: preflightMock, applyImport: jest.fn() });
+    (useBackupStore as unknown as jest.Mock).mockReturnValue({ compareImport: preflightMock, importBackup: jest.fn() });
     (open as unknown as jest.Mock).mockResolvedValue(null);
 
     const wrapper = makeWrapper();
@@ -67,7 +67,7 @@ describe("useBackupImport", () => {
   it("auto-applies and shows toast when preflight has no mappings and no conflicts", async () => {
     const applyMock = jest.fn().mockResolvedValue(undefined);
     const preflightMock = jest.fn().mockResolvedValue({ required_space_mappings: [], conflicts: [] });
-    (useBackupStore as unknown as jest.Mock).mockReturnValue({ preflightImport: preflightMock, applyImport: applyMock });
+    (useBackupStore as unknown as jest.Mock).mockReturnValue({ compareImport: preflightMock, importBackup: applyMock });
     (open as unknown as jest.Mock).mockResolvedValue(FILE_PATH);
 
     const wrapper = makeWrapper();
@@ -79,6 +79,9 @@ describe("useBackupImport", () => {
     expect(preflightMock).toHaveBeenCalledWith(FILE_PATH, []);
     expect(applyMock).toHaveBeenCalledWith(FILE_PATH, [], []);
     expect(mockShow).toHaveBeenCalledWith("Backup imported", "success", 3000);
+    expect(baseSpaceStore.listSpaces).toHaveBeenCalledTimes(1);
+    expect(baseQuestStore.listQuests).not.toHaveBeenCalled();
+    expect(baseQuestStore.findFocus).not.toHaveBeenCalled();
     // state is cleaned up after apply
     expect(wrapper.vm.activeMapping).toBeNull();
     expect(wrapper.vm.showConflicts).toBe(false);
@@ -87,7 +90,7 @@ describe("useBackupImport", () => {
   it("sets activeMapping when preflight requires space mapping", async () => {
     const pending = [{ backup_space_id: "abc", backup_space_name: "Work" }];
     const preflightMock = jest.fn().mockResolvedValue({ required_space_mappings: pending, conflicts: [] });
-    (useBackupStore as unknown as jest.Mock).mockReturnValue({ preflightImport: preflightMock, applyImport: jest.fn() });
+    (useBackupStore as unknown as jest.Mock).mockReturnValue({ compareImport: preflightMock, importBackup: jest.fn() });
     (open as unknown as jest.Mock).mockResolvedValue(FILE_PATH);
 
     const wrapper = makeWrapper();
@@ -106,7 +109,7 @@ describe("useBackupImport", () => {
       { entity_type: "quest", id: "q-1", title: "Q", local_summary: "L", backup_summary: "B", local: {}, backup: {} },
     ];
     const preflightMock = jest.fn().mockResolvedValue({ required_space_mappings: [], conflicts });
-    (useBackupStore as unknown as jest.Mock).mockReturnValue({ preflightImport: preflightMock, applyImport: jest.fn() });
+    (useBackupStore as unknown as jest.Mock).mockReturnValue({ compareImport: preflightMock, importBackup: jest.fn() });
     (open as unknown as jest.Mock).mockResolvedValue(FILE_PATH);
 
     const wrapper = makeWrapper();
@@ -126,7 +129,7 @@ describe("useBackupImport", () => {
     const preflightMock = jest.fn()
       .mockResolvedValueOnce({ required_space_mappings: [{ backup_space_id: "abc", backup_space_name: "Work" }], conflicts: [] })
       .mockResolvedValueOnce({ required_space_mappings: [], conflicts: [] });
-    (useBackupStore as unknown as jest.Mock).mockReturnValue({ preflightImport: preflightMock, applyImport: applyMock });
+    (useBackupStore as unknown as jest.Mock).mockReturnValue({ compareImport: preflightMock, importBackup: applyMock });
     (open as unknown as jest.Mock).mockResolvedValue(FILE_PATH);
 
     const wrapper = makeWrapper();

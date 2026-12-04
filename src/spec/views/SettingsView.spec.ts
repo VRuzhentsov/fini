@@ -151,7 +151,7 @@ function mockSettingsStores({
   (useSpaceStore as unknown as jest.Mock).mockReturnValue({
     spaces,
     error: null,
-    fetchSpaces: jest.fn().mockResolvedValue(undefined),
+    listSpaces: jest.fn().mockResolvedValue(undefined),
     createSpace: jest.fn().mockResolvedValue(undefined),
     updateSpace: jest.fn().mockResolvedValue(undefined),
     deleteSpace: jest.fn().mockResolvedValue(undefined),
@@ -453,7 +453,7 @@ describe("SettingsView automatic updates", () => {
     (useSpaceStore as unknown as jest.Mock).mockReturnValue({
       spaces: [],
       error: null,
-      fetchSpaces: jest.fn().mockResolvedValue(undefined),
+      listSpaces: jest.fn().mockResolvedValue(undefined),
       createSpace: jest.fn().mockResolvedValue(undefined),
       updateSpace: jest.fn().mockResolvedValue(undefined),
       deleteSpace: jest.fn().mockResolvedValue(undefined),

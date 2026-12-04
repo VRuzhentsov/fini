@@ -1,269 +1,164 @@
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
+import { invoke } from "@tauri-apps/api/core";
+import { createPinia, setActivePinia } from "pinia";
 import QuestEditor from "../../components/QuestEditor.vue";
 import type { Quest } from "../../stores/quest";
+import { EditScope, QuestStatus } from "../../utils/quest";
+
+jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
+jest.mock("@tauri-apps/api/event", () => ({ listen: jest.fn().mockResolvedValue(jest.fn()) }));
 
 function baseQuest(overrides: Partial<Quest> = {}): Quest {
   return {
-    id: "q1",
-    space_id: "1",
-    title: "Go to office",
-    description: null,
-    status: "active",
-    energy: "medium",
-    priority: "medium",
-    due: null,
-    due_time: null,
-    repeat_rule: null,
-    completed_at: null,
-    order_rank: "a0",
-    focus_enter_count: 0,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    is_checklist: false,
+    id: "q1", space_id: "1", title: "Go to office", description: null,
+    status: QuestStatus.Active, energy: "medium", priority: "medium", due: null, due_time: null,
+    repeat_rule: null, completed_at: null, deleted_at: null, order_rank: "a0", focus_enter_count: 0,
+    created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", is_checklist: false,
     ...overrides,
   };
 }
+const defaultProps = { spaceName: "Personal" };
 
-const defaultProps = {
-  spaceName: "Personal",
-};
+function editor(overrides: Partial<Quest> = {}, isRecurring = false) {
+  return mount(QuestEditor, {
+    props: { ...defaultProps, quest: baseQuest({ is_checklist: true, description: "- [ ] headphones\n- [x] key fob", ...overrides }), isRecurring },
+  });
+}
 
-describe("QuestEditor checklist rendering", () => {
-  it("exposes accessible Energy and Priority mini-buttons that tap-cycle and emit named metadata patches", async () => {
-    const wrapper = mount(QuestEditor, {
-      props: { ...defaultProps, quest: baseQuest() },
-    });
+describe("QuestEditor checklist description (ADR-0014 D8)", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    jest.mocked(invoke).mockReset();
+  });
 
+  it("cycles Energy and Priority and emits only the selected metadata fields", async () => {
+    const wrapper = editor();
     const energy = wrapper.find('[data-testid="quest-editor-energy"]');
     const priority = wrapper.find('[data-testid="quest-editor-priority"]');
-    expect(energy.exists()).toBe(true);
-    expect(priority.exists()).toBe(true);
     expect(energy.attributes("aria-label")).toBe("Quest energy: Medium");
     expect(priority.attributes("aria-label")).toBe("Quest priority: Medium");
-
-    // A tap (pointerdown immediately followed by pointerup, no hold) cycles to the next level.
     await energy.trigger("pointerdown");
     await energy.trigger("pointerup");
     await priority.trigger("pointerdown");
     await priority.trigger("pointerup");
-
     expect(wrapper.emitted("update")).toEqual([[{ energy: "large" }], [{ priority: "high" }]]);
   });
 
-  it("renders the prose textarea, not the checklist section, for a non-checklist quest", () => {
-    const wrapper = mount(QuestEditor, {
-      props: { ...defaultProps, quest: baseQuest({ is_checklist: false, description: "notes" }) },
-    });
-
+  it("shows prose instead of checklist controls for a prose quest", () => {
+    const wrapper = editor({ is_checklist: false, description: "notes" });
     expect(wrapper.find(".quest-editor-checklist").exists()).toBe(false);
-    expect(wrapper.find(".quest-editor-desc").exists()).toBe(true);
+    expect(wrapper.find<HTMLTextAreaElement>("textarea.quest-editor-desc").element.value).toBe("notes");
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
   });
 
-  it("renders the checklist section, not the textarea, for a checklist quest", () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          is_checklist: true,
-          description: "- [ ] headphones <!--k=a1-->\n- [x] key fob <!--k=a2-->",
-        }),
-      },
-    });
-
+  it("shows progress from plain task lines instead of a prose textarea", () => {
+    const wrapper = editor();
     expect(wrapper.find(".quest-editor-checklist").exists()).toBe(true);
     expect(wrapper.find("textarea.quest-editor-desc").exists()).toBe(false);
     expect(wrapper.find(".quest-editor-checklist-count").text()).toBe("1/2");
+    expect(wrapper.findAll<HTMLInputElement>('input[aria-label="Checklist item text"]').map((input) => input.element.value))
+      .toEqual(["headphones", "key fob"]);
   });
 
-  it("emits toggleChecklistItem with the item id and inverted checked state", async () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          is_checklist: true,
-          description: "- [ ] headphones <!--k=a1-->",
-        }),
-      },
-    });
-
-    await wrapper.find('button[aria-label="Check item"]').trigger("click");
-
-    expect(wrapper.emitted("toggleChecklistItem")).toEqual([["a1", true]]);
-  });
-
-  it("emits addChecklistItem when submitting the add-item input", async () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({ is_checklist: true, description: "" }),
-      },
-    });
-
-    const input = wrapper.find('input[placeholder="Add item"]');
-    await input.setValue("lunch");
-    await input.trigger("keydown", { key: "Enter" });
-
-    expect(wrapper.emitted("addChecklistItem")).toEqual([["lunch"]]);
-  });
-
-  it("keeps active checklist item text readonly until the item is held", async () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          is_checklist: true,
-          description: "- [ ] headpones <!--k=a1-->",
-        }),
-      },
-    });
-
-    // Per the Fini App Refresh design, item text is a read-only label until held (#128) —
-    // instant editability was the app's own earlier, non-canonical behavior.
-    expect(wrapper.find('input[aria-label="Checklist item text"]').exists()).toBe(false);
-    expect(wrapper.find(".checklist-item-text").text()).toBe("headpones");
-  });
-
-  it("reveals an editable input after holding an active checklist item, and emits the edit on blur", async () => {
-    jest.useFakeTimers();
-    try {
-      const wrapper = mount(QuestEditor, {
-        props: {
-          ...defaultProps,
-          quest: baseQuest({
-            is_checklist: true,
-            description: "- [ ] headpones <!--k=a1-->",
-          }),
-        },
-      });
-
-      await wrapper.find(".checklist-item-text").trigger("pointerdown");
-      jest.advanceTimersByTime(600);
-      await Promise.resolve();
-      await Promise.resolve();
-
-      const input = wrapper.find<HTMLInputElement>('input[aria-label="Checklist item text"]');
-      expect(input.exists()).toBe(true);
-      await input.setValue("headphones");
-      await input.trigger("blur");
-
-      expect(wrapper.emitted("editChecklistItemText")).toEqual([["a1", "headphones"]]);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it("does not reveal an editable input on a quick (non-held) tap of an active checklist item", async () => {
-    jest.useFakeTimers();
-    try {
-      const wrapper = mount(QuestEditor, {
-        props: {
-          ...defaultProps,
-          quest: baseQuest({
-            is_checklist: true,
-            description: "- [ ] headpones <!--k=a1-->",
-          }),
-        },
-      });
-
-      await wrapper.find(".checklist-item-text").trigger("pointerdown");
-      jest.advanceTimersByTime(200);
-      await wrapper.find(".checklist-item-text").trigger("pointerup");
-      jest.advanceTimersByTime(600);
-      await Promise.resolve();
-
-      expect(wrapper.find('input[aria-label="Checklist item text"]').exists()).toBe(false);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it("keeps completed checklist item text readonly and not hold-editable", () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          status: "completed",
-          is_checklist: true,
-          description: "- [x] headphones <!--k=a1-->",
-        }),
-      },
-    });
-
-    expect(wrapper.find('input[aria-label="Checklist item text"]').exists()).toBe(false);
-    expect(wrapper.find(".checklist-item-text").text()).toBe("headphones");
-  });
-
-  it("disables checklist item toggles for completed checklist quests", async () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          status: "completed",
-          is_checklist: true,
-          description: "- [x] headphones <!--k=a1-->",
-        }),
-      },
-    });
-
-    const checkbox = wrapper.find<HTMLButtonElement>('button[aria-label="Uncheck item"]');
-
-    expect(checkbox.element.disabled).toBe(true);
-    await checkbox.trigger("click");
+  it("writes a tick as a full description without an item-id event", async () => {
+    const wrapper = editor();
+    await wrapper.find('input[type="checkbox"]').setValue(true);
+    expect(wrapper.emitted("update")).toEqual([[{
+      description: "- [x] headphones\n- [x] key fob", scope: undefined, period_key: undefined,
+    }]]);
     expect(wrapper.emitted("toggleChecklistItem")).toBeUndefined();
   });
 
-  it("hides remove buttons and the add-item row for a completed (readonly) checklist quest", () => {
-    const wrapper = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          status: "completed",
-          is_checklist: true,
-          description: "- [x] headphones <!--k=a1-->",
-        }),
-      },
-    });
+  it("adds a plain unchecked line and preserves existing text and order", async () => {
+    const wrapper = editor();
+    const input = wrapper.find('input[placeholder="Add item"]');
+    await input.setValue("lunch");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(wrapper.emitted("update")).toEqual([[{
+      description: "- [ ] headphones\n- [x] key fob\n- [ ] lunch", scope: undefined, period_key: undefined,
+    }]]);
+    expect(wrapper.emitted("addChecklistItem")).toBeUndefined();
+  });
 
+  it("makes active checklist text editable inside the open editor", () => {
+    const wrapper = editor();
+    const inputs = wrapper.findAll<HTMLInputElement>('input[aria-label="Checklist item text"]');
+    expect(inputs.map((input) => [input.element.value, input.element.disabled]))
+      .toEqual([["headphones", false], ["key fob", false]]);
+    expect(wrapper.emitted("update")).toBeUndefined();
+  });
+
+  it("preserves prose and other task lines when one line is edited", async () => {
+    const wrapper = editor({ description: "Pack before work\n- [ ] headpones\n- [x] key fob\nKeep this note" });
+    await wrapper.find('input[aria-label="Checklist item text"]').setValue("headphones");
+    expect(wrapper.emitted("update")).toEqual([[{
+      description: "Pack before work\n- [ ] headphones\n- [x] key fob\nKeep this note", scope: undefined, period_key: undefined,
+    }]]);
+    expect(wrapper.emitted("editChecklistItemText")).toBeUndefined();
+  });
+
+  it("does not write a description when the text did not change", async () => {
+    const wrapper = editor();
+    const input = wrapper.find('input[aria-label="Checklist item text"]');
+    await input.trigger("pointerdown");
+    await input.trigger("pointerup");
+    await input.setValue("headphones");
+    expect(wrapper.emitted("update")).toBeUndefined();
+  });
+
+  it("shows completed task text without editable text inputs", () => {
+    const wrapper = editor({ status: QuestStatus.Completed });
+    expect(wrapper.find('input[aria-label="Checklist item text"]').exists()).toBe(false);
+    expect(wrapper.find(".quest-editor-checklist-items").text()).toContain("headphones");
+    expect(wrapper.find(".quest-editor-checklist-items").text()).toContain("key fob");
+  });
+
+  it("disables ticks on a closed checklist and emits no write on click", async () => {
+    const wrapper = editor({ status: QuestStatus.Completed });
+    const checkboxes = wrapper.findAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(checkboxes.map((input) => [input.element.checked, input.element.disabled]))
+      .toEqual([[false, true], [true, true]]);
+    await checkboxes[0].trigger("click");
+    expect(wrapper.emitted("update")).toBeUndefined();
+  });
+
+  it("has no add or remove controls on a closed checklist", () => {
+    const wrapper = editor({ status: QuestStatus.Completed });
     expect(wrapper.find('button[aria-label="Remove item"]').exists()).toBe(false);
     expect(wrapper.find('input[placeholder="Add item"]').exists()).toBe(false);
   });
 
-  it("shows the audit trail only when checklistActivity is provided on a checklist quest", () => {
-    const withActivity = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          status: "completed",
-          is_checklist: true,
-          description: "- [x] headphones <!--k=a1-->",
-        }),
-        checklistActivity: [
-          {
-            id: "act-1",
-            quest_id: "q1",
-            kind: "completed_snapshot",
-            detail: "Checklist at completion: 1/1 checked",
-            created_at: "2026-01-01T00:00:00Z",
-            origin_device_id: null,
-          },
-        ],
-      },
-    });
-    expect(withActivity.find(".quest-editor-checklist-audit").exists()).toBe(true);
-    expect(withActivity.find(".quest-editor-checklist-audit-detail").text()).toBe(
-      "Checklist at completion: 1/1 checked",
-    );
+  it("reads field versions on demand and restores only the selected description", async () => {
+    const earlier = baseQuest({ title: "Earlier title", description: "- [ ] lunch", priority: "high" });
+    jest.mocked(invoke).mockResolvedValueOnce([]).mockResolvedValueOnce([earlier])
+      .mockResolvedValueOnce(baseQuest({ description: earlier.description })).mockResolvedValueOnce([earlier]);
+    const wrapper = editor({ status: QuestStatus.Completed });
+    expect(wrapper.find('[aria-label="Field history"]').exists()).toBe(false);
+    expect(wrapper.find(".quest-editor-checklist-audit").exists()).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+    const history = wrapper.findAll("button").find((button) => button.text() === "History");
+    expect(history).toBeDefined();
+    await history!.trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenNthCalledWith(1, "quest_list_history", { id: "q1", field: "title" });
+    await wrapper.find('select[aria-label="History field"]').setValue("description");
+    await flushPromises();
+    expect(invoke).toHaveBeenNthCalledWith(2, "quest_list_history", { id: "q1", field: "description" });
+    expect(wrapper.findAll('[aria-label="Field history"] pre').map((row) => row.text())).toEqual(["- [ ] lunch"]);
+    await wrapper.find('[aria-label="Field history"] li button').trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenNthCalledWith(3, "quest_update", { id: "q1", input: { description: "- [ ] lunch" } });
+    expect(invoke).toHaveBeenNthCalledWith(4, "quest_list_history", { id: "q1", field: "description" });
+    expect(invoke).toHaveBeenCalledTimes(4);
+    await wrapper.find('[aria-label="Field history"] button').trigger("click");
+    expect(wrapper.find('[aria-label="Field history"]').exists()).toBe(false);
+  });
 
-    const withoutActivity = mount(QuestEditor, {
-      props: {
-        ...defaultProps,
-        quest: baseQuest({
-          status: "completed",
-          is_checklist: true,
-          description: "- [x] headphones <!--k=a1-->",
-        }),
-      },
-    });
-    expect(withoutActivity.find(".quest-editor-checklist-audit").exists()).toBe(false);
+  it("writes a repeating tick with its day and period key without asking for all days", async () => {
+    const wrapper = editor({ repeat_rule: '{"preset":"daily"}', due: "2026-01-02" }, true);
+    await wrapper.find('input[type="checkbox"]').setValue(true);
+    expect(wrapper.emitted("update")).toEqual([[{
+      description: "- [x] headphones\n- [x] key fob", scope: EditScope.Day, period_key: "2026-01-02",
+    }]]);
   });
 });
