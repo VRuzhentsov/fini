@@ -50,7 +50,7 @@ function openIncomingRequest(requestId: string) {
 // The rows follow the backend's events through the store; the overview
 // reads them once when it opens.
 onMounted(() => {
-  void deviceStore.refreshAllChannelStatuses();
+  void deviceStore.listAllChannelStatuses();
 });
 
 // Someone asking to pair surfaces here, on the devices page, rather than

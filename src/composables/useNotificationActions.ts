@@ -41,12 +41,12 @@ export function useNotificationActions() {
     });
 
     void listen<ForegroundFirePayload>("notification://foreground-fire", (event) => {
-      void questStore.setFocusQuest(event.payload.questId);
+      void questStore.setFocus(event.payload.questId);
       toast.show(event.payload.body, "info", 2500);
     });
 
     void listen<TapPayload>("notification://tap", (event) => {
-      void questStore.setFocusQuest(event.payload.questId);
+      void questStore.setFocus(event.payload.questId);
     });
   });
 }

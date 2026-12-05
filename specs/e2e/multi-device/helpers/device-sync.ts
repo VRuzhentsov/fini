@@ -1,6 +1,7 @@
 import { expect } from '../test-device.ts';
 import type { TestDevice } from '../test-device.ts';
 import { allTextContents, pollUntil, waitForText } from './dom.ts';
+import { ChannelKind } from '../../../../src/utils/channel.ts';
 
 interface DeviceIdentity {
   device_id: string;
@@ -18,12 +19,6 @@ interface DiscoveredDevice {
   hostname: string;
 }
 
-interface SyncTickResult {
-  sent_events: number;
-  applied_events: number;
-  received_acks: number;
-}
-
 interface PairCodeUpdate {
   request_id: string;
   code: string;
@@ -38,7 +33,6 @@ export interface SyncedTestDevice {
 export interface PairTestDevicesOptions {
   pairInUi?: boolean;
   timeoutMs?: number;
-  syncTicks?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -54,7 +48,6 @@ export async function pairTestDevices(
 
   const pairInUi = options.pairInUi ?? true;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const syncTicks = options.syncTicks ?? 3;
   const syncedTestDevices = await waitForTestDevicesStarted(testDevices, timeoutMs);
 
   if (pairInUi) {
@@ -71,7 +64,7 @@ export async function pairTestDevices(
 
   await waitForPairedDevices(syncedTestDevices, timeoutMs);
   await waitForPresence(syncedTestDevices, timeoutMs);
-  await runSyncTicks(syncedTestDevices, syncTicks);
+  await waitForNetworkSessions(syncedTestDevices, timeoutMs);
   await waitForPairedDeviceNames(syncedTestDevices, timeoutMs);
 
   return syncedTestDevices;
@@ -218,12 +211,19 @@ async function waitForPresence(
   }
 }
 
-async function runSyncTicks(syncedTestDevices: SyncedTestDevice[], syncTicks: number): Promise<void> {
-  for (let tick = 0; tick < syncTicks; tick += 1) {
-    for (const synced of syncedTestDevices) {
-      await synced.testDevice.invoke<SyncTickResult>('space_sync_tick');
+async function waitForNetworkSessions(syncedTestDevices: SyncedTestDevice[], timeoutMs: number): Promise<void> {
+  for (const current of syncedTestDevices) {
+    for (const peer of syncedTestDevices) {
+      if (peer.identity.device_id === current.identity.device_id) {
+        continue;
+      }
+      await pollUntil(`${current.testDevice.slug} Network session with ${peer.testDevice.slug}`, async () => {
+        const kind = await current.testDevice.invoke<ChannelKind | null>('space_sync_session_channel', {
+          peerDeviceId: peer.identity.device_id,
+        });
+        return kind === ChannelKind.Network || false;
+      }, timeoutMs);
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
 

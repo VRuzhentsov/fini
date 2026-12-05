@@ -1,10 +1,10 @@
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef } from "vue";
+import { FiniEventType, onFiniEvent } from "./device.store";
 import { sortHistoryItems } from "../utils/historyGrouping";
-import { parseChecklist, serializeChecklist } from "../utils/checklist";
 import { localDateStr, formatDue, formatTime } from "../utils/date";
-import type { EditScope } from "../utils/quest";
+import { Deleted, QuestOrder, type EditScope } from "../utils/quest";
 
 export type Energy = "small" | "medium" | "large";
 export type Priority = "low" | "medium" | "high";
@@ -68,9 +68,10 @@ export interface Quest {
   updated_at: string;
   /** When true, `description` is task-list text rendered/edited as a checklist (#128). */
   is_checklist: boolean;
+  deleted_at: string | null;
 }
 
-export { EditScope } from "../utils/quest";
+export { EditScope, Deleted, QuestOrder } from "../utils/quest";
 
 /** Whether a quest repeats. A repeating quest is one quest; the backend
  * resolves each row of it to one occurrence, whose `due` is that day (ADR-0012). */
@@ -84,14 +85,17 @@ export function questRowKey(quest: Pick<Quest, "id" | "repeat_rule" | "due">): s
   return isRepeating(quest) ? `${quest.id}:${quest.due ?? ""}` : quest.id;
 }
 
-export interface ChecklistActivity {
-  id: string;
-  quest_id: string;
-  /** "added" | "removed" | "edited" | "completed_snapshot" | "post_completion_edit" */
-  kind: string;
-  detail: string;
-  created_at: string;
-  origin_device_id: string | null;
+export interface QuestFilter {
+  space_ids?: string[];
+  quest_ids?: string[];
+  status?: Quest["status"];
+  deleted?: Deleted;
+  text?: string;
+}
+export interface ListQuestsInput {
+  filter: QuestFilter;
+  order_by: QuestOrder;
+  page?: { page_size: number; page_token?: string | null } | null;
 }
 
 export interface CreateQuestInput {
@@ -187,7 +191,7 @@ export function withMove(list: Quest[], move: PendingMove | null): Quest[] {
 }
 
 export const useQuestStore = defineStore("quest", () => {
-  const quests = ref<Quest[]>([]);
+  const quests = shallowRef<Quest[]>([]);
   const activeQuest = ref<Quest | null>(null);
   const loading = ref(false);
   const error = ref<string | null>(null);
@@ -205,41 +209,110 @@ export const useQuestStore = defineStore("quest", () => {
     sortHistoryItems(quests.value.filter((q) => q.status === "completed" || q.status === "abandoned")),
   );
 
-  async function fetchActiveQuest() {
-    activeQuest.value = await invoke<Quest | null>("get_active_focus");
+  const deletedQuests = shallowRef<Quest[]>([]);
+  let input: ListQuestsInput = { filter: { deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null };
+  let deletedInput: ListQuestsInput = { filter: { deleted: Deleted.Only }, order_by: QuestOrder.List, page: null };
+  let readGeneration = 0;
+  let deletedGeneration = 0;
+  let events: Promise<unknown> = Promise.resolve();
+  let listRead: Promise<unknown> = Promise.resolve();
+  let deletedRead: Promise<unknown> = Promise.resolve();
+  let focusGeneration = 0;
+
+  async function findFocus() {
+    const generation = ++focusGeneration;
+    const quest = await invoke<Quest | null>("quest_find_focus");
+    if (generation === focusGeneration) activeQuest.value = quest;
   }
 
-  async function fetchQuests() {
+  async function listQuests(next: ListQuestsInput = input) {
+    await subscription;
+    input = { ...next, filter: { ...next.filter } };
+    const generation = ++readGeneration;
     loading.value = true;
     error.value = null;
     try {
-      quests.value = await invoke<Quest[]>("get_quests");
-      await fetchActiveQuest();
+      const read = invoke<Quest[]>("quest_list", { input });
+      listRead = read.catch(() => undefined);
+      const rows = await read;
+      if (generation === readGeneration) quests.value = rows;
+      await findFocus();
     } catch (e) {
       error.value = String(e);
     } finally {
-      loading.value = false;
+      if (generation === readGeneration) loading.value = false;
     }
   }
 
+  async function listDeletedQuests(next: ListQuestsInput = deletedInput) {
+    await subscription;
+    deletedInput = { ...next, filter: { ...next.filter, deleted: Deleted.Only } };
+    const generation = ++deletedGeneration;
+    const read = invoke<Quest[]>("quest_list", { input: deletedInput });
+    deletedRead = read.catch(() => undefined);
+    const rows = await read;
+    if (generation === deletedGeneration) deletedQuests.value = rows;
+  }
+
+  async function listChangedQuest(id: string, removed: boolean) {
+    await Promise.all([listRead, deletedRead]);
+    const generation = readGeneration;
+    const deletedListGeneration = deletedGeneration;
+    const allowed = !input.filter.quest_ids?.length || input.filter.quest_ids.includes(id);
+    const rows = removed || !allowed ? [] : await invoke<Quest[]>("quest_list", {
+      input: { ...input, filter: { ...input.filter, quest_ids: [id] } },
+    });
+    if (generation === readGeneration) {
+      quests.value = [...quests.value.filter((quest) => quest.id !== id), ...rows];
+    }
+    if (deletedListGeneration > 0) {
+      const allowedDeleted = !deletedInput.filter.quest_ids?.length || deletedInput.filter.quest_ids.includes(id);
+      const deletedRows = allowedDeleted ? await invoke<Quest[]>("quest_list", {
+        input: { ...deletedInput, filter: { ...deletedInput.filter, quest_ids: [id] } },
+      }) : [];
+      if (deletedListGeneration === deletedGeneration) {
+        deletedQuests.value = [...deletedQuests.value.filter((quest) => quest.id !== id), ...deletedRows];
+      }
+    }
+    await findFocus();
+  }
+
+  const subscription = onFiniEvent((event) => {
+    events = events.then(async () => {
+      switch (event.type) {
+        case FiniEventType.QuestCreated:
+        case FiniEventType.QuestUpdated:
+        case FiniEventType.QuestRestored:
+          await listChangedQuest(event.questId, false);
+          break;
+        case FiniEventType.QuestDeleted:
+        case FiniEventType.QuestPurged:
+          await listChangedQuest(event.questId, true);
+          break;
+        case FiniEventType.SpaceDataChanged:
+          await listQuests();
+          if (deletedGeneration > 0) await listDeletedQuests();
+          break;
+      }
+    }).catch((e) => { error.value = String(e); });
+  }).catch((e) => { error.value = String(e); });
+
   async function createQuest(input: CreateQuestInput) {
-    const quest = await invoke<Quest>("create_quest", { input });
-    await fetchQuests();
+    const quest = await invoke<Quest>("quest_create", { input });
     return quest;
   }
 
   async function updateQuest(
     id: string,
     input: UpdateQuestInput,
-    options?: { refresh?: boolean },
   ) {
-    const quest = await invoke<Quest>("update_quest", { id, input });
-    if (options?.refresh === false) {
-      applyLocalQuest(quest);
-    } else {
-      await fetchQuests();
+    try {
+      return await invoke<Quest>("quest_update", { id, input });
+    } catch (e) {
+      error.value = String(e);
+      await listChangedQuest(id, false).catch(() => undefined);
+      throw e;
     }
-    return quest;
   }
 
   /** Moves a quest in the manual order. The list shows the move at once;
@@ -248,8 +321,7 @@ export const useQuestStore = defineStore("quest", () => {
   async function moveQuest(id: string, placement: QuestPlacement) {
     pendingMove.value = { id, placement };
     try {
-      const written = await invoke<Quest[]>("move_quest", { id, placement });
-      written.forEach(applyLocalQuest);
+      const written = await invoke<Quest[]>("quest_move", { id, placement });
       return written;
     } finally {
       pendingMove.value = null;
@@ -258,112 +330,32 @@ export const useQuestStore = defineStore("quest", () => {
 
   /** "Complete through today" (ADR-0012 D7): closes every open occurrence of
    * a repeating quest dated today or before. */
-  async function completeThroughToday(id: string) {
-    const quest = await invoke<Quest>("complete_quest_through_today", { id });
-    await fetchQuests();
+  async function completeOpenDays(id: string) {
+    const quest = await invoke<Quest>("quest_complete_open_days", { id });
     return quest;
   }
 
-  async function setFocusQuest(id: string) {
-    const quest = await invoke<Quest>("set_focus", { id });
-    await fetchQuests();
-    activeQuest.value = quest;
+  async function setFocus(id: string) {
+    const quest = await invoke<Quest>("quest_set_focus", { id });
+    await findFocus();
     return quest;
   }
 
   async function deleteQuest(id: string) {
-    await invoke("delete_quest", { id });
-    await fetchQuests();
+    await invoke("quest_delete", { id });
   }
 
-  /** Replaces `quest` wherever it's held locally (list row + active quest), without a refetch.
-   * A repeating quest replaces its open row (History rows of other days stay). */
-  function applyLocalQuest(quest: Quest) {
-    const idx = quests.value.findIndex(
-      (q) => q.id === quest.id && (!isRepeating(q) || q.status === "active"),
-    );
-    if (idx !== -1) quests.value[idx] = quest;
-    if (activeQuest.value?.id === quest.id) activeQuest.value = quest;
+  async function restoreQuest(id: string) {
+    return invoke<Quest>("quest_restore", { id });
   }
 
-  // ── Checklist (issue #128) ────────────────────────────────────────────────
-  // Mutations round-trip through the backend (which owns the merge-safe write); the item id
-  // returned by the server response is what callers should key on afterward. `toggleChecklistItem`
-  // additionally applies an optimistic local update so the checkbox feels instant.
-
-  // A repeating quest's checklist edit goes to one day ("day") or to the
-  // quest's template ("all", default), which reaches every open day (ADR-0012 D5).
-
-  async function addChecklistItem(questId: string, text: string, scope?: EditScope) {
-    const quest = await invoke<Quest>("add_checklist_item", { questId, text, scope });
-    applyLocalQuest(quest);
-    return quest;
-  }
-
-  /** A tick is always the day's: it has no scope (ADR-0012 D8). */
-  async function toggleChecklistItem(questId: string, itemId: string, checked: boolean) {
-    const current =
-      quests.value.find((q) => q.id === questId && (!isRepeating(q) || q.status === "active")) ??
-      (activeQuest.value?.id === questId ? activeQuest.value : null);
-    if (current) {
-      const items = parseChecklist(current.description).map((it) =>
-        it.id === itemId ? { ...it, checked } : it,
-      );
-      applyLocalQuest({ ...current, description: serializeChecklist(items) });
-    }
-    let quest: Quest;
-    try {
-      quest = await invoke<Quest>("toggle_checklist_item", { questId, itemId, checked });
-    } catch (e) {
-      if (current) applyLocalQuest(current);
-      throw e;
-    }
-    applyLocalQuest(quest);
-    return quest;
-  }
-
-  async function editChecklistItemText(questId: string, itemId: string, text: string, scope?: EditScope) {
-    const quest = await invoke<Quest>("edit_checklist_item", { questId, itemId, text, scope });
-    applyLocalQuest(quest);
-    return quest;
-  }
-
-  async function removeChecklistItem(questId: string, itemId: string, scope?: EditScope) {
-    const quest = await invoke<Quest>("remove_checklist_item", { questId, itemId, scope });
-    applyLocalQuest(quest);
-    return quest;
-  }
-
-  async function reorderChecklist(questId: string, orderedItemIds: string[], scope?: EditScope) {
-    const quest = await invoke<Quest>("reorder_checklist", { questId, orderedItemIds, scope });
-    applyLocalQuest(quest);
-    return quest;
-  }
-
-  async function fetchChecklistActivity(questId: string) {
-    return invoke<ChecklistActivity[]>("get_checklist_activity", { questId });
+  async function listQuestHistory(id: string, field: keyof UpdateQuestInput) {
+    return invoke<Quest[]>("quest_list_history", { id, field });
   }
 
   return {
-    quests,
-    activeQuests,
-    historyQuests,
-    activeQuest,
-    loading,
-    error,
-    fetchQuests,
-    fetchActiveQuest,
-    createQuest,
-    updateQuest,
-    moveQuest,
-    completeThroughToday,
-    setFocusQuest,
-    deleteQuest,
-    addChecklistItem,
-    toggleChecklistItem,
-    editChecklistItemText,
-    removeChecklistItem,
-    reorderChecklist,
-    fetchChecklistActivity,
+    quests, activeQuests, historyQuests, activeQuest, deletedQuests, loading, error,
+    listQuests, listDeletedQuests, findFocus, createQuest, updateQuest, moveQuest,
+    completeOpenDays, setFocus, deleteQuest, restoreQuest, listQuestHistory,
   };
 });

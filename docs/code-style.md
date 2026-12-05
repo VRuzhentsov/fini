@@ -98,9 +98,11 @@ blocks. The exception: a submodule that owns a part of the type has its own
 `multiple_inherent_impl` checks the crate, and `npm run lint:rust`
 checks each file, also for the types that have a lifetime.
 
-**Implement `Repository` for each repository.** Each `struct …Repository`
-has an `impl Repository for` in its file (`docs/db.md`, "The Repository
-trait"). `npm run lint:rust` checks it.
+**Compose repositories from data sources.** Each concrete repository holds
+the `SpaceDocDataSource` and/or `DbDataSource` ports that it needs, with its
+own constructor. `LoroSpaceDocDataSource` and `DieselDbDataSource` are the
+adapters. Use the composition rules in [`db.md`](db.md#the-parts), not a shared
+`Repository` trait. Tooling cleanup is deferred; existing lint wiring stays.
 
 **Obey the added clippy lints.** `src-tauri/Cargo.toml`, `[lints.clippy]`,
 adds lints to the default clippy set: no `dbg!`, `todo!` or `unimplemented!`;
@@ -237,8 +239,8 @@ Keep the parent responsible for form/lifecycle orchestration and pass narrow sta
 - Each new name, comment and log message passes the STE check in `naming.md`.
 - No function has more than 300 lines of code, and no file more than 2500
   lines (`npm run lint`, and clippy for Rust).
-- Each Rust type has one inherent `impl` block, and each repository
-  implements `Repository` (`npm run lint`, and clippy).
+- Each Rust type has one inherent `impl` block. Each repository holds its
+  data-source ports and has its own constructor ([`db.md`](db.md#the-parts)).
 - No value from a closed set (state, kind, colour, problem code) is written as
   a string literal; it goes through its named const.
 - Derived state is computed when it is read, not stored.

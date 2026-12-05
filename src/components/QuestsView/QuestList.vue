@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue";
-import { isOverdue, useQuestStore, type Quest, type QuestPlacement } from "../../stores/quest";
+import { questRowKey, isOverdue, useQuestStore, type Quest, type QuestPlacement } from "../../stores/quest";
 import { localDateStr } from "../../utils/date";
 import QuestListItem from "./QuestListItem.vue";
 
@@ -81,7 +81,7 @@ function rowClass(quest: Quest): string {
 function onPointerDown(event: PointerEvent, quest: Quest) {
   dropped = false;
   const startsPress = props.reorderable && !press && !drag.value && event.button === 0;
-  if (!startsPress || expandedId.value === quest.id) return;
+  if (!startsPress || expandedId.value === questRowKey(quest)) return;
   const isMouse = event.pointerType === MOUSE_POINTER;
   press = { id: quest.id, pointerId: event.pointerId, x: event.clientX, y: event.clientY, isMouse, timer: null };
   if (!isMouse) press.timer = window.setTimeout(startDrag, LONG_PRESS_MS);
@@ -116,7 +116,7 @@ function moveDrag(clientY: number) {
   if (!state) return;
   const rows = renderLists.value.rows;
   const index = rows.findIndex((quest) => {
-    const rect = rowElements.get(quest.id)?.getBoundingClientRect();
+    const rect = rowElements.get(questRowKey(quest))?.getBoundingClientRect();
     return !!rect && clientY >= rect.top && clientY <= rect.bottom;
   });
   if (index !== -1 && index !== state.index) drag.value = { ...state, index };
@@ -193,16 +193,16 @@ onUnmounted(stopListening);
   <ul class="flex flex-col gap-1" @click.capture="onClickCapture">
     <li
       v-for="quest in renderLists.rows"
-      :key="quest.id"
-      :ref="rowElement(quest.id)"
+      :key="questRowKey(quest)"
+      :ref="rowElement(questRowKey(quest))"
       :class="rowClass(quest)"
       @pointerdown="onPointerDown($event, quest)"
       @contextmenu="onContextMenu"
     >
       <QuestListItem
         :quest="quest"
-        :expanded="expandedId === quest.id"
-        @toggle="toggle(quest.id)"
+        :expanded="expandedId === questRowKey(quest)"
+        @toggle="toggle(questRowKey(quest))"
       />
     </li>
   </ul>

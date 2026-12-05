@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   useQuestStore,
@@ -7,7 +7,6 @@ import {
   statusLabel,
   dueBadgeClass,
   smartDueLabel,
-  type ChecklistActivity,
   type Quest,
   type UpdateQuestInput,
 } from "../../stores/quest";
@@ -39,6 +38,17 @@ const spaceStore = useSpaceStore();
 const contextMenu = useContextMenu();
 const questMenu = useQuestMenu(() => props.quest);
 const { ensureReminderNotificationsAllowed } = useReminderNotifications();
+const renderFlags = computed(() => ({
+  collapsed: !props.expanded,
+  closed: props.quest.status !== "active",
+  due: !!props.quest.due && props.quest.status === "active",
+  repeat: !!props.quest.repeat_rule && props.quest.status === "active",
+  checklist: props.quest.is_checklist,
+  energy: props.quest.status === "active" && props.quest.energy !== "medium",
+  priority: props.quest.status === "active" && props.quest.priority !== "medium",
+  reminder: reminderOpen.value,
+  scope: !!pendingScopeAction.value,
+}));
 
 // ── Context menu ──────────────────────────────────────────────────────────────
 
@@ -46,74 +56,38 @@ function onContextMenu(e: MouseEvent) {
   contextMenu.open(e, questMenu.items.value);
 }
 
-// ── Checklist (issue #128) ──────────────────────────────────────────────────
+const pendingScopeAction = ref<{ quest: Quest; patch: UpdateQuestInput } | null>(null);
+const editorKey = ref(0);
 
-const checklistActivity = ref<ChecklistActivity[] | undefined>(undefined);
-
-// History rows show the completion-time audit trail; active rows have nothing to audit yet.
-watch(
-  () => props.expanded,
-  (expanded) => {
-    if (expanded && props.quest.is_checklist && props.quest.status !== "active" && !checklistActivity.value) {
-      store.fetchChecklistActivity(props.quest.id).then((activity) => {
-        checklistActivity.value = activity;
-      });
-    }
-  },
-);
-
-function checklistBadgeText(): string {
-  const [done, total] = checklistCounts(props.quest.description);
-  return `${done}/${total}`;
+function closeScope() {
+  pendingScopeAction.value = null;
+  editorKey.value += 1;
 }
 
-function onToggleChecklistItem(itemId: string, checked: boolean) {
-  // Checking off "today's" packing is always this-occurrence-only — future occurrences always
-  // start fresh and unchecked regardless (see recurring template copy), so there's nothing to
-  // ask the user about scope here.
-  store.toggleChecklistItem(props.quest.id, itemId, checked);
-}
-
-// A structural or text edit on a repeating quest asks "This day" / "All days"
-// first (ADR-0012 D8); the backend applies it to the day copy or the template.
-type PendingScopeAction =
-  | { quest: Quest; kind: "add"; payload: string }
-  | { quest: Quest; kind: "remove"; payload: string }
-  | { quest: Quest; kind: "edit"; payload: { itemId: string; text: string } };
-
-const pendingScopeAction = ref<PendingScopeAction | null>(null);
-
-function editChecklist(action: PendingScopeAction) {
-  if (isRepeating(action.quest)) {
-    pendingScopeAction.value = action;
+async function updateQuest(patch: UpdateQuestInput) {
+  const quest = props.quest;
+  if (isRepeating(quest) && patch.description !== undefined && !patch.scope) {
+    pendingScopeAction.value = { quest, patch };
     return;
   }
-  void applyChecklistEdit(action, EditScope.All);
-}
-
-function onEditChecklistItemText(itemId: string, text: string) {
-  editChecklist({ quest: props.quest, kind: "edit", payload: { itemId, text } });
-}
-
-function onAddChecklistItem(text: string) {
-  editChecklist({ quest: props.quest, kind: "add", payload: text });
-}
-
-function onRemoveChecklistItem(itemId: string) {
-  editChecklist({ quest: props.quest, kind: "remove", payload: itemId });
-}
-
-async function applyChecklistEdit(action: PendingScopeAction, scope: EditScope) {
-  const { quest } = action;
-  if (action.kind === "add") await store.addChecklistItem(quest.id, action.payload, scope);
-  else if (action.kind === "remove") await store.removeChecklistItem(quest.id, action.payload, scope);
-  else await store.editChecklistItemText(quest.id, action.payload.itemId, action.payload.text, scope);
+  await store.updateQuest(quest.id, { ...patch, period_key: isRepeating(quest) ? quest.due ?? undefined : undefined });
 }
 
 async function onScopeChosen(scope: EditScope) {
   const action = pendingScopeAction.value;
   pendingScopeAction.value = null;
-  if (action) await applyChecklistEdit(action, scope);
+  if (!action) return;
+  try {
+    await store.updateQuest(action.quest.id, { ...action.patch, scope, period_key: action.quest.due ?? undefined });
+  } catch (error) {
+    closeScope();
+    throw error;
+  }
+}
+
+function checklistBadgeText(): string {
+  const [done, total] = checklistCounts(props.quest.description);
+  return `${done}/${total}`;
 }
 
 // ── Active actions ────────────────────────────────────────────────────────────
@@ -123,17 +97,13 @@ async function completeQuest() {
 }
 
 async function setFocus() {
-  await store.setFocusQuest(props.quest.id);
-}
-
-async function updateQuest(patch: UpdateQuestInput) {
-  await store.updateQuest(props.quest.id, patch);
+  await store.setFocus(props.quest.id);
 }
 
 // ── History actions ───────────────────────────────────────────────────────────
 
 /** A closed day of a repeating quest opens that day again (ADR-0012). */
-async function restore() {
+async function updateStatus() {
   const periodKey = isRepeating(props.quest) ? props.quest.due ?? undefined : undefined;
   await store.updateQuest(props.quest.id, { status: "active", period_key: periodKey });
 }
@@ -152,7 +122,8 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
 
 // ── Metadata ──────────────────────────────────────────────────────────────────
 
-function formatRepeat(repeatRule: string): string {
+function formatRepeat(repeatRule: string | null): string {
+  if (!repeatRule) return "";
   try {
     const rule = JSON.parse(repeatRule);
     const preset = rule.preset;
@@ -188,72 +159,68 @@ function pillText(): string {
 <template>
   <!-- Collapsed row -->
   <div
-    v-if="!expanded"
+    v-if="renderFlags.collapsed"
     class="quest-row-surface"
     @click="emit('toggle')"
     @contextmenu="onContextMenu"
   >
     <!-- History: check glyph restores; Active: empty square completes -->
     <button
-      v-if="quest.status !== 'active'"
+      v-if="renderFlags.closed"
       class="quest-check"
       :class="quest.status"
       :aria-label="`Make ${quest.title} active`"
-      @click.prevent.stop="restore"
+      @click.prevent.stop="updateStatus"
     />
     <button v-else class="quest-check" :aria-label="`Complete ${quest.title}`" @click.stop="completeQuest" />
 
     <span
-      v-if="quest.status !== 'active'"
+      v-if="renderFlags.closed"
       class="quest-status-badge"
       :class="quest.status"
     >{{ statusLabel(quest.status as 'completed' | 'abandoned') }} · {{ formatTimestamp(quest.completed_at ?? quest.updated_at) }}</span>
 
-    <span v-if="quest.due && quest.status === 'active'" class="quest-due-badge" :class="dueBadgeClass(quest.due)">
+    <span v-if="renderFlags.due" class="quest-due-badge" :class="dueBadgeClass(quest.due)">
       {{ smartDueLabel(quest.due, quest.due_time, t('quest.today'), t('quest.tomorrow')) }}
       <ArrowPathIcon v-if="quest.repeat_rule" class="size-3.5" />
     </span>
-    <span v-else-if="quest.repeat_rule && quest.status === 'active'" class="quest-repeat-badge">
+    <span v-else-if="renderFlags.repeat" class="quest-repeat-badge">
       <ArrowPathIcon class="size-3.5" />
       {{ formatRepeat(quest.repeat_rule) }}
     </span>
     <span class="quest-title" :class="quest.status !== 'active' ? quest.status : ''">{{ quest.title }}</span>
-    <span v-if="quest.is_checklist" class="quest-checklist-badge">
+    <span v-if="renderFlags.checklist" class="quest-checklist-badge">
       <CheckCircleIcon class="size-3" />
       {{ checklistBadgeText() }}
     </span>
-    <QuestMetadataButton v-if="quest.status === 'active' && quest.energy !== 'medium'" kind="energy" :model-value="quest.energy" readonly />
-    <QuestMetadataButton v-if="quest.status === 'active' && quest.priority !== 'medium'" kind="priority" :model-value="quest.priority" readonly />
+    <QuestMetadataButton v-if="renderFlags.energy" kind="energy" :model-value="quest.energy" readonly />
+    <QuestMetadataButton v-if="renderFlags.priority" kind="priority" :model-value="quest.priority" readonly />
     <span class="quest-space-badge badge badge-xs" :class="spaceCss(quest.space_id)">{{ spaceName(spaceStore.spaces, quest.space_id) }}</span>
   </div>
 
   <!-- Expanded: full editor for standalone quests -->
   <QuestEditor
     v-else
+    :key="editorKey"
     :quest="quest"
     :space-name="spaceName(spaceStore.spaces, quest.space_id)"
     :is-focus="store.activeQuest?.id === quest.id"
     :reminder-text="pillText()"
     :timestamp-text="quest.status !== 'active' ? formatTimestamp(quest.completed_at ?? quest.updated_at) : ''"
     :is-recurring="isRepeating(quest)"
-    :checklist-activity="checklistActivity"
     @contextmenu="onContextMenu"
     @update="updateQuest"
     @complete="completeQuest"
-    @restore="restore"
+    @update-status="updateStatus"
     @set-focus="setFocus"
     @collapse="emit('toggle')"
     @open-reminder="reminderOpen = true"
     @more="onContextMenu"
-    @toggle-checklist-item="onToggleChecklistItem"
-    @add-checklist-item="onAddChecklistItem"
-    @edit-checklist-item-text="onEditChecklistItemText"
-    @remove-checklist-item="onRemoveChecklistItem"
   />
 
   <!-- Reminder menu (active only) -->
   <ReminderMenu
-    v-if="reminderOpen"
+    v-if="renderFlags.reminder"
     :quest="quest"
     @close="reminderOpen = false"
     @save="onReminderSave"
@@ -261,9 +228,9 @@ function pillText(): string {
 
   <!-- Recurrence checklist edit-scope prompt (issue #128) -->
   <RecurrenceScopeSheet
-    v-if="pendingScopeAction"
-    :quest-title="pendingScopeAction.quest.title"
-    @close="pendingScopeAction = null"
+    v-if="renderFlags.scope"
+    :quest-title="pendingScopeAction?.quest.title ?? ''"
+    @close="closeScope"
     @choose="onScopeChosen"
   />
 </template>

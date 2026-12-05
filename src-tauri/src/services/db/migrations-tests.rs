@@ -12,11 +12,46 @@
 //! is not recoverable afterwards. A migration that only adds a column has
 //! nothing of ours to check.
 
+use diesel::migration::MigrationSource;
 use diesel::prelude::*;
+use diesel::sqlite::Sqlite;
 use diesel_migrations::MigrationHarness;
+use std::path::Path;
 
 use crate::schema::channels;
-use crate::services::db::{open_db_at_path, temp_db_path, MIGRATIONS};
+use crate::services::db::{temp_db_path, MIGRATIONS};
+
+/// Open a real prior-version SQL database (docs/db.md, Migration tests).
+/// The SQL subset ends before the separate version 32 space-doc import.
+/// Each test selects its old schema directly, without a startup rollback.
+pub(super) fn open_prior_db(path: &Path, version: &str) -> SqliteConnection {
+    let mut conn = SqliteConnection::establish(path.to_str().expect("UTF-8 test path"))
+        .expect("open the prior-version database");
+    let mut migrations =
+        <_ as MigrationSource<Sqlite>>::migrations(&MIGRATIONS).expect("read the SQL migrations");
+    migrations.retain(|migration| migration.name().version().to_string().as_str() <= version);
+    migrations.sort_by(|a, b| a.name().version().cmp(&b.name().version()));
+    assert_eq!(
+        migrations
+            .last()
+            .expect("a prior migration")
+            .name()
+            .version()
+            .to_string(),
+        version,
+        "the requested prior schema exists"
+    );
+    assert!(
+        conn.applied_migrations()
+            .expect("initialize the migration table")
+            .is_empty(),
+        "the prior-version database starts empty"
+    );
+    conn.run_migrations(&migrations)
+        .expect("create the prior-version schema");
+    super::set_pragmas(&mut conn).expect("set test connection pragmas");
+    conn
+}
 
 /// Migration 25 (ADR-0008 D14) turns every unlinked channel back into an
 /// absent one and keeps every other channel exactly as it was.
@@ -26,17 +61,7 @@ use crate::services::db::{open_db_at_path, temp_db_path, MIGRATIONS};
 #[test]
 fn hard_unlink_migration_drops_only_unlinked_channels() {
     let db_path = temp_db_path("hard-unlink-drops-only-unlinked");
-    let mut conn = open_db_at_path(&db_path);
-
-    // Wind back until the tombstone column is back -- asked of the schema,
-    // so this keeps meaning "before migration 25" however many land after it.
-    while diesel::sql_query("SELECT unlinked_at FROM channels LIMIT 1")
-        .execute(&mut conn)
-        .is_err()
-    {
-        conn.revert_last_migration(MIGRATIONS)
-            .expect("wind back past the hard-unlink migration");
-    }
+    let mut conn = open_prior_db(&db_path, "00000000000024");
 
     diesel::sql_query(
         "INSERT INTO paired_devices (peer_device_id, display_name, paired_at, pair_state)
@@ -78,16 +103,7 @@ fn hard_unlink_migration_drops_only_unlinked_channels() {
 #[test]
 fn kept_peer_frames_go_with_the_pairing() {
     let db_path = temp_db_path("control-outbox-cascade");
-    let mut conn = open_db_at_path(&db_path);
-
-    // Wind back until the table is gone, so the upgrade itself creates it.
-    while diesel::sql_query("SELECT id FROM peer_control_outbox LIMIT 1")
-        .execute(&mut conn)
-        .is_ok()
-    {
-        conn.revert_last_migration(MIGRATIONS)
-            .expect("wind back past the control-outbox migration");
-    }
+    let mut conn = open_prior_db(&db_path, "00000000000025");
     diesel::sql_query(
         "INSERT INTO paired_devices (peer_device_id, display_name, paired_at, pair_state)
          VALUES ('upgraded-pair', 'Phone', '2026-01-01T00:00:00Z', 'paired')",
@@ -122,15 +138,7 @@ fn kept_peer_frames_go_with_the_pairing() {
 #[test]
 fn a_pair_from_before_keys_upgrades_with_no_key_pinned() {
     let db_path = temp_db_path("endpoint-id-upgrade");
-    let mut conn = open_db_at_path(&db_path);
-
-    while diesel::sql_query("SELECT endpoint_id FROM paired_devices LIMIT 1")
-        .execute(&mut conn)
-        .is_ok()
-    {
-        conn.revert_last_migration(MIGRATIONS)
-            .expect("wind back past the endpoint-id migration");
-    }
+    let mut conn = open_prior_db(&db_path, "00000000000026");
     diesel::sql_query(
         "INSERT INTO paired_devices (peer_device_id, display_name, paired_at, pair_state)
          VALUES ('upgraded-pair', 'Phone', '2026-01-01T00:00:00Z', 'paired')",
@@ -156,17 +164,7 @@ fn a_pair_from_before_keys_upgrades_with_no_key_pinned() {
 #[test]
 fn reminder_moment_migration_keeps_reminders_made_with_their_own_time() {
     let db_path = temp_db_path("reminder-moment-keeps-own-time");
-    let mut conn = open_db_at_path(&db_path);
-
-    while conn
-        .applied_migrations()
-        .expect("read the applied migrations")
-        .iter()
-        .any(|version| version.to_string() == "00000000000029")
-    {
-        conn.revert_last_migration(MIGRATIONS)
-            .expect("wind back past migration 29");
-    }
+    let mut conn = open_prior_db(&db_path, "00000000000028");
 
     diesel::sql_query(
         "INSERT INTO quests (id, space_id, title, status, energy, priority, due, due_time, order_rank,
@@ -236,16 +234,7 @@ fn rank_key_migration_keeps_the_order_and_converts_the_outbox() {
     use crate::schema::{quests, sync_outbox};
 
     let db_path = temp_db_path("rank-key-keeps-order");
-    let mut conn = open_db_at_path(&db_path);
-    while conn
-        .applied_migrations()
-        .expect("read the applied migrations")
-        .iter()
-        .any(|version| version.to_string() == "00000000000030")
-    {
-        conn.revert_last_migration(MIGRATIONS)
-            .expect("wind back past migration 30");
-    }
+    let mut conn = open_prior_db(&db_path, "00000000000029");
 
     let values = [
         ("low", -150.0),
@@ -277,7 +266,12 @@ fn rank_key_migration_keeps_the_order_and_converts_the_outbox() {
     .execute(&mut conn)
     .expect("seed outbox events");
 
-    conn.run_pending_migrations(MIGRATIONS)
+    let rank_migration = <_ as MigrationSource<Sqlite>>::migrations(&MIGRATIONS)
+        .expect("read the SQL migrations")
+        .into_iter()
+        .find(|migration| migration.name().version().to_string() == "00000000000030")
+        .expect("migration 30 exists");
+    conn.run_migration(rank_migration.as_ref())
         .expect("upgrade through migration 30");
 
     for (id, value) in values {

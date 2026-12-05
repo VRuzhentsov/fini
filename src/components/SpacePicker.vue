@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted } from "vue";
 import { useSpaceStore, SPACE_COLOR_CLASS } from "../stores/space";
+import { useRoute, useRouter } from "vue-router";
 
 const props = withDefaults(defineProps<{
   modelValue?: string | null;
@@ -27,12 +28,20 @@ const emit = defineEmits<{
 }>();
 
 const spaceStore = useSpaceStore();
+const route = useRoute();
+const router = useRouter();
+const root = ref<HTMLElement | null>(null);
 const open = ref(false);
 const controlled = computed(() => props.modelValue !== undefined);
 const currentSpaceId = computed(() => controlled.value ? props.modelValue ?? null : spaceStore.selectedSpaceId);
+const renderFlags = computed(() => ({
+  recent: !controlled.value && props.allowAll,
+  selected: !!currentSpaceId.value,
+  all: props.allowAll,
+}));
 
 onMounted(async () => {
-  if (!spaceStore.spaces.length) await spaceStore.fetchSpaces();
+  if (!spaceStore.spaces.length) await spaceStore.listSpaces();
 });
 
 function select(id: string | null) {
@@ -45,15 +54,19 @@ function select(id: string | null) {
   open.value = false;
 }
 
-function onClickOutside(e: MouseEvent) {
-  const el = (e.target as HTMLElement).closest('.space-picker');
-  if (!el) open.value = false;
+function receiveClick(e: MouseEvent) {
+  if (!root.value?.contains(e.target as Node)) open.value = false;
+}
+function openDeleted() {
+  open.value = false;
+  void router.push("/recently-deleted");
 }
 
-onMounted(() => window.addEventListener('click', onClickOutside));
-onUnmounted(() => window.removeEventListener('click', onClickOutside));
+onMounted(() => window.addEventListener('click', receiveClick));
+onUnmounted(() => window.removeEventListener('click', receiveClick));
 
 function selectedLabel(): string {
+  if (!controlled.value && route.path === "/recently-deleted") return "Recently deleted";
   if (!currentSpaceId.value) return props.allLabel;
   return spaceStore.spaces.find(s => s.id === currentSpaceId.value)?.name ?? props.allLabel;
 }
@@ -68,8 +81,8 @@ function colorClass(id: string): string {
 </script>
 
 <template>
-  <div class="space-picker dropdown dropdown-end" :class="{ 'dropdown-open': open, 'space-picker--menu-top': menuPlacement === 'top' }">
-    <div v-if="currentSpaceId" class="space-chip" :class="selectedClass()">
+  <div ref="root" class="space-picker dropdown dropdown-end" :class="{ 'dropdown-open': open, 'space-picker--menu-top': menuPlacement === 'top' }">
+    <div v-if="renderFlags.selected" class="space-chip" :class="selectedClass()">
       <button
         type="button"
         class="space-chip-open"
@@ -82,8 +95,8 @@ function colorClass(id: string): string {
         <span>{{ selectedLabel() }}</span>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
       </button>
-      <span v-if="allowAll" class="space-chip-divider" />
-      <button v-if="allowAll" type="button" class="space-chip-clear" :aria-label="clearLabel" :disabled="disabled" @click.stop="select(null)">
+      <span v-if="renderFlags.all" class="space-chip-divider" />
+      <button v-if="renderFlags.all" type="button" class="space-chip-clear" :aria-label="clearLabel" :disabled="disabled" @click.stop="select(null)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
     </div>
@@ -96,7 +109,7 @@ function colorClass(id: string): string {
       :disabled="disabled"
       @click.stop="open = !open"
     >
-      {{ allLabel }}
+      {{ selectedLabel() }}
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
     </button>
     <ul v-if="open" class="space-menu" :class="{ 'space-menu--constrained': menuPlacement === 'top' }">
@@ -113,8 +126,9 @@ function colorClass(id: string): string {
           <span>{{ space.name }}</span>
         </button>
       </li>
-      <li v-if="allowAll" class="space-menu-separator" />
-      <li v-if="allowAll">
+      <li v-if="renderFlags.recent"><button type="button" class="space-menu-item" @click="openDeleted">Recently deleted</button></li>
+      <li v-if="renderFlags.all" class="space-menu-separator" />
+      <li v-if="renderFlags.all">
         <button type="button" class="space-menu-item" :class="{ active: !currentSpaceId }" :disabled="disabled" @click="select(null)">{{ clearLabel }}</button>
       </li>
     </ul>

@@ -13,6 +13,9 @@ import {
   waitForSyncQueue,
 } from '../helpers/device-page.ts';
 import { ChannelColor, ChannelKind } from '../../../../src/utils/channel.ts';
+import { Deleted, QuestOrder } from '../../../../src/utils/quest.ts';
+import type { Quest } from '../../../../src/stores/quest.ts';
+import type { SyncQueueSummary } from '../../../../src/stores/space-sync.store.ts';
 
 /**
  * The Device page of ADR-0007: each channel has its switch, there is a sync
@@ -42,27 +45,39 @@ test('a channel switched off stops the data, and not only the color of the row',
   await switchChannel(testDeviceA, ChannelKind.Network);
   await waitForChannelColor(testDeviceA, syncedB.identity.device_id, ChannelKind.Network, ChannelColor.Off);
 
-  // The test checks 10 times, not one time. One check immediately after the
-  // switch passes also when the switch does nothing, because the peer has
-  // not connected again yet. On hardware, this check passed one time, and
-  // the session opened again some seconds later. The switch must stop the
-  // connections from this device and reject the connections from the peer
-  // (`check_network_enabled`).
+  const created = await testDeviceA.invoke<Quest>('quest_create', {
+    input: { title: `channel off ${Date.now()}`, description: null, space_id: '1', is_checklist: false },
+  });
+  const input = {
+    filter: { quest_ids: [created.id], space_ids: ['1'], deleted: Deleted.Exclude },
+    order_by: QuestOrder.List,
+    page: null,
+  };
+
+  // Read the session and peer data for ten seconds. Automatic reconnects
+  // must neither open the disabled channel nor deliver the new quest.
   for (let attempt = 0; attempt < 10; attempt += 1) {
-    const channel = await testDeviceA.invoke<string | null>('space_sync_session_channel', {
+    const channel = await testDeviceA.invoke<ChannelKind | null>('space_sync_session_channel', {
       peerDeviceId: syncedB.identity.device_id,
     });
     expect(
       channel,
       'the Network session stays closed while the channel is off, also when the peer connects',
     ).not.toBe(ChannelKind.Network);
-    await testDeviceA.invoke('space_sync_tick');
+    expect(
+      await testDeviceB.invoke<Quest[]>('quest_list', { input }),
+      'the peer receives no quest while the channel is off',
+    ).toEqual([]);
     await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
 
   // On again: the switch must also switch the channel on.
   await switchChannel(testDeviceA, ChannelKind.Network);
   await waitForChannelColor(testDeviceA, syncedB.identity.device_id, ChannelKind.Network, ChannelColor.Green, 60_000);
+  await expect.poll(() => testDeviceB.invoke<Quest[]>('quest_list', { input }), {
+    message: 'the peer receives the stored quest after the channel connects',
+    timeout: 60_000,
+  }).toEqual([expect.objectContaining({ id: created.id, title: created.title, space_id: '1' })]);
 });
 
 /**
@@ -95,9 +110,8 @@ test('the app rejects Bluetooth on with no radio, and names this device', async 
  * The sync queue tells the person if their data is synced.
  *
  * The test first switches off the channel. Then no data can go to the peer,
- * and the queue must show the waiting changes; a sync tick cannot empty it
- * first. When the channel is on again, the queue becomes empty: it does not
- * only show a number.
+ * and the queue must show the waiting changes. When the channel connects,
+ * the peer receives the quest and the version-vector status becomes synced.
  */
 test('the sync queue shows the changes that wait, then that they are synced', async ({
   testDeviceA,
@@ -112,11 +126,17 @@ test('the sync queue shows the changes that wait, then that they are synced', as
   );
 
   await waitForChannelColor(testDeviceA, syncedB.identity.device_id, ChannelKind.Network, ChannelColor.Green);
+  await waitForSyncQueue(
+    testDeviceA,
+    syncedB.identity.device_id,
+    (text) => text.includes('Everything synced'),
+    'shows equal space versions before the channel is switched off',
+  );
   await switchChannel(testDeviceA, ChannelKind.Network);
   await waitForChannelColor(testDeviceA, syncedB.identity.device_id, ChannelKind.Network, ChannelColor.Off);
 
   const title = `queued quest ${Date.now()}`;
-  await testDeviceA.invoke('create_quest', {
+  const created = await testDeviceA.invoke<Quest>('quest_create', {
     input: { title, description: null, space_id: '1', is_checklist: false },
   });
 
@@ -127,6 +147,15 @@ test('the sync queue shows the changes that wait, then that they are synced', as
     'shows changes that wait while no data can go to the peer',
   );
   expect(stalled).toContain('waiting');
+  const input = {
+    filter: { quest_ids: [created.id], space_ids: ['1'], deleted: Deleted.Exclude },
+    order_by: QuestOrder.List,
+    page: null,
+  };
+  expect(await testDeviceB.invoke<Quest[]>('quest_list', { input })).toEqual([]);
+  expect(await testDeviceA.invoke<SyncQueueSummary>('space_sync_queue_summary', {
+    peerDeviceId: syncedB.identity.device_id,
+  })).toMatchObject({ synced: false });
 
   await switchChannel(testDeviceA, ChannelKind.Network);
   await waitForChannelColor(testDeviceA, syncedB.identity.device_id, ChannelKind.Network, ChannelColor.Green, 60_000);
@@ -139,6 +168,13 @@ test('the sync queue shows the changes that wait, then that they are synced', as
     60_000,
   );
   expect(drained).toContain('Everything synced');
+  await expect.poll(() => testDeviceB.invoke<Quest[]>('quest_list', { input }), {
+    message: 'the synced state agrees with the quest stored on the peer',
+    timeout: 60_000,
+  }).toEqual([expect.objectContaining({ id: created.id, title, space_id: '1' })]);
+  expect(await testDeviceA.invoke<SyncQueueSummary>('space_sync_queue_summary', {
+    peerDeviceId: syncedB.identity.device_id,
+  })).toMatchObject({ synced: true });
 });
 
 /**

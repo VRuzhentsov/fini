@@ -62,7 +62,7 @@ interface ChannelStatus {
 async function waitForGreen(testDevice: TestDevice, peerDeviceId: string): Promise<void> {
   const deadline = Date.now() + STEP_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    const statuses = await testDevice.invoke<ChannelStatus[]>('device_channel_statuses', { peerDeviceId });
+    const statuses = await testDevice.invoke<ChannelStatus[]>('device_list_channel_statuses', { peerDeviceId });
     if (statuses.find((status) => status.kind === ChannelKind.Bluetooth)?.color === ChannelColor.Green) return;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }

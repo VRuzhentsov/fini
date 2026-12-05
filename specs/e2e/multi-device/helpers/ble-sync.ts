@@ -22,7 +22,7 @@ import { ChannelColor, ChannelKind, ChannelState } from '../../../../src/utils/c
  * `fakeBluetoothAddress` in `providers/linux.ts`). This helper calculates it
  * again and does not import it: it uses only what the harness gave to each
  * test device (`FINI_LOCAL_BLUETOOTH_ADDRESS`). A test gives the address of
- * the other test device to `device_save_paired_device`.
+ * the other test device to `device_update_paired_device`.
  */
 function fakeBluetoothAddress(index: number): string {
   return `AA:BB:CC:00:00:${(index + 1).toString(16).padStart(2, '0').toUpperCase()}`;
@@ -48,7 +48,7 @@ export async function pairTestDevicesOverBluetooth(
     return [a, b];
   }
 
-  await a.testDevice.invoke('device_save_paired_device', {
+  await a.testDevice.invoke('device_update_paired_device', {
     peerDeviceId: b.identity.device_id,
     displayName: b.identity.hostname,
     bluetoothAddress: fakeBluetoothAddress(1),
@@ -57,7 +57,7 @@ export async function pairTestDevicesOverBluetooth(
     // rejects each Bluetooth session.
     endpointId: b.identity.endpoint_id,
   });
-  await b.testDevice.invoke('device_save_paired_device', {
+  await b.testDevice.invoke('device_update_paired_device', {
     peerDeviceId: a.identity.device_id,
     displayName: a.identity.hostname,
     bluetoothAddress: fakeBluetoothAddress(0),
@@ -109,7 +109,7 @@ async function switchOnBluetoothForPeer(
   // The switch is in `channels`, not on the paired row. A pair made over the
   // network has no Bluetooth row, so the paired row always says "off".
   const statuses = await testDevice.testDevice.invoke<ChannelStatusRow[]>(
-    'device_channel_statuses',
+    'device_list_channel_statuses',
     { peerDeviceId },
   );
   const bluetooth = statuses.find((status) => status.kind === ChannelKind.Bluetooth);
@@ -154,7 +154,7 @@ export async function expectNetworkChannelUnavailable(
     return;
   }
 
-  const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_channel_statuses', { peerDeviceId });
+  const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_list_channel_statuses', { peerDeviceId });
   const network = statuses.find((status) => status.kind === ChannelKind.Network);
   expect(
     network?.state,
@@ -164,8 +164,7 @@ export async function expectNetworkChannelUnavailable(
 }
 
 /**
- * The Rust side of the app sets green (ADR-0008 D9): the app heard the peer
- * on this channel in its time limit, or an exchange with it is open.
+ * The Rust side reports green only when this channel has a live session.
  */
 export async function waitForGreenChannel(
   testDevice: TestDevice,
@@ -173,8 +172,7 @@ export async function waitForGreenChannel(
   timeoutMs = 60_000,
 ): Promise<void> {
   await pollUntil(`${testDevice.slug} Bluetooth channel is green`, async () => {
-    await testDevice.invoke('space_sync_tick');
-    const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_channel_statuses', {
+    const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_list_channel_statuses', {
       peerDeviceId,
     });
     const bluetooth = statuses.find((status) => status.kind === ChannelKind.Bluetooth);
@@ -197,18 +195,13 @@ export async function waitForBluetoothRowConnectedInUi(
 ): Promise<void> {
   const selector = `[data-testid="channel-status-row"][data-channel-kind="${ChannelKind.Bluetooth}"]`;
 
-  // The test opens the page one time and keeps it open. The open page runs
-  // the status search (ADR-0008 D12) and reads its rows again each few
-  // seconds. When the test opened it at each check, the search started again
-  // each time, and it did not run for sufficient time to hear the peer.
+  // Keep the page open and read the channel events. Opening it again would
+  // call compareSpaceSync and could hide a failure of automatic sync.
   await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
   await pollUntil(`${testDevice.slug} bluetooth row is green in the UI`, async () => {
-    await testDevice.invoke('space_sync_tick');
-
     const row = testDevice.page.locator(selector);
     const color = (await row.count()) > 0 ? ((await row.getAttribute('data-channel-color')) ?? '') : '';
     if (color === '') {
-      await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
       return false;
     }
 

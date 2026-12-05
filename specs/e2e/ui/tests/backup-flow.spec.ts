@@ -112,11 +112,11 @@ test('export: dialog opens, select-all enables Export button, export completes w
 
 test('import: picking a backup with no conflicts auto-applies and shows toast', async ({ tauriPage }) => {
   const backupPath = join(e2eUiRoot, 'fini-e2e-import-ui.zip');
-  const spaces = await invokeTauri<Space[]>(tauriPage, 'get_spaces');
+  const spaces = await invokeTauri<Space[]>(tauriPage, 'space_list');
   await invokeTauri<void>(tauriPage, 'backup_export', { path: backupPath, spaceIds: spaces.map(s => s.id) });
 
   // Verify preflight has no conflicts (the import should auto-apply)
-  const preflight = await invokeTauri<PreflightResult>(tauriPage, 'backup_preflight_import', {
+  const preflight = await invokeTauri<PreflightResult>(tauriPage, 'backup_compare_import', {
     path: backupPath,
     mappings: [],
   });

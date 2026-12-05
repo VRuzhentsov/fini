@@ -3,6 +3,7 @@ import ExportSpacesDialog from "../../components/settings/ExportSpacesDialog.vue
 import { useSpaceStore } from "../../stores/space";
 import { useQuestStore } from "../../stores/quest";
 import { useBackupStore } from "../../stores/backup";
+import { Deleted, QuestOrder } from "../../utils/quest";
 
 jest.mock("@tauri-apps/plugin-dialog", () => ({
   save: jest.fn(),
@@ -20,6 +21,7 @@ jest.mock("../../stores/space", () => ({
 }));
 
 jest.mock("../../stores/quest", () => ({
+  ...jest.requireActual("../../stores/quest"),
   useQuestStore: jest.fn(),
 }));
 
@@ -38,11 +40,11 @@ describe("ExportSpacesDialog", () => {
         { id: "1", name: "Personal" },
         { id: "custom", name: "Custom" },
       ],
-      fetchSpaces: jest.fn().mockResolvedValue(undefined),
+      listSpaces: jest.fn().mockResolvedValue(undefined),
     });
     (useQuestStore as unknown as jest.Mock).mockReturnValue({
       quests: [],
-      fetchQuests: jest.fn().mockResolvedValue(undefined),
+      listQuests: jest.fn().mockResolvedValue(undefined),
     });
     (useBackupStore as unknown as jest.Mock).mockReturnValue({
       exportBackup: jest.fn().mockResolvedValue({ path: "/tmp/backup.zip" }),
@@ -60,6 +62,10 @@ describe("ExportSpacesDialog", () => {
 
     const exportBtn = wrapper.findAll("button").find((b) => b.text().startsWith("Export"))!;
     expect(exportBtn.attributes("disabled")).toBeDefined();
+    expect(useSpaceStore().listSpaces).toHaveBeenCalledTimes(1);
+    expect(useQuestStore().listQuests).toHaveBeenCalledWith({
+      filter: { deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null,
+    });
   });
 
   it("enables Export when at least one space is checked", async () => {

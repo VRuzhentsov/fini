@@ -1,4 +1,5 @@
 import { test, expect } from '../fixtures.ts';
+import { Deleted, QuestOrder } from '../../../../src/utils/quest.ts';
 
 interface Quest {
   id: string;
@@ -66,19 +67,22 @@ async function openReminderForQuest(
   tauriPage: { waitForSelector: (selector: string, timeout?: number) => Promise<unknown>; waitForFunction: (script: string, timeout?: number) => Promise<unknown>; click: (selector: string) => Promise<void>; evaluate: <R>(script: string) => Promise<R> },
   title: string,
 ): Promise<void> {
-  await tauriPage.waitForSelector('.quest-row-surface', 10_000);
   await tauriPage.waitForFunction(`(() => {
     const rows = Array.from(document.querySelectorAll('.quest-row-surface'));
-    return rows.some((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}));
+    return rows.some((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}))
+      || document.querySelector('.active-quest-title')?.textContent?.includes(${JSON.stringify(title)});
   })()`, 10_000);
   await tauriPage.evaluate(`(() => {
     const rows = Array.from(document.querySelectorAll('.quest-row-surface'));
-    const row = rows.find((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}));
+    const active = document.querySelector('.active-quest-title');
+    const row = rows.find((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}))
+      ?? (active?.textContent?.includes(${JSON.stringify(title)}) ? active : null);
     if (!(row instanceof HTMLElement)) {
-      throw new Error('quest row not found for title: ' + ${JSON.stringify(title)});
+      throw new Error('quest not found for title: ' + ${JSON.stringify(title)});
     }
     row.click();
   })()`);
+  await tauriPage.waitForSelector('[data-testid="quest-reminder"]', 10_000);
   await tauriPage.click('[data-testid="quest-reminder"]');
   await tauriPage.waitForSelector('[data-testid="reminder-done"]', 10_000);
 }
@@ -160,7 +164,9 @@ test('creating a quest and setting due time schedules its reminder path', async 
 
   let quest: Quest | undefined;
   await expect.poll(async () => {
-    const quests = await invokeTauri<Quest[]>(tauriPage, 'get_quests');
+    const quests = await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
+      input: { filter: { text: title, deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
+    });
     quest = quests.find((item) => item.title === title);
     return quest ? `${quest.due} ${quest.due_time}` : null;
   }, { message: `the quest was not saved with its due time: ${title}`, timeout: 30_000 }).toBe(`${tomorrow} 14:30`);
@@ -170,7 +176,7 @@ test('creating a quest and setting due time schedules its reminder path', async 
   // they are there.
   let reminders: Reminder[] = [];
   await expect.poll(async () => {
-    reminders = await invokeTauri<Reminder[]>(tauriPage, 'get_reminders', { questId: quest!.id });
+    reminders = await invokeTauri<Reminder[]>(tauriPage, 'reminder_list', { questId: quest!.id });
     return reminders.length;
   }, { message: `no reminder created for quest: ${title}`, timeout: 30_000 }).toBe(1);
   expect(reminders[0].quest_id).toBe(quest!.id);
@@ -236,13 +242,21 @@ test('near-future reminder becomes Focus only after its due time arrives', async
 
   await tauriPage.waitForFunction(`(async () => {
     const invoke = window.__TAURI_INTERNALS__?.invoke;
-    const quests = await invoke('get_quests');
+    const quests = await invoke('quest_list', {
+      input: {
+        filter: { text: ${JSON.stringify(manualTitle)}, deleted: ${JSON.stringify(Deleted.Exclude)} },
+        order_by: ${JSON.stringify(QuestOrder.List)},
+        page: null,
+      },
+    });
     return quests.some((quest) => quest.title === ${JSON.stringify(manualTitle)});
   })()`, 10_000);
-  const manualQuest = (await invokeTauri<Quest[]>(tauriPage, 'get_quests')).find((quest) => quest.title === manualTitle);
+  const manualQuest = (await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
+    input: { filter: { text: manualTitle, deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
+  })).find((quest) => quest.title === manualTitle);
   expect(manualQuest).toBeTruthy();
 
-  await invokeTauri<Quest>(tauriPage, 'set_focus', { id: manualQuest!.id });
+  await invokeTauri<Quest>(tauriPage, 'quest_set_focus', { id: manualQuest!.id });
   // `reload()` only asks for a new page, and the old page stays until the new
   // one comes. The old page also has the nav and the manual quest, so the
   // waits below could pass on it, and the new quest was then typed into a
@@ -284,7 +298,7 @@ test('near-future reminder becomes Focus only after its due time arrives', async
     return !!button && button.textContent?.includes(${JSON.stringify(target.dueTime)});
   })()`, 10_000);
 
-  const immediateFocus = await invokeTauri<Quest | null>(tauriPage, 'get_active_focus');
+  const immediateFocus = await invokeTauri<Quest | null>(tauriPage, 'quest_find_focus');
   expect(immediateFocus?.id).toBe(manualQuest!.id);
   expect(await tauriPage.textContent('.active-quest-title')).toContain(manualTitle);
 
@@ -293,7 +307,7 @@ test('near-future reminder becomes Focus only after its due time arrives', async
     return title?.textContent?.includes(${JSON.stringify(reminderTitle)});
   })()`, target.waitMs);
 
-  const dueFocus = await invokeTauri<Quest | null>(tauriPage, 'get_active_focus');
+  const dueFocus = await invokeTauri<Quest | null>(tauriPage, 'quest_find_focus');
   expect(dueFocus?.title).toBe(reminderTitle);
   expect(dueFocus?.due).toBe(target.due);
   expect(dueFocus?.due_time).toBe(target.dueTime);

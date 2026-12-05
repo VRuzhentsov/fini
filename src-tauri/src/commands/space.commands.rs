@@ -1,41 +1,93 @@
-#[cfg(any(feature = "ui-plane", test))]
+#![cfg(any(feature = "ui-plane", test))]
+
+use std::sync::Arc;
+
 use tauri::State;
 
-#[cfg(any(feature = "ui-plane", test))]
 use crate::models::{CreateSpaceInput, Space, UpdateSpaceInput};
-#[cfg(any(feature = "ui-plane", test))]
-use crate::repositories::{Repository, SpaceRepository};
-#[cfg(any(feature = "ui-plane", test))]
-use crate::services::db::DbPool;
+use crate::repositories::{ReminderRepository, SpaceDocDataSource, SpaceRepository};
+use crate::services::event_bus_service::EventBus;
+use crate::services::space_sync_service::SpaceSyncService;
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn get_spaces(state: State<DbPool>) -> Result<Vec<Space>, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).list()
+pub fn space_list(spaces: State<Arc<SpaceRepository>>) -> Result<Vec<Space>, String> {
+    spaces.list()
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn create_space(state: State<DbPool>, input: CreateSpaceInput) -> Result<Space, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).create(input)
+pub fn space_create(
+    spaces: State<Arc<SpaceRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    bus: State<Arc<EventBus>>,
+    input: CreateSpaceInput,
+) -> Result<Space, String> {
+    update_space(
+        &spaces,
+        docs.inner().as_ref(),
+        &reminders,
+        &space_sync,
+        &bus,
+        false,
+        || spaces.create(input),
+    )
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn update_space(
-    state: State<DbPool>,
+pub fn space_update(
+    spaces: State<Arc<SpaceRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    bus: State<Arc<EventBus>>,
     id: String,
     input: UpdateSpaceInput,
 ) -> Result<Space, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).update(&id, input)
+    update_space(
+        &spaces,
+        docs.inner().as_ref(),
+        &reminders,
+        &space_sync,
+        &bus,
+        false,
+        || spaces.update(&id, input),
+    )
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn delete_space(state: State<DbPool>, id: String) -> Result<(), String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).delete(&id)
+pub fn space_delete(
+    spaces: State<Arc<SpaceRepository>>,
+    docs: State<Arc<dyn SpaceDocDataSource>>,
+    reminders: State<Arc<ReminderRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    bus: State<Arc<EventBus>>,
+    id: String,
+) -> Result<(), String> {
+    update_space(
+        &spaces,
+        docs.inner().as_ref(),
+        &reminders,
+        &space_sync,
+        &bus,
+        true,
+        || spaces.delete(&id).map(|_| ()),
+    )
+}
+
+fn update_space<T>(
+    spaces: &SpaceRepository,
+    docs: &dyn SpaceDocDataSource,
+    reminders: &ReminderRepository,
+    space_sync: &SpaceSyncService,
+    bus: &EventBus,
+    space_deleted: bool,
+    write: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _ = (spaces, docs, reminders, bus);
+    space_sync.update_local(space_deleted, write)
 }

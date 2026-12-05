@@ -1,0 +1,102 @@
+//! Selected domain state shared by local writes, peer imports and CLI imports.
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::models::{Event, Quest, QuestOccurrence, Reminder, Space};
+use crate::repositories::{ReminderRepository, SpaceDocDataSource};
+use crate::services::event_bus_service::EventBus;
+
+#[derive(Clone, Default)]
+pub struct SpaceState {
+    pub quests: BTreeMap<String, (Quest, Vec<QuestOccurrence>)>,
+    pub reminders: BTreeMap<String, Vec<Reminder>>,
+    pub spaces: BTreeMap<String, Space>,
+    pub vectors: BTreeMap<String, Vec<u8>>,
+}
+
+impl SpaceState {
+    pub fn get(
+        docs: &dyn SpaceDocDataSource,
+        reminders: &ReminderRepository,
+    ) -> Result<Self, String> {
+        let mut state = Self::default();
+        let mut spaces = docs.list_spaces()?;
+        spaces.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+        for space in spaces {
+            let occurrences = docs.list_occurrences(&space.id)?;
+            for quest in docs.list_quests(&space.id)? {
+                let selected = state.quests.get(&quest.id);
+                if selected.is_some_and(|(selected, _)| {
+                    selected.deleted_at.is_none() || quest.deleted_at.is_some()
+                }) {
+                    continue;
+                }
+                let mut days: Vec<_> = occurrences
+                    .iter()
+                    .filter(|day| day.quest_id == quest.id)
+                    .cloned()
+                    .collect();
+                days.sort_by(|a, b| a.period_key.cmp(&b.period_key));
+                state.quests.insert(quest.id.clone(), (quest, days));
+            }
+            state
+                .vectors
+                .insert(space.id.clone(), docs.version_vector(&space.id)?);
+            state.spaces.insert(space.id.clone(), space);
+        }
+        for id in state.quests.keys() {
+            state.reminders.insert(id.clone(), reminders.list(id)?);
+        }
+        Ok(state)
+    }
+
+    pub fn publish(&self, after: &Self, bus: &EventBus, space_deleted: bool) -> BTreeSet<String> {
+        let ids: BTreeSet<_> = self
+            .quests
+            .keys()
+            .chain(after.quests.keys())
+            .cloned()
+            .collect();
+        let mut changed = BTreeSet::new();
+        for quest_id in ids {
+            let before = self.quests.get(&quest_id);
+            let next = after.quests.get(&quest_id);
+            if serde_json::to_value(before).ok() == serde_json::to_value(next).ok() {
+                continue;
+            }
+            let event = match (before, next) {
+                (None, Some(_)) => Event::QuestCreated {
+                    quest_id: quest_id.clone(),
+                },
+                (Some(_), None) if space_deleted => Event::QuestDeleted {
+                    quest_id: quest_id.clone(),
+                    reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
+                },
+                (Some(_), None) => Event::QuestPurged {
+                    quest_id: quest_id.clone(),
+                },
+                (Some((old, _)), Some((new, _)))
+                    if old.deleted_at.is_none() && new.deleted_at.is_some() =>
+                {
+                    Event::QuestDeleted {
+                        quest_id: quest_id.clone(),
+                        reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
+                    }
+                }
+                (Some((old, _)), Some((new, _)))
+                    if old.deleted_at.is_some() && new.deleted_at.is_none() =>
+                {
+                    Event::QuestRestored {
+                        quest_id: quest_id.clone(),
+                    }
+                }
+                (Some(_), Some(_)) => Event::QuestUpdated {
+                    quest_id: quest_id.clone(),
+                },
+                (None, None) => continue,
+            };
+            bus.publish(event);
+            changed.insert(quest_id);
+        }
+        changed
+    }
+}

@@ -20,13 +20,13 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
 
 use crate::models::{Event, Identity};
-use crate::repositories::{ChannelRepository, DeviceRepository, Repository};
+use crate::repositories::{ChannelRepository, DeviceFilter, DeviceRepository};
 use crate::services::channel_service::iroh_link::{IrohDataLink, PEER_ALPN, SYNC_ALPN};
 use crate::services::channel_service::{
     send_frame, ChannelKind, ChannelProblem, ChannelService, DataLink, DiscoveredDevice,
     LinkHandlerSlot, LinkHandlers, PeerFrame,
 };
-use crate::services::db::{utc_now, DbPool};
+use crate::services::db::utc_now;
 use crate::services::event_bus_service::EventBus;
 
 /// How long a connect may take before it counts as failed. A peer on the
@@ -68,7 +68,8 @@ struct HeardDevice {
 
 pub struct NetworkChannelService {
     identity: Identity,
-    pool: DbPool,
+    devices: Arc<DeviceRepository>,
+    channels: Arc<ChannelRepository>,
     bus: Arc<EventBus>,
     /// The UDP port the endpoint binds; see `endpoint`.
     port: u16,
@@ -100,6 +101,8 @@ pub struct NetworkChannelService {
     connected_at: Mutex<HashMap<String, Instant>>,
     /// Until when each peer whose last attempt failed is left alone.
     cooldown: Mutex<HashMap<String, Instant>>,
+    other_version_peers: Mutex<HashSet<String>>,
+    session_events_started: AtomicBool,
     handlers: LinkHandlerSlot,
     /// The test switch, for debug builds only. Off makes the network look
     /// absent to Fini; the real network stays on.
@@ -110,18 +113,32 @@ pub struct NetworkChannelService {
 impl NetworkChannelService {
     /// The channel on `NETWORK_PORT`, or on the port that
     /// `FINI_SPACE_SYNC_WS_PORT` gives.
-    pub fn new(identity: Identity, pool: DbPool, bus: Arc<EventBus>) -> Arc<Self> {
+    pub fn new(
+        identity: Identity,
+        devices: Arc<DeviceRepository>,
+        channels: Arc<ChannelRepository>,
+        bus: Arc<EventBus>,
+    ) -> Arc<Self> {
         let port = std::env::var("FINI_SPACE_SYNC_WS_PORT")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(NETWORK_PORT);
-        Arc::new(Self::on_port(identity, pool, bus, port))
+        let service = Arc::new(Self::create(identity, devices, channels, bus, port));
+        service.subscribe_session_events();
+        service
     }
 
-    pub fn on_port(identity: Identity, pool: DbPool, bus: Arc<EventBus>, port: u16) -> Self {
+    pub fn create(
+        identity: Identity,
+        devices: Arc<DeviceRepository>,
+        channels: Arc<ChannelRepository>,
+        bus: Arc<EventBus>,
+        port: u16,
+    ) -> Self {
         Self {
             identity,
-            pool,
+            devices,
+            channels,
             bus,
             port,
             endpoint: tokio::sync::OnceCell::new(),
@@ -134,6 +151,8 @@ impl NetworkChannelService {
             in_flight: Mutex::default(),
             connected_at: Mutex::default(),
             cooldown: Mutex::default(),
+            other_version_peers: Mutex::default(),
+            session_events_started: AtomicBool::new(false),
             handlers: LinkHandlerSlot::default(),
             #[cfg(feature = "devtools")]
             switched_off: AtomicBool::new(false),
@@ -249,7 +268,32 @@ impl NetworkChannelService {
         let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(addr, alpn))
             .await
             .map_err(|_| format!("connect to {ip}:{port} timed out"))?
-            .map_err(|err| format!("connect to {ip}:{port} failed: {err}"))?;
+            .map_err(|err| {
+                use iroh::endpoint::{
+                    ConnectError, ConnectingError, ConnectionError, TransportErrorCode,
+                };
+                let connection_error = match &err {
+                    ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    }
+                    | ConnectError::Connection { source, .. } => Some(source),
+                    _ => None,
+                };
+                if alpn == SYNC_ALPN
+                    && matches!(connection_error,
+                        Some(ConnectionError::ConnectionClosed(close))
+                            if close.error_code == TransportErrorCode::crypto(0x78))
+                {
+                    let peer = tokio::task::block_in_place(|| {
+                        self.devices.find(DeviceFilter::PinnedKey(peer_key))
+                    });
+                    if let Ok(Some(peer)) = peer {
+                        self.set_other_version(&peer.peer_device_id, true);
+                    }
+                }
+                format!("connect to {ip}:{port} failed: {err}")
+            })?;
         IrohDataLink::open(ChannelKind::Network, connection, Some(ip.to_string())).await
     }
 
@@ -307,7 +351,7 @@ impl NetworkChannelService {
     /// Finds other Fini devices on the network with Fini's mDNS lookup,
     /// and announces this one. The test switch (debug builds) stops the
     /// lookup while the network is off, and starts a new one when it is on.
-    async fn run_discovery(self: Arc<Self>) {
+    async fn start_discovery_task(self: Arc<Self>) {
         use mdns_lookup::{MdnsEvent, MdnsLookup};
 
         let endpoint = loop {
@@ -320,8 +364,9 @@ impl NetworkChannelService {
             }
         };
         let any_pair_on = tokio::task::block_in_place(|| {
-            !ChannelRepository::new(&mut self.pool.connection())
-                .peers_with_channel_enabled(ChannelKind::Network)
+            !self
+                .channels
+                .enabled_channel_peers(ChannelKind::Network)
                 .is_empty()
         });
         self.set_any_pair_on(any_pair_on);
@@ -514,6 +559,7 @@ impl NetworkChannelService {
     /// (ADR-0008 D10), the peer is not heard, or its last attempt failed
     /// within `FAILURE_COOLDOWN`.
     fn start_exchange(self: &Arc<Self>, peer_id: &str) {
+        self.subscribe_session_events();
         if self.handlers.has_session(peer_id, ChannelKind::Network)
             || self.heard_address(peer_id).is_none()
         {
@@ -528,7 +574,7 @@ impl NetworkChannelService {
         let channel = self.clone();
         let peer_id = peer_id.to_string();
         tauri::async_runtime::spawn(async move {
-            if !channel.exchange_with(&peer_id).await {
+            if !channel.connect_session(&peer_id).await {
                 channel
                     .cooldown
                     .lock()
@@ -559,7 +605,7 @@ impl NetworkChannelService {
 
     /// One session: connect to where the lookup last heard the peer and
     /// hold the session to its end. `false` if it could not start at all.
-    async fn exchange_with(&self, peer_id: &str) -> bool {
+    async fn connect_session(&self, peer_id: &str) -> bool {
         if !self.is_on(peer_id) {
             return true;
         }
@@ -594,6 +640,7 @@ impl NetworkChannelService {
                 peer_id,
                 ChannelKind::Network,
                 Box::new(|| {
+                    self.set_other_version(peer_id, false);
                     // Held, not connecting; for `CROSSING_WINDOW` a
                     // connection from the peer is still a crossing.
                     self.connected_at
@@ -611,9 +658,66 @@ impl NetworkChannelService {
     }
 
     fn pinned_key(&self, peer_id: &str) -> Option<String> {
-        tokio::task::block_in_place(|| {
-            DeviceRepository::new(&mut self.pool.connection()).pinned_key(peer_id)
-        })
+        tokio::task::block_in_place(|| self.devices.pinned_key(peer_id))
+    }
+
+    pub fn has_other_version(&self, peer_id: &str) -> bool {
+        self.other_version_peers.lock().unwrap().contains(peer_id)
+    }
+
+    fn set_other_version(&self, peer_id: &str, value: bool) {
+        let changed = {
+            let mut peers = self.other_version_peers.lock().unwrap();
+            if value {
+                peers.insert(peer_id.to_string())
+            } else {
+                peers.remove(peer_id)
+            }
+        };
+        if changed {
+            self.bus.publish(Event::SyncQueueChanged);
+        }
+    }
+
+    fn subscribe_session_events(self: &Arc<Self>) {
+        if self.session_events_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut events = self.bus.subscribe();
+        let owner = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let event = events.recv().await;
+                let Some(service) = owner.upgrade() else {
+                    return;
+                };
+                match event {
+                    Ok(Event::SessionChanged {
+                        peer_device_id,
+                        established: true,
+                        ..
+                    }) => service.set_other_version(&peer_device_id, false),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let peers = service
+                            .other_version_peers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        for peer in peers {
+                            if service.handlers.has_session(&peer, ChannelKind::Network)
+                                || service.handlers.has_session(&peer, ChannelKind::Bluetooth)
+                            {
+                                service.set_other_version(&peer, false);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    _ => {}
+                }
+            }
+        });
     }
 
     /// The user data this device publishes with its mDNS record: a
@@ -641,8 +745,12 @@ impl ChannelService for NetworkChannelService {
         ChannelKind::Network
     }
 
-    fn pool(&self) -> &DbPool {
-        &self.pool
+    fn channels(&self) -> &ChannelRepository {
+        &self.channels
+    }
+
+    fn has_other_version(&self, peer_device_id: &str) -> bool {
+        NetworkChannelService::has_other_version(self, peer_device_id)
     }
 
     fn set_link_handlers(&self, handlers: LinkHandlers) {
@@ -657,15 +765,17 @@ impl ChannelService for NetworkChannelService {
     /// Starts the mDNS lookup once. `FINI_DISCOVERY_DISABLED=1` keeps it
     /// off.
     fn start_discovery(self: Arc<Self>) {
+        self.subscribe_session_events();
         if self.discovery_started.swap(true, Ordering::SeqCst) {
             return;
         }
         if std::env::var("FINI_DISCOVERY_DISABLED").ok().as_deref() != Some("1") {
-            tauri::async_runtime::spawn(self.run_discovery());
+            tauri::async_runtime::spawn(self.start_discovery_task());
         }
     }
 
     fn start_serving(self: Arc<Self>) {
+        self.subscribe_session_events();
         // Before the spawn: a connect that runs first must already see that
         // this channel serves, or it could bind (and keep) a random port.
         self.mark_serving();
@@ -674,10 +784,9 @@ impl ChannelService for NetworkChannelService {
 
     /// Holds a session with every paired device that has the Network
     /// channel on and is heard.
-    fn keep_serving(self: Arc<Self>) {
+    fn connect_paired_devices(self: Arc<Self>) {
         let peers = tokio::task::block_in_place(|| {
-            ChannelRepository::new(&mut self.pool.connection())
-                .peers_with_channel_enabled(ChannelKind::Network)
+            self.channels.enabled_channel_peers(ChannelKind::Network)
         });
         for peer in peers {
             self.start_exchange(&peer);

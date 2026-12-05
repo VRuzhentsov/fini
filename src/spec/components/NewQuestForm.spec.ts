@@ -1,8 +1,13 @@
 import { mount } from "@vue/test-utils";
 import { nextTick, reactive } from "vue";
 import NewQuestForm from "../../components/FocusView/NewQuestForm.vue";
-import { useQuestStore } from "../../stores/quest";
+import { useQuestStore, type Quest } from "../../stores/quest";
 import { useSpaceStore } from "../../stores/space";
+
+jest.mock("vue-router", () => ({
+  useRoute: () => ({ path: "/main" }),
+  useRouter: () => ({ push: jest.fn().mockResolvedValue(undefined) }),
+}));
 
 jest.mock("../../stores/quest", () => ({
   useQuestStore: jest.fn(),
@@ -41,11 +46,11 @@ async function addChecklistDraftItem(wrapper: ReturnType<typeof mount>, text: st
 
 // The mocked stores of each test, for all the `describe` blocks below.
 let createQuest: jest.Mock;
-let fetchSpaces: jest.Mock;
+let listSpaces: jest.Mock;
 let spaceStoreState: {
   selectedSpaceId: string | null;
   spaces: Array<{ id: string; name: string }>;
-  fetchSpaces: jest.Mock;
+  listSpaces: jest.Mock;
 };
 
 beforeEach(() => {
@@ -61,21 +66,21 @@ beforeEach(() => {
     due_time: null,
     repeat_rule: null,
     completed_at: null,
+    deleted_at: null,
+    is_checklist: false,
     order_rank: "a0",
     focus_enter_count: 0,
     created_at: "",
     updated_at: "",
-    series_id: null,
-    period_key: null,
-  });
-  fetchSpaces = jest.fn().mockResolvedValue(undefined);
+  } satisfies Quest);
+  listSpaces = jest.fn().mockResolvedValue(undefined);
   spaceStoreState = reactive({
     selectedSpaceId: null,
     spaces: [
       { id: "1", name: "Personal" },
       { id: "2", name: "Family" },
     ],
-    fetchSpaces,
+    listSpaces,
   });
 
   (useQuestStore as unknown as jest.Mock).mockReturnValue({
@@ -255,8 +260,10 @@ describe("NewQuestForm checklist draft", () => {
     await addChecklistDraftItem(wrapper, "key fob");
 
     const rows = wrapper.findAll('[data-testid="new-quest-checklist"] > div');
-    // Two item rows plus the trailing "add item" row.
-    expect(rows.length).toBe(3);
+    expect(rows).toHaveLength(2);
+    expect(wrapper.findAll('[data-testid="new-quest-checklist"] input[type="checkbox"]')).toHaveLength(2);
+    expect(wrapper.find('[data-testid="new-quest-checklist-item-input"]').exists()).toBe(true);
+    expect(createQuest).not.toHaveBeenCalled();
     const itemValues = wrapper
       .findAll('[data-testid="new-quest-checklist"] input[aria-label="Checklist item text"]')
       .map((input) => (input.element as HTMLInputElement).value);
@@ -275,10 +282,11 @@ describe("NewQuestForm checklist draft", () => {
     await wrapper.find('[data-testid="new-quest-checklist-toggle"]').trigger("click");
     await addChecklistDraftItem(wrapper, "headphones");
 
-    const checkbox = wrapper.find('[data-testid="new-quest-checklist"] button[aria-label="Check item"]');
-    await checkbox.trigger("click");
+    const checkbox = wrapper.find<HTMLInputElement>('[data-testid="new-quest-checklist"] input[type="checkbox"]');
+    await checkbox.setValue(true);
 
-    expect(wrapper.find('[aria-label="Uncheck item"]').exists()).toBe(true);
+    expect(checkbox.element.checked).toBe(true);
+    expect(createQuest).not.toHaveBeenCalled();
     const itemInput = wrapper.find<HTMLInputElement>(
       '[data-testid="new-quest-checklist"] input[aria-label="Checklist item text"]',
     );
@@ -297,18 +305,16 @@ describe("NewQuestForm checklist draft", () => {
     await wrapper.find('[data-testid="chat-input"]').setValue("Go to office");
     await wrapper.find('[data-testid="new-quest-checklist-toggle"]').trigger("click");
     await addChecklistDraftItem(wrapper, "headphones");
-    await wrapper.find('[data-testid="new-quest-checklist"] button[aria-label="Check item"]').trigger("click");
+    await wrapper.find('[data-testid="new-quest-checklist"] input[type="checkbox"]').setValue(true);
     // Left in the input, not confirmed with Enter — must still be captured on submit.
     await wrapper.find('[data-testid="new-quest-checklist-item-input"]').setValue("lunch");
     await wrapper.find("form").trigger("submit");
 
     expect(createQuest).toHaveBeenCalledTimes(1);
-    const call = createQuest.mock.calls[0][0];
-    expect(call.title).toBe("Go to office");
-    expect(call.is_checklist).toBe(true);
-    expect(call.description).toMatch(
-      /^- \[x\] headphones <!--k=.+-->\n- \[ \] lunch <!--k=.+-->$/,
-    );
+    expect(createQuest).toHaveBeenCalledWith({
+      title: "Go to office", is_checklist: true, description: "- [x] headphones\n- [ ] lunch",
+      space_id: "1", energy: "medium", priority: "medium", due: null, due_time: null, repeat_rule: null,
+    });
   });
 
   it("preserves checklist mode for an empty checklist draft", async () => {

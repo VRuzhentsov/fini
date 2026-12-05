@@ -640,6 +640,11 @@ impl Scanner {
         failed.contains_key(address)
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_for_test(self: Arc<Self>) {
+        self.run().await;
+    }
+
     async fn run(self: Arc<Self>) {
         use futures_util::StreamExt;
 

@@ -31,7 +31,7 @@ function isClosedDay(quest: Quest): boolean {
   return quest.status !== QuestStatus.Active && isRepeating(quest);
 }
 
-function reopenPatch(quest: Quest): UpdateQuestInput {
+function activeStatusInput(quest: Quest): UpdateQuestInput {
   if (isClosedDay(quest)) return { status: QuestStatus.Active, period_key: quest.due ?? undefined };
   return { status: QuestStatus.Active };
 }
@@ -64,7 +64,7 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
     label: "Complete through today",
     icon: CheckCircleIcon,
     visible: hasMissedDays(quest.value),
-    action: () => store.completeThroughToday(quest.value.id),
+    action: () => store.completeOpenDays(quest.value.id),
   }));
 
   const moveToSpace = computed<MenuItem>(() => ({
@@ -85,8 +85,8 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
   const items = computed<MenuItem[]>(() => [
     complete.value,
     completeThroughToday.value,
-    { label: "Set Focus", icon: BoltIcon, visible: active.value, action: () => store.setFocusQuest(quest.value.id) },
-    { label: "Make active", icon: PlayIcon, visible: !active.value, action: () => update(reopenPatch(quest.value)) },
+    { label: "Set Focus", icon: BoltIcon, visible: active.value, action: () => store.setFocus(quest.value.id) },
+    { label: "Make active", icon: PlayIcon, visible: !active.value, action: () => update(activeStatusInput(quest.value)) },
     moveToSpace.value,
     { separator: true, visible: active.value },
     { label: "Abandon", icon: XMarkIcon, visible: active.value, action: () => update({ status: QuestStatus.Abandoned }) },

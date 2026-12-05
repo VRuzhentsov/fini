@@ -15,3 +15,8 @@ export const EditScope = {
   All: "all",
 } as const;
 export type EditScope = (typeof EditScope)[keyof typeof EditScope];
+
+export const Deleted = { Exclude: "exclude", Only: "only", Include: "include" } as const;
+export type Deleted = (typeof Deleted)[keyof typeof Deleted];
+export const QuestOrder = { List: "list", Rank: "rank" } as const;
+export type QuestOrder = (typeof QuestOrder)[keyof typeof QuestOrder];

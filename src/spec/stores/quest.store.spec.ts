@@ -1,242 +1,301 @@
 import { invoke } from "@tauri-apps/api/core";
+import { flushPromises } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
-import { useQuestStore, type Quest } from "../../stores/quest";
-import { EditScope } from "../../utils/quest";
+import { useQuestStore, questRowKey, type Quest } from "../../stores/quest";
+import { onFiniEvent, FiniEventType, type FiniEvent } from "../../stores/device.store";
+import { Deleted, EditScope, QuestOrder, QuestStatus } from "../../utils/quest";
 
-jest.mock("@tauri-apps/api/core", () => ({
-  invoke: jest.fn(),
+jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
+jest.mock("../../stores/device.store", () => ({
+  ...jest.requireActual("../../stores/device.store"), onFiniEvent: jest.fn(),
 }));
 
 function baseQuest(overrides: Partial<Quest> = {}): Quest {
   return {
-    id: "q1",
-    space_id: "1",
-    title: "Go to office",
-    description: "- [ ] headphones <!--k=a1-->\n- [ ] key fob <!--k=a2-->",
-    status: "active",
-    energy: "medium",
-    priority: "medium",
-    due: null,
-    due_time: null,
-    repeat_rule: null,
-    completed_at: null,
-    order_rank: "a0",
-    focus_enter_count: 0,
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    is_checklist: true,
-    ...overrides,
+    id: "q1", space_id: "1", title: "Go to office", description: "- [ ] headphones\n- [ ] key fob",
+    status: QuestStatus.Active, energy: "medium", priority: "medium", due: null, due_time: null,
+    repeat_rule: null, completed_at: null, deleted_at: null, order_rank: "a0", focus_enter_count: 0,
+    created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", is_checklist: true, ...overrides,
   };
 }
+const listInput = { filter: { deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null };
+let receiveEvent: (event: FiniEvent) => void;
 
-describe("quest store checklist actions", () => {
-  beforeEach(() => {
-    setActivePinia(createPinia());
-    (invoke as unknown as jest.Mock).mockReset();
+async function publish(event: FiniEvent) {
+  receiveEvent(event);
+  await flushPromises();
+}
+function expectAffectedRead(id: string) {
+  expect(invoke).toHaveBeenCalledWith("quest_list", {
+    input: { ...listInput, filter: { ...listInput.filter, quest_ids: [id] } },
+  });
+  expect(jest.mocked(invoke).mock.calls.filter(([command]) => command === "quest_list"))
+    .toEqual([["quest_list", { input: { ...listInput, filter: { ...listInput.filter, quest_ids: [id] } } }]]);
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia());
+  jest.mocked(invoke).mockReset();
+  jest.mocked(onFiniEvent).mockReset();
+  jest.mocked(onFiniEvent).mockImplementation(async (subscriber) => { receiveEvent = subscriber; });
+});
+
+describe("quest store description writes and events (ADR-0014 Step 8)", () => {
+  it("keeps committed rows until an affected-quest read supplies the checked description", async () => {
+    const store = useQuestStore();
+    const original = baseQuest();
+    const other = baseQuest({ id: "q2", title: "Other", description: "- [ ] milk" });
+    store.quests = [original, other];
+    const before = store.quests;
+    let resolveWrite!: (quest: Quest) => void;
+    jest.mocked(invoke).mockReturnValueOnce(new Promise<Quest>((resolve) => { resolveWrite = resolve; }));
+    const description = "- [x] headphones\n- [ ] key fob";
+    const written = baseQuest({ description, updated_at: "2026-01-01T00:05:00Z" });
+    const pending = store.updateQuest("q1", { description });
+    expect(store.quests).toBe(before);
+    expect(store.quests[0]).toBe(original);
+    expect(store.quests[0].description).toBe("- [ ] headphones\n- [ ] key fob");
+    resolveWrite(written);
+    expect(await pending).toEqual(written);
+    expect(store.quests).toBe(before);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenNthCalledWith(1, "quest_update", { id: "q1", input: { description } });
+    let resolveRead!: (quests: Quest[]) => void;
+    jest.mocked(invoke).mockReturnValueOnce(new Promise<Quest[]>((resolve) => { resolveRead = resolve; }))
+      .mockResolvedValueOnce(written);
+    receiveEvent({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    await flushPromises();
+    expect(store.quests).toBe(before);
+    resolveRead([written]);
+    await flushPromises();
+    expectAffectedRead("q1");
+    expect(invoke).toHaveBeenNthCalledWith(3, "quest_find_focus");
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(store.quests).not.toBe(before);
+    expect(store.quests.find((quest) => quest.id === "q1")).toBe(written);
+    expect(store.quests.find((quest) => quest.id === "q2")).toBe(other);
+    expect(store.activeQuest).toEqual(written);
   });
 
-  it("optimistically toggles the item before the server responds, then reconciles", async () => {
+  it("keeps committed text and other rows when a write is rejected", async () => {
+    const store = useQuestStore();
+    const original = baseQuest();
+    const other = baseQuest({ id: "q2" });
+    store.quests = [original, other];
+    let rejectWrite!: (reason: Error) => void;
+    jest.mocked(invoke).mockReturnValueOnce(new Promise<Quest>((_, reject) => { rejectWrite = reject; }))
+      .mockResolvedValueOnce([original]).mockResolvedValueOnce(null);
+    const pending = store.updateQuest("q1", { description: "- [x] headphones\n- [ ] key fob" });
+    const rejected = expect(pending).rejects.toThrow("write failed");
+    expect(store.quests[0]).toBe(original);
+    rejectWrite(new Error("write failed"));
+    await rejected;
+    expect(store.quests.find((quest) => quest.id === "q1")).toBe(original);
+    expect(store.quests.find((quest) => quest.id === "q2")).toBe(other);
+    expect(store.quests.find((quest) => quest.id === "q1")?.updated_at).toBe("2026-01-01T00:00:00Z");
+    expect(store.error).toBe("Error: write failed");
+    expectAffectedRead("q1");
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("adds a checklist line through quest_update and reads it only after the event", async () => {
+    const store = useQuestStore();
+    const original = baseQuest();
+    store.quests = [original];
+    const updated = baseQuest({ description: "- [ ] headphones\n- [ ] key fob\n- [ ] lunch" });
+    jest.mocked(invoke).mockResolvedValueOnce(updated);
+    expect(await store.updateQuest("q1", { description: updated.description })).toEqual(updated);
+    expect(store.quests[0]).toBe(original);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("quest_update", { id: "q1", input: { description: updated.description } });
+    jest.mocked(invoke).mockResolvedValueOnce([updated]).mockResolvedValueOnce(null);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    expect(store.quests).toEqual([updated]);
+    expectAffectedRead("q1");
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("removes a checklist line through a description write with no item identity", async () => {
+    const store = useQuestStore();
+    const original = baseQuest();
+    store.quests = [original];
+    const updated = baseQuest({ description: "- [ ] key fob" });
+    jest.mocked(invoke).mockResolvedValueOnce(updated);
+    await store.updateQuest("q1", { description: updated.description });
+    expect(invoke).toHaveBeenCalledWith("quest_update", { id: "q1", input: { description: "- [ ] key fob" } });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(store.quests[0]).toBe(original);
+    jest.mocked(invoke).mockResolvedValueOnce([updated]).mockResolvedValueOnce(null);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    expect(store.quests[0].description).toBe("- [ ] key fob");
+    expectAffectedRead("q1");
+  });
+
+  it("sends the description, day scope, and occurrence key without a separate checklist command", async () => {
+    const store = useQuestStore();
+    const input = { description: "- [ ] over-ear headphones\n- [ ] key fob", scope: EditScope.Day, period_key: "2026-01-02" };
+    jest.mocked(invoke).mockResolvedValueOnce(baseQuest({ description: input.description }));
+    await store.updateQuest("q1", input);
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_update", { id: "q1", input }]]);
+  });
+
+  it("completes open days without a full read and shows closed days plus the next open day after one event", async () => {
+    const store = useQuestStore();
+    const daily = baseQuest({ repeat_rule: '{"preset":"daily"}', due: "2026-01-01" });
+    const other = baseQuest({ id: "q2" });
+    store.quests = [daily, other];
+    const first = { ...daily, status: QuestStatus.Completed, completed_at: "2026-01-02T10:00:00Z" };
+    const second = { ...first, due: "2026-01-02" };
+    const next = { ...daily, due: "2026-01-03" };
+    jest.mocked(invoke).mockResolvedValueOnce(next);
+    expect(await store.completeOpenDays("q1")).toEqual(next);
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_complete_open_days", { id: "q1" }]]);
+    expect(store.quests).toEqual([daily, other]);
+    jest.mocked(invoke).mockResolvedValueOnce([first, second, next]).mockResolvedValueOnce(next);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    expectAffectedRead("q1");
+    expect(store.quests.map(questRowKey)).toEqual(["q2", "q1:2026-01-01", "q1:2026-01-02", "q1:2026-01-03"]);
+    expect(store.historyQuests.map(questRowKey)).toEqual(["q1:2026-01-01", "q1:2026-01-02"]);
+    expect(store.activeQuests.filter((quest) => quest.id === "q1")).toEqual([next]);
+    expect(store.quests[0]).toBe(other);
+    expect(store.activeQuest).toEqual(next);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns field versions without reading or changing committed rows", async () => {
     const store = useQuestStore();
     store.quests = [baseQuest()];
-
-    let resolveInvoke!: (quest: Quest) => void;
-    (invoke as unknown as jest.Mock).mockReturnValueOnce(
-      new Promise<Quest>((resolve) => {
-        resolveInvoke = resolve;
-      }),
-    );
-
-    const pending = store.toggleChecklistItem("q1", "a1", true);
-
-    // Optimistic update happens synchronously, before the mocked invoke resolves.
-    expect(store.quests[0].description).toContain("[x] headphones");
-
-    resolveInvoke(
-      baseQuest({
-        description: "- [x] headphones <!--k=a1-->\n- [ ] key fob <!--k=a2-->",
-        updated_at: "2026-01-01T00:05:00Z",
-      }),
-    );
-    await pending;
-
-    expect(store.quests[0].updated_at).toBe("2026-01-01T00:05:00Z");
-    expect(invoke).toHaveBeenCalledWith("toggle_checklist_item", {
-      questId: "q1",
-      itemId: "a1",
-      checked: true,
-    });
+    const before = store.quests;
+    const versions = Array.from({ length: 10 }, (_, index) => baseQuest({ description: `- [ ] lunch ${index}` }));
+    jest.mocked(invoke).mockResolvedValueOnce(versions);
+    expect(await store.listQuestHistory("q1", "description")).toEqual(versions);
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_list_history", { id: "q1", field: "description" }]]);
+    expect(store.quests).toBe(before);
   });
 
-  it("restores the previous checklist state when an optimistic toggle is rejected", async () => {
+  it("removes every displayed occurrence when an affected read has no rows", async () => {
     const store = useQuestStore();
-    store.quests = [baseQuest()];
-    const staleItemError = new Error("checklist item not found");
-
-    let rejectInvoke!: (error: Error) => void;
-    (invoke as unknown as jest.Mock).mockReturnValueOnce(
-      new Promise<Quest>((_, reject) => {
-        rejectInvoke = reject;
-      }),
-    );
-
-    const pending = store.toggleChecklistItem("q1", "a1", true);
-    expect(store.quests[0].description).toContain("[x] headphones");
-
-    rejectInvoke(staleItemError);
-    await expect(pending).rejects.toThrow("checklist item not found");
-
-    expect(store.quests[0].description).toBe(
-      "- [ ] headphones <!--k=a1-->\n- [ ] key fob <!--k=a2-->",
-    );
-    expect(store.quests[0].updated_at).toBe("2026-01-01T00:00:00Z");
+    const other = baseQuest({ id: "q2" });
+    store.quests = [baseQuest(), baseQuest({ due: "2026-01-02" }), other];
+    const before = store.quests;
+    jest.mocked(invoke).mockResolvedValueOnce([]).mockResolvedValueOnce(other);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    expectAffectedRead("q1");
+    expect(store.quests).not.toBe(before);
+    expect(store.quests).toEqual([other]);
+    expect(store.quests[0]).toBe(other);
+    expect(store.activeQuest).toEqual(other);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
-  it("addChecklistItem invokes add_checklist_item and applies the returned quest", async () => {
+  it.each([FiniEventType.QuestDeleted, FiniEventType.QuestPurged])("removes rows for %s without a full list read", async (type) => {
     const store = useQuestStore();
-    store.quests = [baseQuest()];
-    const updated = baseQuest({
-      description:
-        "- [ ] headphones <!--k=a1-->\n- [ ] key fob <!--k=a2-->\n- [ ] lunch <!--k=a3-->",
-    });
-    (invoke as unknown as jest.Mock).mockResolvedValueOnce(updated);
-
-    const result = await store.addChecklistItem("q1", "lunch");
-
-    expect(invoke).toHaveBeenCalledWith("add_checklist_item", { questId: "q1", text: "lunch" });
-    expect(result).toEqual(updated);
-    expect(store.quests[0]).toEqual(updated);
+    const other = baseQuest({ id: "q2" });
+    store.quests = [baseQuest(), other];
+    jest.mocked(invoke).mockResolvedValueOnce(other);
+    await publish({ type, questId: "q1" });
+    expect(store.quests).toEqual([other]);
+    expect(store.quests[0]).toBe(other);
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_find_focus"]]);
+    expect(store.activeQuest).toEqual(other);
   });
 
-  it("removeChecklistItem invokes remove_checklist_item with questId/itemId", async () => {
+  it.each([FiniEventType.QuestCreated, FiniEventType.QuestRestored])("reads the affected quest for %s and retains other row identities", async (type) => {
     const store = useQuestStore();
-    (invoke as unknown as jest.Mock).mockResolvedValueOnce(baseQuest({ description: "" }));
-
-    await store.removeChecklistItem("q1", "a1");
-
-    expect(invoke).toHaveBeenCalledWith("remove_checklist_item", { questId: "q1", itemId: "a1" });
+    const other = baseQuest({ id: "q2" });
+    const current = baseQuest({ description: "- [ ] restored text", deleted_at: null });
+    store.quests = [other];
+    const before = store.quests;
+    jest.mocked(invoke).mockResolvedValueOnce([current]).mockResolvedValueOnce(other);
+    await publish({ type, questId: "q1" });
+    expectAffectedRead("q1");
+    expect(store.quests).not.toBe(before);
+    expect(store.quests).toEqual([other, current]);
+    expect(store.quests[0]).toBe(other);
+    expect(store.quests[1]).toBe(current);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
-  it("checklist edits pass the edit scope through to the backend command", async () => {
+  it("keeps the screen filter and order on an affected-quest read", async () => {
     const store = useQuestStore();
-    (invoke as unknown as jest.Mock).mockResolvedValueOnce(baseQuest());
-
-    await store.editChecklistItemText("q1", "a1", "over-ear headphones", EditScope.Day);
-
-    expect(invoke).toHaveBeenCalledWith("edit_checklist_item", {
-      questId: "q1",
-      itemId: "a1",
-      text: "over-ear headphones",
-      scope: EditScope.Day,
-    });
-  });
-
-  it("completeThroughToday invokes complete_quest_through_today and refreshes", async () => {
-    const store = useQuestStore();
-    (invoke as unknown as jest.Mock)
-      .mockResolvedValueOnce(baseQuest({ repeat_rule: '{"preset":"daily"}', due: "2026-01-02" }))
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce(null);
-
-    await store.completeThroughToday("q1");
-
-    expect(invoke).toHaveBeenNthCalledWith(1, "complete_quest_through_today", { id: "q1" });
-    expect(invoke).toHaveBeenNthCalledWith(2, "get_quests");
-  });
-
-  it("fetchChecklistActivity returns the activity list from the backend", async () => {
-    const store = useQuestStore();
-    const activity = [
-      {
-        id: "act-1",
-        quest_id: "q1",
-        kind: "added",
-        detail: 'Added "lunch"',
-        created_at: "2026-01-01T00:00:00Z",
-        origin_device_id: "dev-a",
-      },
-    ];
-    (invoke as unknown as jest.Mock).mockResolvedValueOnce(activity);
-
-    const result = await store.fetchChecklistActivity("q1");
-
-    expect(invoke).toHaveBeenCalledWith("get_checklist_activity", { questId: "q1" });
-    expect(result).toEqual(activity);
+    const screenInput = { filter: { deleted: Deleted.Exclude, space_ids: ["space-2"], status: QuestStatus.Completed }, order_by: QuestOrder.Rank, page: null };
+    const other = baseQuest({ id: "q2", space_id: "space-2", status: QuestStatus.Completed });
+    jest.mocked(invoke).mockResolvedValueOnce([other]).mockResolvedValueOnce(null);
+    await store.listQuests(screenInput);
+    expect(invoke).toHaveBeenNthCalledWith(1, "quest_list", { input: screenInput });
+    jest.mocked(invoke).mockClear();
+    const current = baseQuest({ space_id: "space-2", status: QuestStatus.Completed });
+    jest.mocked(invoke).mockResolvedValueOnce([current]).mockResolvedValueOnce(null);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "q1" });
+    expect(jest.mocked(invoke).mock.calls).toEqual([
+      ["quest_list", { input: { ...screenInput, filter: { ...screenInput.filter, quest_ids: ["q1"] } } }],
+      ["quest_find_focus"],
+    ]);
+    expect(store.quests).toEqual([other, current]);
+    expect(store.quests[0]).toBe(other);
   });
 });
 
 describe("quest store order", () => {
-  beforeEach(() => {
-    setActivePinia(createPinia());
-    (invoke as unknown as jest.Mock).mockReset();
-  });
-
   function orderQuest(id: string, overrides: Partial<Quest> = {}): Quest {
     return baseQuest({ id, title: id, description: null, is_checklist: false, ...overrides });
   }
-
   function activeIds(store: ReturnType<typeof useQuestStore>): string[] {
     return store.activeQuests.map((quest) => quest.id);
   }
 
-  it("orders overdue first, then by rank key as bytes, not by the due date", () => {
+  it("orders overdue first, then rank keys as bytes, not by due date", () => {
     const store = useQuestStore();
-    store.quests = [
-      orderQuest("upper", { order_rank: "a0V" }),
-      orderQuest("dated", { order_rank: "a1", due: "2999-01-01" }),
-      orderQuest("lower", { order_rank: "Zz" }),
-      orderQuest("late", { order_rank: "b00", due: "2000-01-01" }),
-      orderQuest("done", { order_rank: "A0", status: "completed" }),
-    ];
-
-    // "Zz" < "a0V" < "a1" in byte order; a locale order would put "a0V" first.
+    store.quests = [orderQuest("upper", { order_rank: "a0V" }), orderQuest("dated", { order_rank: "a1", due: "2999-01-01" }),
+      orderQuest("lower", { order_rank: "Zz" }), orderQuest("late", { order_rank: "b00", due: "2000-01-01" }),
+      orderQuest("done", { order_rank: "A0", status: QuestStatus.Completed })];
     expect(activeIds(store)).toEqual(["late", "lower", "upper", "dated"]);
   });
 
-  it("breaks a tie of rank keys by Priority, then the oldest, then the id", () => {
+  it("breaks rank ties by Priority, then the oldest moment, then id", () => {
     const store = useQuestStore();
-    store.quests = [
-      orderQuest("b-new", { created_at: "2026-02-01T00:00:00Z" }),
-      orderQuest("a-new", { created_at: "2026-02-01T00:00:00Z" }),
-      orderQuest("old", { created_at: "2026-01-01T00:00:00Z" }),
-      orderQuest("urgent", { priority: "high", created_at: "2026-03-01T00:00:00Z" }),
-      orderQuest("unreadable", { created_at: "not a time" }),
-    ];
-
+    store.quests = [orderQuest("b-new", { created_at: "2026-02-01T00:00:00Z" }), orderQuest("a-new", { created_at: "2026-02-01T00:00:00Z" }),
+      orderQuest("old", { created_at: "2026-01-01T00:00:00Z" }), orderQuest("urgent", { priority: "high", created_at: "2026-03-01T00:00:00Z" }),
+      orderQuest("unreadable", { created_at: "not a time" })];
     expect(activeIds(store)).toEqual(["urgent", "old", "a-new", "b-new", "unreadable"]);
   });
 
-  it("moveQuest shows the move at once and applies the quests that the backend wrote", async () => {
+  it("shows a pending move but commits returned ranks only after the event read", async () => {
     const store = useQuestStore();
-    store.quests = [
-      orderQuest("a", { order_rank: "a0" }),
-      orderQuest("b", { order_rank: "a1" }),
-      orderQuest("c", { order_rank: "a2" }),
-    ];
-    let resolveInvoke!: (quests: Quest[]) => void;
-    (invoke as unknown as jest.Mock).mockReturnValueOnce(
-      new Promise<Quest[]>((resolve) => {
-        resolveInvoke = resolve;
-      }),
-    );
-
+    const a = orderQuest("a", { order_rank: "a0" });
+    const b = orderQuest("b", { order_rank: "a1" });
+    const c = orderQuest("c", { order_rank: "a2" });
+    store.quests = [a, b, c];
+    const before = store.quests;
+    let resolveWrite!: (quests: Quest[]) => void;
+    jest.mocked(invoke).mockReturnValueOnce(new Promise<Quest[]>((resolve) => { resolveWrite = resolve; }));
     const pending = store.moveQuest("c", { before: "a" });
     expect(activeIds(store)).toEqual(["c", "a", "b"]);
-
-    resolveInvoke([orderQuest("c", { order_rank: "Zz" })]);
-    await pending;
-
-    expect(invoke).toHaveBeenCalledWith("move_quest", { id: "c", placement: { before: "a" } });
-    expect(store.quests.find((quest) => quest.id === "c")?.order_rank).toBe("Zz");
+    expect(store.quests).toBe(before);
+    const written = orderQuest("c", { order_rank: "Zz" });
+    resolveWrite([written]);
+    expect(await pending).toEqual([written]);
+    expect(store.quests).toBe(before);
+    expect(store.quests[2].order_rank).toBe("a2");
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_move", { id: "c", placement: { before: "a" } }]]);
+    jest.mocked(invoke).mockResolvedValueOnce([written]).mockResolvedValueOnce(null);
+    await publish({ type: FiniEventType.QuestUpdated, questId: "c" });
+    expectAffectedRead("c");
+    expect(store.quests.find((quest) => quest.id === "c")).toBe(written);
+    expect(store.quests.find((quest) => quest.id === "a")).toBe(a);
+    expect(store.quests.find((quest) => quest.id === "b")).toBe(b);
     expect(activeIds(store)).toEqual(["c", "a", "b"]);
+    expect(invoke).toHaveBeenCalledTimes(3);
   });
 
-  it("moveQuest goes back to the old order when the backend rejects the move", async () => {
+  it("clears a rejected pending move without changing committed rows", async () => {
     const store = useQuestStore();
     store.quests = [orderQuest("a", { order_rank: "a0" }), orderQuest("b", { order_rank: "a1" })];
-    (invoke as unknown as jest.Mock).mockRejectedValueOnce(new Error("quest b not found"));
-
+    const before = store.quests;
+    jest.mocked(invoke).mockRejectedValueOnce(new Error("quest b not found"));
     await expect(store.moveQuest("a", { after: "b" })).rejects.toThrow("quest b not found");
-
     expect(activeIds(store)).toEqual(["a", "b"]);
+    expect(store.quests).toBe(before);
+    expect(jest.mocked(invoke).mock.calls).toEqual([["quest_move", { id: "a", placement: { after: "b" } }]]);
   });
 });

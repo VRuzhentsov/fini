@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use diesel::prelude::*;
 #[cfg(feature = "devtools")]
@@ -13,6 +13,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::models::{InsertNotificationSnooze, NotificationSnooze, Quest, Reminder, Space};
 use crate::schema::notification_snoozes;
 use crate::services::db::{utc_now, DbPool};
+use crate::services::reminder::ReminderService;
 
 #[cfg(not(target_os = "linux"))]
 const CHANNEL_ID: &str = "fini.reminders";
@@ -28,12 +29,30 @@ pub const FOREGROUND_FIRE_EVENT: &str = "notification://foreground-fire";
 // Tauri event emitted when the user taps a reminder notification.
 pub const TAP_EVENT: &str = "notification://tap";
 
-/// In-process timer handles keyed by reminder ID (desktop only).
-pub struct SchedulerState(pub Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>);
+/// Each reminder timer keeps its quest id, even after a CLI removes its row.
+pub struct SchedulerState(
+    pub Mutex<HashMap<String, (String, Option<tauri::async_runtime::JoinHandle<()>>)>>,
+);
 
 impl SchedulerState {
     pub fn new() -> Self {
         Self(Mutex::new(HashMap::new()))
+    }
+
+    fn schedule(
+        &self,
+        reminder_id: String,
+        quest_id: String,
+        handle: Option<tauri::async_runtime::JoinHandle<()>>,
+    ) {
+        let previous = self
+            .0
+            .lock()
+            .unwrap()
+            .insert(reminder_id, (quest_id, handle));
+        if let Some((_, Some(previous))) = previous {
+            previous.abort();
+        }
     }
 }
 
@@ -86,16 +105,15 @@ pub fn e2e_clear_notification_events(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Directly dispatch a notification action without going through the OS notification layer.
-/// Only available in devtools builds to simulate user action button clicks.
+/// Receive a notification action directly in a devtools build.
 #[cfg(feature = "devtools")]
 #[tauri::command]
-pub fn e2e_dispatch_notification_action(
+pub fn e2e_receive_notification_action(
     app: AppHandle,
     reminder_id: String,
     action_id: String,
 ) -> Result<(), String> {
-    dispatch_action(&app, &action_id, &reminder_id);
+    receive_action(&app, &action_id, &reminder_id);
     Ok(())
 }
 
@@ -190,6 +208,9 @@ pub fn schedule_reminder(
                         scheduled_notification_id: Some(notif_id.to_string()),
                     },
                 );
+                if let Some(state) = app.try_state::<SchedulerState>() {
+                    state.schedule(reminder.id.clone(), quest.id.clone(), None);
+                }
                 Some(notif_id.to_string())
             }
             Err(e) => {
@@ -202,37 +223,42 @@ pub fn schedule_reminder(
     {
         let due_utc = reminder.moment(quest)?;
         let now = chrono::Utc::now();
-        let delay_ms = (due_utc - now).num_milliseconds();
-        if delay_ms <= 0 {
+        let wait_ms = (due_utc - now).num_milliseconds();
+        if wait_ms <= 0 {
             return None;
         }
 
+        #[cfg(feature = "devtools")]
         let body = format!("{} · {}", quest.title, space.name);
+        #[cfg(not(feature = "devtools"))]
+        let _ = space;
         let app_clone = app.clone();
         let reminder_id = reminder.id.clone();
         let reminder_id_key = reminder_id.clone();
-        let quest_id = quest.id.clone();
-        #[cfg_attr(
-            not(feature = "devtools"),
-            allow(
-                clippy::redundant_clone,
-                reason = "the devtools build records `body` below"
-            )
-        )]
-        let body_for_timer = body.clone();
+        let expected = reminder.clone();
+        let target = quest.clone();
 
         let handle = tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-            show_now(&app_clone, &reminder_id, &quest_id, &body_for_timer);
-            // A repeating quest's next open day gets its reminder now (ADR-0012 D9).
-            if let Some(db) = app_clone.try_state::<crate::services::db::DbPool>() {
-                let _ = crate::services::reminder::ReminderService::new(&mut db.connection())
-                    .keep_in_step(&app_clone, &quest_id);
-            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms as u64)).await;
+            tokio::task::block_in_place(|| {
+                if let Some(service) = app_clone.try_state::<Arc<ReminderService>>() {
+                    if let Ok(Some((quest, space))) =
+                        service.notification_target(&app_clone, &expected, &target)
+                    {
+                        let body = format!("{} · {}", quest.title, space.name);
+                        show_now(&app_clone, &reminder_id, &quest.id, &body);
+                        if let Err(error) = service.schedule_next_reminder(&app_clone, &expected) {
+                            log::warn!("[notification] could not schedule next reminder: {error}");
+                        }
+                    }
+                }
+            });
         });
 
         if let Some(state) = app.try_state::<SchedulerState>() {
-            state.0.lock().unwrap().insert(reminder_id_key, handle);
+            state.schedule(reminder_id_key, quest.id.clone(), Some(handle));
+        } else {
+            handle.abort();
         }
 
         #[cfg(feature = "devtools")]
@@ -253,10 +279,22 @@ pub fn schedule_reminder(
     }
 }
 
-/// Fire an immediate notification (used by reconciler for past-due reminders on all platforms).
-/// Always shows as an OS notification — bypasses foreground suppression because these reminders
-/// fired while the app was closed and the user has not yet seen them.
-pub fn fire_immediate(app: &AppHandle, reminder: &Reminder, quest: &Quest, space: &Space) {
+/// Show a past-due reminder as an OS notification, also when the app has focus.
+pub fn show_reminder(app: &AppHandle, reminder: &Reminder, quest: &Quest, scheduled_space: &Space) {
+    #[cfg(not(mobile))]
+    let (quest, space) = {
+        let Some(service) = app.try_state::<Arc<ReminderService>>() else {
+            return;
+        };
+        let Ok(Some(context)) = service.notification_target(app, reminder, quest) else {
+            return;
+        };
+        context
+    };
+    #[cfg(not(mobile))]
+    let _ = scheduled_space;
+    #[cfg(mobile)]
+    let space = scheduled_space;
     let body = format!("{} · {}", quest.title, space.name);
     #[cfg(target_os = "linux")]
     show_linux(app, &reminder.id, &quest.id, &body);
@@ -368,7 +406,7 @@ fn show_linux(app: &AppHandle, reminder_id: &str, quest_id: &str, body: &str) {
                         },
                     );
 
-                    dispatch_action(&app_clone, action, &reminder_id_owned);
+                    receive_action(&app_clone, action, &reminder_id_owned);
                 });
             }
             Err(e) => {
@@ -423,15 +461,14 @@ fn show_plugin(app: &AppHandle, reminder_id: &str, quest_id: &str, body: &str) {
     let _ = quest_id;
 }
 
-/// Dispatch a notification action received from either Linux notify-rust or mobile plugin.
-/// action_id: "complete", "snooze_30m", "snooze_1d", "tap"
-pub fn dispatch_action(app: &AppHandle, action_id: &str, reminder_id: &str) {
+/// Receive an action from Linux notify-rust or the notification plugin.
+pub fn receive_action(app: &AppHandle, action_id: &str, reminder_id: &str) {
     match action_id {
         ACTION_COMPLETE => {
             // Find the quest for this reminder so we can complete it.
             let quest_id = reminder_quest_id(app, reminder_id);
             if let Some(qid) = quest_id {
-                crate::commands::quest_commands::complete_quest_for_notification(app, &qid);
+                crate::commands::quest_commands::complete_quest(app, &qid);
             }
         }
         ACTION_SNOOZE_30M => snooze(app, reminder_id, 30),
@@ -445,37 +482,32 @@ pub fn dispatch_action(app: &AppHandle, action_id: &str, reminder_id: &str) {
     }
 }
 
-/// Look up the quest_id for a reminder from the DB.
+/// Read a reminder through its current live quest.
 fn reminder_quest_id(app: &AppHandle, reminder_id: &str) -> Option<String> {
-    use crate::schema::reminders;
-    let db = app.try_state::<DbPool>()?;
-    let mut conn = db.connection();
-    reminders::table
-        .find(reminder_id)
-        .select(reminders::quest_id)
-        .first::<String>(&mut *conn)
-        .optional()
-        .ok()
-        .flatten()
+    let service = app.try_state::<Arc<ReminderService>>()?;
+    let (_, quest, _) = service.notification_context(app, reminder_id).ok()??;
+    Some(quest.id)
 }
 
-/// Snooze a reminder: write a `notification_snoozes` row and arm a new in-process timer.
-/// No new reminder row, no FocusHistory event, no SpaceSync (per wiki: snooze is notification-level).
+/// Write a device snooze and schedule its timer. Do not change the reminder row.
 pub fn snooze(app: &AppHandle, reminder_id: &str, minutes: i64) {
-    use diesel::prelude::*;
-
+    let Some(service) = app.try_state::<Arc<ReminderService>>() else {
+        return;
+    };
+    let Ok(Some((reminder, quest, _))) = service.notification_context(app, reminder_id) else {
+        return;
+    };
+    let Some(db) = app.try_state::<DbPool>() else {
+        return;
+    };
     let fire_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-    let fire_at_str = fire_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let now_str = utc_now();
-
-    // Persist snooze so it survives app restart.
-    if let Some(db) = app.try_state::<DbPool>() {
+    let row = InsertNotificationSnooze {
+        reminder_id: reminder_id.to_string(),
+        fire_at_utc: fire_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: utc_now(),
+    };
+    {
         let mut conn = db.connection();
-        let row = InsertNotificationSnooze {
-            reminder_id: reminder_id.to_string(),
-            fire_at_utc: fire_at_str,
-            created_at: now_str,
-        };
         if let Err(e) = diesel::insert_into(notification_snoozes::table)
             .values(&row)
             .on_conflict(notification_snoozes::reminder_id)
@@ -486,129 +518,126 @@ pub fn snooze(app: &AppHandle, reminder_id: &str, minutes: i64) {
             ))
             .execute(&mut *conn)
         {
-            eprintln!("[notification] snooze: persist failed for {reminder_id}: {e}");
+            log::warn!("[notification] could not write snooze {reminder_id}: {e}");
+            return;
         }
     }
-
-    // Cancel the existing in-process timer if any.
-    cancel_in_process(app, reminder_id);
-
-    // Arm a new in-process timer for the snoozed fire time.
-    let delay_ms = (fire_at - chrono::Utc::now()).num_milliseconds().max(0) as u64;
-    let app_clone = app.clone();
-    let rid = reminder_id.to_string();
-
-    let handle = tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        // Load quest context for the body.
-        if let Some(body) = snooze_body(&app_clone, &rid) {
-            let quest_id = reminder_quest_id(&app_clone, &rid).unwrap_or_default();
-            // Remove the snooze row before firing so the reconciler doesn't double-fire.
-            remove_snooze(&app_clone, &rid);
-            show_now(&app_clone, &rid, &quest_id, &body);
-        }
-    });
-
-    if let Some(state) = app.try_state::<SchedulerState>() {
-        state
-            .0
-            .lock()
-            .unwrap()
-            .insert(reminder_id.to_string(), handle);
-    }
+    schedule_snooze(app, reminder, quest, row.fire_at_utc);
 }
 
-fn snooze_body(app: &AppHandle, reminder_id: &str) -> Option<String> {
-    use crate::schema::{quests, reminders, spaces};
-    let db = app.try_state::<DbPool>()?;
-    let mut conn = db.connection();
-    let quest_id: String = reminders::table
-        .find(reminder_id)
-        .select(reminders::quest_id)
-        .first(&mut *conn)
-        .ok()?;
-    let (title, space_id): (String, String) = quests::table
-        .find(&quest_id)
-        .select((quests::title, quests::space_id))
-        .first(&mut *conn)
-        .ok()?;
-    let space_name: String = spaces::table
-        .find(&space_id)
-        .select(spaces::name)
-        .first(&mut *conn)
-        .ok()?;
-    Some(format!("{title} · {space_name}"))
-}
-
-fn remove_snooze(app: &AppHandle, reminder_id: &str) {
-    use diesel::prelude::*;
+fn delete_snooze(app: &AppHandle, reminder_id: &str) {
     if let Some(db) = app.try_state::<DbPool>() {
         let mut conn = db.connection();
         let _ = diesel::delete(notification_snoozes::table.find(reminder_id)).execute(&mut *conn);
     }
 }
 
-/// Re-arm in-process timers for snoozed reminders found in the DB. Called by the reconciler.
-pub fn rearm_snoozed_reminders(app: &AppHandle) {
-    use diesel::prelude::*;
-    let db = match app.try_state::<DbPool>() {
-        Some(s) => s,
-        None => return,
+fn schedule_snooze(app: &AppHandle, reminder: Reminder, quest: Quest, fire_at: String) {
+    let Ok(at) = fire_at.parse::<chrono::DateTime<chrono::Utc>>() else {
+        return;
     };
-    let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let mut conn = db.connection();
+    let wait_ms = (at - chrono::Utc::now()).num_milliseconds().max(0) as u64;
+    let reminder_id = reminder.id.clone();
+    let quest_id = quest.id.clone();
+    let app_clone = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        tokio::task::block_in_place(|| show_snooze(&app_clone, &reminder, &quest, &fire_at));
+    });
+    if let Some(state) = app.try_state::<SchedulerState>() {
+        state.schedule(reminder_id, quest_id, Some(handle));
+    } else {
+        handle.abort();
+    }
+}
 
-    let snoozed: Vec<NotificationSnooze> = match notification_snoozes::table
-        .select(NotificationSnooze::as_select())
-        .load(&mut *conn)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[notification] rearm: query failed: {e}");
+fn show_snooze(app: &AppHandle, reminder: &Reminder, target: &Quest, fire_at: &str) {
+    let Some(service) = app.try_state::<Arc<ReminderService>>() else {
+        return;
+    };
+    let context = match service.notification_target(app, reminder, target) {
+        Ok(context) => context,
+        Err(error) => {
+            log::warn!("[notification] could not read snooze target: {error}");
             return;
         }
     };
-
-    let past_due: Vec<&NotificationSnooze> = snoozed
-        .iter()
-        .filter(|s| s.fire_at_utc <= now_str)
-        .collect();
-    let future: Vec<&NotificationSnooze> =
-        snoozed.iter().filter(|s| s.fire_at_utc > now_str).collect();
-
-    // Fire past-due snoozed notifications immediately.
-    let ids_to_fire: Vec<String> = past_due.iter().map(|s| s.reminder_id.clone()).collect();
-    // Release lock before calling show_now.
-    drop(conn);
-
-    for reminder_id in &ids_to_fire {
-        remove_snooze(app, reminder_id);
-        if let Some(body) = snooze_body(app, reminder_id) {
-            let quest_id = reminder_quest_id(app, reminder_id).unwrap_or_default();
-            show_now(app, reminder_id, &quest_id, &body);
+    // Delete only this snooze. A replacement has a different fire moment.
+    let Some(db) = app.try_state::<DbPool>() else {
+        return;
+    };
+    let removed = {
+        let mut conn = db.connection();
+        diesel::delete(
+            notification_snoozes::table
+                .filter(notification_snoozes::reminder_id.eq(&reminder.id))
+                .filter(notification_snoozes::fire_at_utc.eq(fire_at)),
+        )
+        .execute(&mut *conn)
+    };
+    if let (Ok(1), Some((quest, space))) = (removed, context) {
+        let body = format!("{} · {}", quest.title, space.name);
+        show_now(app, &reminder.id, &quest.id, &body);
+        if let Some(service) = app.try_state::<Arc<ReminderService>>() {
+            if let Err(error) = service.schedule_next_reminder(app, reminder) {
+                log::warn!("[notification] could not schedule next reminder: {error}");
+            }
         }
     }
+}
 
-    // Re-arm in-process timers for future snoozes.
-    for s in future {
-        let fire_at = match s.fire_at_utc.parse::<chrono::DateTime<chrono::Utc>>() {
-            Ok(dt) => dt,
-            Err(_) => continue,
-        };
-        let delay_ms = (fire_at - chrono::Utc::now()).num_milliseconds().max(0) as u64;
-        let app_clone = app.clone();
-        let rid = s.reminder_id.clone();
-        let rid_key = rid.clone();
-        let handle = tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            if let Some(body) = snooze_body(&app_clone, &rid) {
-                let quest_id = reminder_quest_id(&app_clone, &rid).unwrap_or_default();
-                remove_snooze(&app_clone, &rid);
-                show_now(&app_clone, &rid, &quest_id, &body);
+/// Read current quest data before scheduling snoozes at startup or resume.
+pub fn schedule_snoozed_reminders(app: &AppHandle) {
+    let Some(db) = app.try_state::<DbPool>() else {
+        return;
+    };
+    let Some(service) = app.try_state::<Arc<ReminderService>>() else {
+        return;
+    };
+    let snoozed = {
+        let mut conn = db.connection();
+        notification_snoozes::table
+            .select(NotificationSnooze::as_select())
+            .load::<NotificationSnooze>(&mut *conn)
+    };
+    let snoozed = match snoozed {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("[notification] could not read snoozes: {error}");
+            return;
+        }
+    };
+    for row in snoozed {
+        cancel_timer(app, &row.reminder_id);
+        let (reminder, quest, _) = match service.notification_context(app, &row.reminder_id) {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                delete_snooze(app, &row.reminder_id);
+                continue;
             }
-        });
-        if let Some(state) = app.try_state::<SchedulerState>() {
-            state.0.lock().unwrap().insert(rid_key, handle);
+            Err(error) => {
+                // A missing row is not a temporary data-source failure.
+                let exists = {
+                    let mut conn = db.connection();
+                    diesel::select(diesel::dsl::exists(
+                        crate::schema::reminders::table.find(&row.reminder_id),
+                    ))
+                    .get_result::<bool>(&mut *conn)
+                };
+                if matches!(exists, Ok(false)) {
+                    delete_snooze(app, &row.reminder_id);
+                } else {
+                    log::warn!("[notification] could not read snooze target: {error}");
+                }
+                continue;
+            }
+        };
+        match row.fire_at_utc.parse::<chrono::DateTime<chrono::Utc>>() {
+            Ok(at) if at <= chrono::Utc::now() => {
+                show_snooze(app, &reminder, &quest, &row.fire_at_utc);
+            }
+            Ok(_) => schedule_snooze(app, reminder, quest, row.fire_at_utc),
+            Err(_) => delete_snooze(app, &row.reminder_id),
         }
     }
 }
@@ -628,23 +657,53 @@ pub fn cancel_reminder(app: &AppHandle, scheduled_notification_id: &str) {
 }
 
 /// Abort the in-process timer for a reminder (desktop only).
-pub fn cancel_in_process(app: &AppHandle, reminder_id: &str) {
-    if let Some(state) = app.try_state::<SchedulerState>() {
-        if let Some(handle) = state.0.lock().unwrap().remove(reminder_id) {
-            handle.abort();
-        }
+pub fn cancel_timer(app: &AppHandle, reminder_id: &str) {
+    #[cfg(mobile)]
+    cancel_reminder(app, &notification_id_from_reminder(reminder_id).to_string());
+    let timer = app
+        .try_state::<SchedulerState>()
+        .and_then(|state| state.0.lock().unwrap().remove(reminder_id));
+    if let Some((_, Some(handle))) = timer {
+        handle.abort();
     }
 }
 
-/// Cancel the DB snooze record using a connection the caller already holds.
-/// Use this instead of `cancel_snooze` when the caller already holds a
-/// connection: one piece of work uses one connection (docs/db.md, rule 2).
-pub fn cancel_snooze_with_conn(
+/// Remove matching handles under the lock, then abort them outside it.
+pub fn cancel_quest_timers(app: &AppHandle, quest_id: &str) -> Vec<String> {
+    let Some(state) = app.try_state::<SchedulerState>() else {
+        return Vec::new();
+    };
+    let timers = {
+        let mut timers = state.0.lock().unwrap();
+        let ids: Vec<String> = timers
+            .iter()
+            .filter(|(_, (id, _))| id == quest_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| timers.remove(&id).map(|(_, handle)| (id, handle)))
+            .collect::<Vec<_>>()
+    };
+    timers
+        .into_iter()
+        .map(|(id, handle)| {
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+            #[cfg(mobile)]
+            cancel_reminder(app, &notification_id_from_reminder(&id).to_string());
+            id
+        })
+        .collect()
+}
+
+/// Cancel a snooze with the caller's connection, then abort its timer.
+pub fn cancel_snooze(
     conn: &mut diesel::sqlite::SqliteConnection,
     app: &AppHandle,
     reminder_id: &str,
 ) {
     use diesel::prelude::*;
     let _ = diesel::delete(notification_snoozes::table.find(reminder_id)).execute(conn);
-    cancel_in_process(app, reminder_id);
+    cancel_timer(app, reminder_id);
 }

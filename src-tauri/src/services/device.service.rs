@@ -14,19 +14,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use diesel::sqlite::SqliteConnection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{Device, Event, Identity};
-use crate::repositories::{ChannelRepository, DeviceRepository, Repository};
+use crate::repositories::{ChannelRepository, DeviceRepository};
 use crate::services::bluetooth_channel_service::BluetoothChannelService;
 use crate::services::channel_service::{
     recv_frame, send_frame, ChannelKind, ChannelProblem, ChannelService, DataLink,
     DiscoveredDevice, PairAcceptPayload, PairCompletePayload, PairRequestPayload, PeerFrame,
     PeerLinkHandler,
 };
-use crate::services::db::{utc_now, DbPool};
+use crate::services::db::utc_now;
 use crate::services::event_bus_service::EventBus;
 use crate::services::network_channel_service::NetworkChannelService;
 
@@ -114,7 +113,8 @@ impl PairingState {
 
 pub struct DeviceService {
     identity: Identity,
-    pool: DbPool,
+    devices: Arc<DeviceRepository>,
+    channels: Arc<ChannelRepository>,
     bus: Arc<EventBus>,
     network: Arc<NetworkChannelService>,
     bluetooth: Arc<BluetoothChannelService>,
@@ -128,14 +128,16 @@ pub struct DeviceService {
 impl DeviceService {
     pub fn new(
         identity: Identity,
-        pool: DbPool,
+        devices: Arc<DeviceRepository>,
+        channels: Arc<ChannelRepository>,
         bus: Arc<EventBus>,
         network: Arc<NetworkChannelService>,
         bluetooth: Arc<BluetoothChannelService>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             identity,
-            pool,
+            devices,
+            channels,
             bus,
             network,
             bluetooth,
@@ -149,10 +151,6 @@ impl DeviceService {
         self.me
             .upgrade()
             .expect("the device service lives as long as its tasks")
-    }
-
-    fn with_conn<T>(&self, f: impl FnOnce(&mut SqliteConnection) -> T) -> T {
-        tokio::task::block_in_place(|| f(&mut self.pool.connection()))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, PairingState>, String> {
@@ -354,7 +352,7 @@ impl DeviceService {
         &self,
         fingerprint: [u8; crate::services::bluetooth_channel_service::FINGERPRINT_LEN],
     ) -> Result<crate::services::bluetooth_channel_service::AvailableDevice, String> {
-        let paired = self.with_conn(|conn| DeviceRepository::new(conn).ids());
+        let paired = self.devices.ids();
         if let Some(peer) = paired.into_iter().find(|peer| {
             crate::services::bluetooth_channel_service::fingerprint_of(peer) == fingerprint
         }) {
@@ -424,7 +422,7 @@ impl DeviceService {
         let _connect = scanner.acquire_connect().await;
         let mut link = self
             .bluetooth
-            .connect_session(
+            .connect(
                 peer,
                 &address,
                 crate::services::channel_service::iroh_link::PEER_ALPN,
@@ -1017,19 +1015,18 @@ impl DeviceService {
     // ---- Paired devices ----
 
     pub fn paired_devices(&self) -> Result<Vec<Device>, String> {
-        self.with_conn(|conn| DeviceRepository::new(conn).list())
+        self.devices.list()
     }
 
-    /// Saves a pair at the end of pairing. The key pinned is the one the
+    /// Updates a pair at the end of pairing. The key pinned is the one the
     /// peer proved during pairing `request_id`; a devtools build also takes
     /// one from the caller, so that an e2e run can make a pair the way a
     /// pairing would. The channel that the pairing ran on is set up and on
     /// (ADR-0007): a person who chose Bluetooth does not find Network set up
     /// too.
     #[allow(clippy::too_many_arguments)]
-    pub fn save_paired_device(
+    pub fn update_paired_device(
         &self,
-        conn: &mut SqliteConnection,
         peer_device_id: &str,
         display_name: &str,
         bluetooth_address: Option<String>,
@@ -1045,19 +1042,17 @@ impl DeviceService {
         let endpoint_id = request_id
             .and_then(|request_id| self.pairing_key(&request_id, peer_device_id))
             .or(endpoint_id);
-        let device = DeviceRepository::new(conn).save(
-            peer_device_id,
-            display_name,
-            endpoint_id.as_deref(),
-        )?;
+        let device = self
+            .devices
+            .update(peer_device_id, display_name, endpoint_id.as_deref())?;
         let address = bluetooth_address
             .as_deref()
             .and_then(normalize_bluetooth_address);
         // ADR-0011 D2: the channel of the pairing is On, the other one Off.
         // Pairing again keeps the switch of the other one as it is.
-        let mut channels = ChannelRepository::new(conn);
+        let channels = &self.channels;
         if via_bluetooth {
-            channels.configure(
+            channels.update(
                 peer_device_id,
                 ChannelKind::Bluetooth,
                 true,
@@ -1067,28 +1062,28 @@ impl DeviceService {
                 .find(peer_device_id, ChannelKind::Network)
                 .is_none()
             {
-                channels.configure(peer_device_id, ChannelKind::Network, false, None)?;
+                channels.update(peer_device_id, ChannelKind::Network, false, None)?;
             }
         } else {
-            channels.configure(peer_device_id, ChannelKind::Network, true, None)?;
+            channels.update(peer_device_id, ChannelKind::Network, true, None)?;
             // A Network pairing that carries an address is no proof that
             // Bluetooth works between the two: the address is kept only.
             if channels
                 .find(peer_device_id, ChannelKind::Bluetooth)
                 .is_none()
             {
-                channels.configure(
+                channels.update(
                     peer_device_id,
                     ChannelKind::Bluetooth,
                     false,
                     address.as_deref(),
                 )?;
             } else if let Some(address) = address.as_deref() {
-                channels.note_address(peer_device_id, ChannelKind::Bluetooth, address);
+                channels.record_address(peer_device_id, ChannelKind::Bluetooth, address);
             }
         }
         self.bus.publish(Event::PairedDevicesChanged);
-        self.refresh_network_lookup(conn);
+        self.set_network_lookup();
         self.bus.publish(Event::ChannelsChanged {
             peer_device_id: peer_device_id.to_string(),
         });
@@ -1097,9 +1092,9 @@ impl DeviceService {
 
     /// Removes the pair. Its sessions end (SpaceSync hears the change), and
     /// its BLE links close.
-    pub fn unpair(&self, conn: &mut SqliteConnection, peer_device_id: &str) -> Result<(), String> {
-        let peer_key = DeviceRepository::new(conn).pinned_key(peer_device_id);
-        DeviceRepository::new(conn).remove(peer_device_id)?;
+    pub fn unpair(&self, peer_device_id: &str) -> Result<(), String> {
+        let peer_key = self.devices.pinned_key(peer_device_id);
+        self.devices.delete(peer_device_id)?;
         self.bus.publish(Event::PairedDevicesChanged);
         // Failed attempts with the old pair must not delay a new one.
         self.network.forget_failures(peer_device_id);
@@ -1116,27 +1111,23 @@ impl DeviceService {
             any(target_os = "linux", target_os = "android", target_os = "windows")
         )))]
         let _ = peer_key;
-        self.refresh_network_lookup(conn);
-        self.bluetooth.refresh_advertising(conn);
+        self.set_network_lookup();
+        self.bluetooth.set_advertising();
         Ok(())
     }
 
     /// Tells the Network channel whether some pair has Network on: with none,
     /// its mDNS lookup does not run (ADR-0011 D3).
-    fn refresh_network_lookup(&self, conn: &mut SqliteConnection) {
-        let on = !ChannelRepository::new(conn)
-            .peers_with_channel_enabled(ChannelKind::Network)
+    fn set_network_lookup(&self) {
+        let on = !self
+            .channels
+            .enabled_channel_peers(ChannelKind::Network)
             .is_empty();
         self.network.set_any_pair_on(on);
     }
 
-    pub fn update_last_seen(
-        &self,
-        conn: &mut SqliteConnection,
-        peer_device_id: &str,
-        last_seen_at: &str,
-    ) -> Result<(), String> {
-        DeviceRepository::new(conn).set_last_seen(peer_device_id, last_seen_at)
+    pub fn update_last_seen(&self, peer_device_id: &str, last_seen_at: &str) -> Result<(), String> {
+        self.devices.set_last_seen(peer_device_id, last_seen_at)
     }
 
     // ---- Channels of a pair ----
@@ -1146,22 +1137,19 @@ impl DeviceService {
     /// now (green).
     pub fn channel_statuses(
         &self,
-        conn: &mut SqliteConnection,
         peer_device_id: &str,
         has_session: impl Fn(ChannelKind) -> bool,
     ) -> Result<Vec<ChannelStatus>, String> {
-        if !DeviceRepository::new(conn).is_paired(peer_device_id) {
+        if !self.devices.is_paired(peer_device_id) {
             return Err("paired device not found".to_string());
         }
         // A pair-level problem: no channel of the pair can connect until it
         // is paired again.
-        let pair_key_missing = DeviceRepository::new(conn)
-            .pinned_key(peer_device_id)
-            .is_none();
+        let pair_key_missing = self.devices.pinned_key(peer_device_id).is_none();
         Ok([ChannelKind::Network, ChannelKind::Bluetooth]
             .into_iter()
             .map(|kind| {
-                let channel = ChannelRepository::new(conn).find(peer_device_id, kind);
+                let channel = self.channels.find(peer_device_id, kind);
                 // A pair from before ADR-0011 can have no row: that is Off.
                 let state = match &channel {
                     Some(channel) if channel.enabled => ChannelState::On,
@@ -1189,7 +1177,7 @@ impl DeviceService {
         kind: ChannelKind,
         enabled: bool,
     ) -> Result<(), String> {
-        if !self.with_conn(|conn| DeviceRepository::new(conn).is_paired(peer_device_id)) {
+        if !self.devices.is_paired(peer_device_id) {
             return Err("paired device not found".to_string());
         }
         if enabled && kind == ChannelKind::Bluetooth {
@@ -1216,19 +1204,15 @@ impl DeviceService {
         if enabled && !channel.usable() {
             return Err(format!("{kind:?} is unavailable on this device"));
         }
-        self.with_conn(|conn| {
-            ChannelRepository::new(conn).configure(peer_device_id, kind, enabled, None)
-        })?;
+        self.channels.update(peer_device_id, kind, enabled, None)?;
         // Off: SpaceSync ends the session with CLOSE_BYE, and
         // ble-gatt-iroh closes the BLE link once that close went out.
         // Closing the link here first dropped the close frame.
         if enabled {
             channel.forget_failures(peer_device_id);
         }
-        self.with_conn(|conn| {
-            self.refresh_network_lookup(conn);
-            self.bluetooth.refresh_advertising(conn);
-        });
+        self.set_network_lookup();
+        self.bluetooth.set_advertising();
         self.bus.publish(Event::ChannelsChanged {
             peer_device_id: peer_device_id.to_string(),
         });
@@ -1242,19 +1226,18 @@ impl DeviceService {
     /// choice (ADR-0007). Rejected for a channel that is not on.
     pub fn set_primary_channel(
         &self,
-        conn: &mut SqliteConnection,
         peer_device_id: &str,
         primary: Option<ChannelKind>,
     ) -> Result<(), String> {
-        if !DeviceRepository::new(conn).is_paired(peer_device_id) {
+        if !self.devices.is_paired(peer_device_id) {
             return Err("paired device not found".to_string());
         }
         if let Some(kind) = primary {
-            if !ChannelRepository::new(conn).is_enabled(peer_device_id, kind) {
+            if !self.channels.is_enabled(peer_device_id, kind) {
                 return Err("Switch the channel on first".to_string());
             }
         }
-        ChannelRepository::new(conn).set_primary(peer_device_id, primary)?;
+        self.channels.set_primary(peer_device_id, primary)?;
         self.bus.publish(Event::ChannelsChanged {
             peer_device_id: peer_device_id.to_string(),
         });
@@ -1631,54 +1614,45 @@ mod channel_status_tests {
 mod pair_tests {
     use super::*;
     use crate::models::Channel;
+    use crate::repositories::{DbDataSource, DieselDbDataSource};
     use crate::schema::paired_devices;
-    use crate::services::db::open_db_at_path;
+    use crate::services::db::{open_db_at_path, temp_db_path, DbPool};
     use diesel::prelude::*;
-    use std::path::PathBuf;
-    use uuid::Uuid;
+    use diesel::sqlite::SqliteConnection;
 
     struct Fixture {
         service: Arc<DeviceService>,
         conn: SqliteConnection,
-        db_path: PathBuf,
-        app_dir: PathBuf,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.db_path);
-            let _ = std::fs::remove_dir_all(&self.app_dir);
-        }
     }
 
     /// A service on a temporary database. The Network channel listens on a
     /// free port, so that the test does not meet a running app.
     fn fixture(label: &str) -> Fixture {
-        let db_path =
-            std::env::temp_dir().join(format!("fini-test-device-{label}-{}.db", Uuid::new_v4()));
-        let app_dir =
-            std::env::temp_dir().join(format!("fini-test-app-{label}-{}", Uuid::new_v4()));
+        let db_path = temp_db_path(label);
+        let app_dir = db_path.parent().expect("test data folder").to_path_buf();
         std::fs::create_dir_all(&app_dir).unwrap();
-        let mut conn = open_db_at_path(&db_path);
-        let identity = DeviceRepository::new(&mut conn)
-            .load_or_create_identity(&app_dir)
-            .unwrap();
-        let bus = Arc::new(EventBus::default());
+        let conn = open_db_at_path(&db_path);
         let pool = DbPool::open_for_test(&db_path);
-        let network = Arc::new(NetworkChannelService::on_port(
+        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool));
+        let devices = Arc::new(DeviceRepository::new(db.clone()));
+        let channels = Arc::new(ChannelRepository::new(db));
+        let identity = devices.update_identity(&app_dir).unwrap();
+        let bus = Arc::new(EventBus::default());
+        let network = Arc::new(NetworkChannelService::create(
             identity.clone(),
-            pool.clone(),
+            devices.clone(),
+            channels.clone(),
             bus.clone(),
             0,
         ));
-        let bluetooth = BluetoothChannelService::new(identity.clone(), pool.clone(), bus.clone());
-        let service = DeviceService::new(identity, pool, bus, network, bluetooth);
-        Fixture {
-            service,
-            conn,
-            db_path,
-            app_dir,
-        }
+        let bluetooth = BluetoothChannelService::new(
+            identity.clone(),
+            devices.clone(),
+            channels.clone(),
+            bus.clone(),
+        );
+        let service = DeviceService::new(identity, devices, channels, bus, network, bluetooth);
+        Fixture { service, conn }
     }
 
     /// The fixture with one paired device, `peer-a`.
@@ -1697,12 +1671,8 @@ mod pair_tests {
         fixture
     }
 
-    fn channel(
-        conn: &mut SqliteConnection,
-        peer_device_id: &str,
-        kind: ChannelKind,
-    ) -> Option<Channel> {
-        ChannelRepository::new(conn).find(peer_device_id, kind)
+    fn channel(fixture: &Fixture, peer_device_id: &str, kind: ChannelKind) -> Option<Channel> {
+        fixture.service.channels.find(peer_device_id, kind)
     }
 
     fn save(
@@ -1713,8 +1683,7 @@ mod pair_tests {
     ) {
         fixture
             .service
-            .save_paired_device(
-                &mut fixture.conn,
+            .update_paired_device(
                 peer_device_id,
                 "Peer",
                 address.map(str::to_string),
@@ -1801,12 +1770,12 @@ mod pair_tests {
         let mut fixture = fixture("bluetooth-pairing");
         save(&mut fixture, "peer-new", Some("aa:bb:cc:dd:ee:ff"), true);
 
-        let bluetooth = channel(&mut fixture.conn, "peer-new", ChannelKind::Bluetooth)
-            .expect("the Bluetooth channel");
+        let bluetooth =
+            channel(&fixture, "peer-new", ChannelKind::Bluetooth).expect("the Bluetooth channel");
         assert!(bluetooth.enabled);
         assert_eq!(bluetooth.address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert!(
-            !channel(&mut fixture.conn, "peer-new", ChannelKind::Network)
+            !channel(&fixture, "peer-new", ChannelKind::Network)
                 .expect("the Network channel")
                 .enabled
         );
@@ -1819,14 +1788,17 @@ mod pair_tests {
     fn pairing_again_over_the_network_switches_network_on_again() {
         let mut fixture = fixture("network-repair");
         save(&mut fixture, "peer-old", None, false);
-        ChannelRepository::new(&mut fixture.conn)
-            .configure("peer-old", ChannelKind::Network, false, None)
+        fixture
+            .service
+            .channels
+            .update("peer-old", ChannelKind::Network, false, None)
             .unwrap();
 
         save(&mut fixture, "peer-old", None, false);
-        assert!(
-            ChannelRepository::new(&mut fixture.conn).is_enabled("peer-old", ChannelKind::Network)
-        );
+        assert!(fixture
+            .service
+            .channels
+            .is_enabled("peer-old", ChannelKind::Network));
     }
 
     /// A Bluetooth address sent with a Network pairing is no proof that
@@ -1842,11 +1814,11 @@ mod pair_tests {
         );
 
         assert!(
-            channel(&mut fixture.conn, "peer-network", ChannelKind::Network)
+            channel(&fixture, "peer-network", ChannelKind::Network)
                 .expect("Network")
                 .enabled
         );
-        let bluetooth = channel(&mut fixture.conn, "peer-network", ChannelKind::Bluetooth);
+        let bluetooth = channel(&fixture, "peer-network", ChannelKind::Bluetooth);
         assert!(
             bluetooth.as_ref().is_none_or(|row| !row.enabled),
             "no Bluetooth channel is on: {bluetooth:?}"
@@ -1859,13 +1831,14 @@ mod pair_tests {
     #[test]
     fn a_bluetooth_pairing_switches_an_off_channel_on_again() {
         let mut fixture = paired_peer("bluetooth-repair");
-        ChannelRepository::new(&mut fixture.conn)
-            .configure("peer-a", ChannelKind::Bluetooth, false, None)
+        fixture
+            .service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, false, None)
             .unwrap();
 
         save(&mut fixture, "peer-a", Some("aa:bb:cc:dd:ee:ff"), true);
-        let row = channel(&mut fixture.conn, "peer-a", ChannelKind::Bluetooth)
-            .expect("the Bluetooth row");
+        let row = channel(&fixture, "peer-a", ChannelKind::Bluetooth).expect("the Bluetooth row");
         assert!(row.enabled);
         assert_eq!(row.address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
     }
@@ -1874,10 +1847,12 @@ mod pair_tests {
     /// an OS bond.
     #[tokio::test(flavor = "multi_thread")]
     async fn switching_a_channel_on_needs_neither_an_address_nor_a_bond() {
-        let mut fixture = paired_peer("switch-on");
+        let fixture = paired_peer("switch-on");
         // ADR-0008 D15: the channel exists (set up by an init), switched off.
-        ChannelRepository::new(&mut fixture.conn)
-            .configure("peer-a", ChannelKind::Bluetooth, false, None)
+        fixture
+            .service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, false, None)
             .unwrap();
         crate::services::bluetooth_channel_service::BluetoothAdapter::pin_reachable_on_this_thread(
         );
@@ -1887,18 +1862,21 @@ mod pair_tests {
             .set_channel_enabled("peer-a", ChannelKind::Bluetooth, true)
             .await
             .unwrap();
-        assert!(
-            ChannelRepository::new(&mut fixture.conn).is_enabled("peer-a", ChannelKind::Bluetooth)
-        );
+        assert!(fixture
+            .service
+            .channels
+            .is_enabled("peer-a", ChannelKind::Bluetooth));
     }
 
     /// Switching a channel off is not forgetting it (ADR-0007): what it
     /// learned is kept (ADR-0007).
     #[tokio::test(flavor = "multi_thread")]
     async fn switching_a_channel_off_keeps_what_it_learned() {
-        let mut fixture = paired_peer("switch-off");
-        ChannelRepository::new(&mut fixture.conn)
-            .configure(
+        let fixture = paired_peer("switch-off");
+        fixture
+            .service
+            .channels
+            .update(
                 "peer-a",
                 ChannelKind::Bluetooth,
                 true,
@@ -1911,23 +1889,24 @@ mod pair_tests {
             .set_channel_enabled("peer-a", ChannelKind::Bluetooth, false)
             .await
             .unwrap();
-        let row =
-            channel(&mut fixture.conn, "peer-a", ChannelKind::Bluetooth).expect("the row stays");
+        let row = channel(&fixture, "peer-a", ChannelKind::Bluetooth).expect("the row stays");
         assert!(!row.enabled);
         assert_eq!(row.address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn unpair_removes_the_pair_and_its_channels() {
-        let mut fixture = paired_peer("unpair");
-        ChannelRepository::new(&mut fixture.conn)
-            .configure("peer-a", ChannelKind::Bluetooth, true, None)
+        let fixture = paired_peer("unpair");
+        fixture
+            .service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, true, None)
             .unwrap();
 
-        fixture.service.unpair(&mut fixture.conn, "peer-a").unwrap();
-        assert!(!DeviceRepository::new(&mut fixture.conn).is_paired("peer-a"));
+        fixture.service.unpair("peer-a").unwrap();
+        assert!(!fixture.service.devices.is_paired("peer-a"));
         assert!(
-            channel(&mut fixture.conn, "peer-a", ChannelKind::Bluetooth).is_none(),
+            channel(&fixture, "peer-a", ChannelKind::Bluetooth).is_none(),
             "its channels go with it -- ON DELETE CASCADE"
         );
     }
@@ -1937,19 +1916,21 @@ mod pair_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unpair_then_pair_again_over_bluetooth_starts_clean() {
         let mut fixture = paired_peer("unpair-repair");
-        ChannelRepository::new(&mut fixture.conn)
-            .configure(
+        fixture
+            .service
+            .channels
+            .update(
                 "peer-a",
                 ChannelKind::Bluetooth,
                 true,
                 Some("AA:BB:CC:DD:EE:FF"),
             )
             .unwrap();
-        fixture.service.unpair(&mut fixture.conn, "peer-a").unwrap();
+        fixture.service.unpair("peer-a").unwrap();
 
         save(&mut fixture, "peer-a", Some("11:22:33:44:55:66"), true);
-        let row = channel(&mut fixture.conn, "peer-a", ChannelKind::Bluetooth)
-            .expect("the new Bluetooth row");
+        let row =
+            channel(&fixture, "peer-a", ChannelKind::Bluetooth).expect("the new Bluetooth row");
         assert!(row.enabled);
         assert_eq!(row.address.as_deref(), Some("11:22:33:44:55:66"));
     }
