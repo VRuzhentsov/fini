@@ -55,7 +55,7 @@ Locked `ble-gatt`, `ble-gatt-iroh` and Tauri plugin: **0.2.2**, revision `77676d
 
 `VRuzhentsov/ble-gatt` PR #38 is MERGED, head `94d3ef96cb892a9c8a49861dd726ed3c0ba804c1`, not an open publication target or the current lock revision.
 
-A scoped discovery-lifetime SDK extension and a follow-up PR were proposed. The approval question expired unanswered. The current request authorizes publishing this progress, **not** an assumed SDK implementation/new PR. Resolve that scope before starting it. Stay within existing ADR12 and meaningful owners; no duplicate controller, wire change, blanket peer close, sleep/retry workaround or relaxed native five-second/64 bounds. Never modify dependency/vendor caches.
+The user authorized SDK dependency fixes through a separate pull request on December5. This includes the necessary interface change and verified Fini integration. The standing process is in the Fini [dev skill](../../.agents/skills/dev/SKILL.md#work-on-ble-gatt). Treat required dependency work as the same authorized task. Follow the existing ADR12 architecture and meaningful owners; preserve wire format, other users and native bounds. Merge, release, destructive operations and device-security changes retain their separate approval rules. Never modify dependency/vendor caches.
 
 For Fini fixture semantics, ADR0014 and the current implementation plan supersede removed item IDs/activity/outbox/Ack/old SQL quest APIs.
 
@@ -85,7 +85,7 @@ Original-host evidence roots under `~/.cache/agents/`:
 Next agent:
 
 1. Verify branch/head and current runtime/data state; retain the failing regressions.
-2. Resolve SDK follow-up scope. Implement the smallest scoped ownership capability, or prove equivalent existing composition, with actual RED→GREEN and all preservation/cleanup/admission cases.
+2. Implement the smallest scoped SDK ownership capability, or prove equivalent existing composition, with actual RED→GREEN and all preservation/cleanup/admission cases. SDK dependency work through its own PR is authorized by the dev skill.
 3. Integrate the verified dependency update into Fini; rerun repeated hot unpair→re-pair without restarting, native Bluetooth sessions and bidirectional payload with source/binary provenance.
 4. Obtain normal packaged-build coverage and qualify native/Windows acceptance separately. Apart from the two intentional Scanner regressions, the previously failing library cases now pass.
 
