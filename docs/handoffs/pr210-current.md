@@ -2,9 +2,9 @@
 
 ## Start here
 
-Continue Fini PR #210 (`docs/sync-state-reconciliation`). This is a **work-in-progress handoff, not a successful hot re-pair fix**. The user requested that all progress be published for another agent before this session ends.
+Continue Fini PR #210 (`docs/sync-state-reconciliation`). This is a **work-in-progress handoff, not a successful hot re-pair fix**. The user resumed implementation on December 5. Use the named tracking branch; the earlier detached checkout is no longer the active branch state.
 
-The code checkpoint is `48146e915017cc39659250e1ee5481ad40215ad8`, following:
+The original code checkpoint was `48146e915017cc39659250e1ee5481ad40215ad8`, following:
 
 - `20d0924406cf25875670588ba880700df5d27cc5`: Focus checklist editor-only fix and frontend test migration.
 - `8a5f474c4e160e3a8ec62ce53bed11394e9bdd8b`: Rust test-fixture migration; production regions unchanged.
@@ -16,7 +16,8 @@ These commits were pushed to this PR using the existing authenticated GitHub CLI
 
 - Frontend: 186 tests / 23 suites pass; normal typecheck and Vite build pass; independent review PASS. The production change is only `ActiveQuestPanel.vue`: collapsed progress, no editable checkboxes outside the existing editor; scope behavior retained.
 - Rust fixture migration: Quest39 / SpaceSync8 / Channel5 = 52 affected cases pass; independent review PASS. Only existing test regions changed in the three files.
-- Full library run before adding the new Scanner tests: **124 passed / 13 failed**. Seven migration rollback fixtures and six pair startup fixtures remain unresolved. Shared temporary-directory collisions are a hypothesis for the latter, not established production causality.
+- Current full library: **139 executed, 137 passed / exactly two intended Scanner failures**, in two author runs and an independent parent rerun, with normal parallel execution and no ignored cases. All thirteen historical failures now pass. Independent source review PASS.
+- The thirteen historical failures were fixture defects: SQL-only rollback did not know custom migration32, and distinct database filenames shared the parent-derived document directory. Test-only historical setup now runs real ordered migrations through the required prior version; exact migration30 up/down assertions are retained. Pair and ordinary Bluetooth fixtures now use unique database parents. Production bytes, SQL migrations, locks, original assertions and Scanner regression code are unchanged. Affected DB/pair selection:26/26 passes; pair suite10/10 in four runs. No new cleanup or serialization.
 - New Scanner regressions: both actually execute and fail the intended pending-connect preservation assertion. They were repeated individually and in normal parallel execution; parent independently reran 0 pass / 2 fail. Both owners close successfully. Do not skip or weaken them to manufacture a green checkpoint.
 - Earlier qualified physical passes: fresh pairing in both directions; actual Bluetooth-only bidirectional payload and soft deletion; mapping stop/reapproval; paired Linux and test-phone restart/reconnect with new payload. **Those are evidence for earlier binaries, not this final source checkpoint.**
 - No normal full packaged Android Gradle-target PASS. Latest diagnostic packaging reused verified fresh native bytes with staged packaging. The frontend fix and final test commits were not integrated into the phone artifact. Windows remains unverified. Post-publication CI and a full review-feedback watch are not acceptance claims for this handoff.
@@ -60,12 +61,12 @@ For Fini fixture semantics, ADR0014 and the current implementation plan supersed
 
 ## Original-host state and safety
 
-The clean checkpoint checkout is `~/projects/fini/.worktrees/pr210-scanner-regression`. A separate `pr210-physical` worktree remains at base `ad56e44903a8ca232b830c55798471875c02cf4a` with temporary tracing, older test drafts and test-only identity/capability overlays.
+The active checkout is `~/projects/fini/.worktrees/pr210-scanner-regression`, named branch `docs/sync-state-reconciliation` tracking its origin branch. A separate `pr210-physical` worktree remains at base `ad56e44903a8ca232b830c55798471875c02cf4a` with temporary tracing, older test drafts and test-only identity/capability overlays.
 
 `pr210-physical-worktree-wip.patch` beside this document preserves that full local source delta. It is **diagnostic material against ad56**, not production configuration: do not blindly apply it to the newer checkpoint or deploy its identity changes to protected apps. Refined Scanner tests are already committed in the checkpoint.
 
 - Only test app identity: `com.fini.app.debug.e2e`. Preserve original release/debug apps and all user data/pairings. Last protected package APK/metadata comparisons matched.
-- Last data readbacks: authorized test pair unpaired; three task quests unchanged; unknown new user records must be preserved. Linux test runtime stopped. Android preparation-only HMR/test app retained. Recheck live processes and readbacks before acting; local session/device details are in the private handoff attachment.
+- Last task data readbacks: authorized pair unpaired; three task quests unchanged; preserve unknown new user records. At the December5 resumption, ADB enumerates no devices and old debug/HMR listeners are absent. Earlier retained process handles are historical, not live ownership claims. Recheck availability before hardware work; software work can continue.
 - Isolated Linux data: `~/.cache/agents/fini-pr210-wireless-debug/linux-app-data`. Known test space: `0f63a845-52c5-4acb-ba0b-d3c3c5353acc`. Never run unchanged hardware fixtures against real Personal data.
 - **Stop both relevant watchers before restoring package suffix/capability overlays**, or restoration can trigger deployment to the protected original debug package.
 - No wake/unlock/native-coordinate input/screenshots/global radio/security changes. Automatic Tauri launch can issue `KEYCODE_WAKEUP`; historical no-wake cannot be asserted. Use audited preparation/manual wireless deployment. Duplicate USB/wireless enumeration can bypass assumptions about `ANDROID_SERIAL`.
@@ -78,6 +79,7 @@ Original-host evidence roots under `~/.cache/agents/`:
 - `fini-pr210-frontend-specs/`: final source/build/test evidence and independent review.
 - `fini-pr210-rust-specs/`: complete fixture mapping, manifests, logs, independent review and retained full-suite RED.
 - `fini-pr210-scanner-regression/`: executed-test report, exact patches, eight retained command logs and `parent-scanner-red.log`.
+- `fini-pr210-resume/rust-fixtures/`: reviewed four-file fixture patch, source/log hashes, original and intermediate RED, final full/affected runs, `parent-full-lib.log` and `independent-review.md`.
 - `fini-pr210-wireless-debug/`: physical/reverse/restart receipts, `hottrace-report.md`, owner audits, artifacts/provenance and `separate-debug-capability-original.json` restoration backup. Raw logs, app data and APKs are not committed.
 
 Next agent:
@@ -85,6 +87,6 @@ Next agent:
 1. Verify branch/head and current runtime/data state; retain the failing regressions.
 2. Resolve SDK follow-up scope. Implement the smallest scoped ownership capability, or prove equivalent existing composition, with actual RED→GREEN and all preservation/cleanup/admission cases.
 3. Integrate the verified dependency update into Fini; rerun repeated hot unpair→re-pair without restarting, native Bluetooth sessions and bidirectional payload with source/binary provenance.
-4. Resolve the remaining library failures, obtain normal packaged-build coverage, and qualify native/Windows acceptance separately.
+4. Obtain normal packaged-build coverage and qualify native/Windows acceptance separately. Apart from the two intentional Scanner regressions, the previously failing library cases now pass.
 
-Suggested skills: repository dev/test, systematic-debugging, TDD, independent code review and handoff. This session excludes Git-workflow approval gates and KDE AskPass; ordinary Git operations are authorized. No active workers or temporary progress reporter remain.
+Suggested skills: repository dev/test, systematic-debugging, TDD, independent code review and handoff. This session excludes Git-workflow approval gates and KDE AskPass; ordinary Git operations are authorized. Work resumed on December5; check current local task/process status rather than treating the prior shutdown checkpoint as live state.

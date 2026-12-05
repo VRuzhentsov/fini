@@ -454,23 +454,15 @@ mod tests {
     }
 
     /// Migration 28 (ADR-0012) turns each series into one quest with the
-    /// series id, and its closed occurrence rows into marks. Winds a migrated
-    /// database back to the v0.3.17 shape, seeds series rows as v0.3.17 wrote
-    /// them, and runs the real SQL forward through Diesel.
+    /// series id, and its closed occurrence rows into marks. Creates the
+    /// v0.3.17 schema, seeds its series rows, and runs the real SQL forward.
     #[test]
     fn migration_28_turns_each_series_into_one_quest_with_marks() {
         use crate::schema::{focus_history, quest_occurrences, reminders};
         use diesel::connection::SimpleConnection;
 
         let db_path = temp_db_path("migration-28-series-to-marks");
-        let mut conn = open_db_at_path(&db_path);
-        while diesel::sql_query("SELECT 1 FROM quest_series LIMIT 1")
-            .execute(&mut conn)
-            .is_err()
-        {
-            conn.revert_last_migration(MIGRATIONS)
-                .expect("wind back to the v0.3.17 shape");
-        }
+        let mut conn = migrations_tests::open_prior_db(&db_path, "00000000000027");
 
         conn.batch_execute(
             "
@@ -595,29 +587,14 @@ mod tests {
     /// syncing over the network -- defaulting Network off would silently
     /// disconnect every pair in the field on first launch.
     ///
-    /// Winds a fully-migrated database back to the pre-23 shape, seeds the
-    /// three cases into it, then runs the real SQL forward again rather
-    /// than a hand-rolled equivalent.
+    /// Creates the pre-23 schema, seeds the three cases, then runs the real
+    /// SQL forward through Diesel.
     #[test]
     fn migration_23_reconstructs_each_pairs_channels_from_the_old_columns() {
         use crate::schema::channels;
 
         let db_path = temp_db_path("migration-23-reconstructs-channels");
-        let mut conn = open_db_at_path(&db_path);
-
-        // Wind back until `channels` is gone, which is what "before this
-        // migration" means -- asked of the schema rather than counted in
-        // migrations, so nothing here has to know how many have landed
-        // since. A single `revert_last_migration` stopped meaning
-        // pre-channels the moment another migration existed, and the seed
-        // below then inserted into columns that were already gone.
-        while diesel::sql_query("SELECT 1 FROM channels LIMIT 1")
-            .execute(&mut conn)
-            .is_ok()
-        {
-            conn.revert_last_migration(MIGRATIONS)
-                .expect("wind back to the pre-channels shape");
-        }
+        let mut conn = migrations_tests::open_prior_db(&db_path, "00000000000022");
 
         diesel::sql_query(
             "INSERT INTO paired_devices

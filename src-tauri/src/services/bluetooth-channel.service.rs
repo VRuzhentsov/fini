@@ -1282,8 +1282,7 @@ mod tests {
     /// connect to `PEER` fails at once and marks its address as failed: the
     /// mark shows that a connect ran.
     fn fixture(label: &str, device_id: &str) -> Fixture {
-        let db_path =
-            std::env::temp_dir().join(format!("fini-test-bluetooth-{label}-{}.db", Uuid::new_v4()));
+        let db_path = crate::services::db::temp_db_path(label);
         let db: Arc<dyn DbDataSource> =
             Arc::new(DieselDbDataSource::new(DbPool::open_for_test(&db_path)));
         let devices = Arc::new(DeviceRepository::new(db.clone()));

@@ -1616,33 +1616,20 @@ mod pair_tests {
     use crate::models::Channel;
     use crate::repositories::{DbDataSource, DieselDbDataSource};
     use crate::schema::paired_devices;
-    use crate::services::db::{open_db_at_path, DbPool};
+    use crate::services::db::{open_db_at_path, temp_db_path, DbPool};
     use diesel::prelude::*;
     use diesel::sqlite::SqliteConnection;
-    use std::path::PathBuf;
-    use uuid::Uuid;
 
     struct Fixture {
         service: Arc<DeviceService>,
         conn: SqliteConnection,
-        db_path: PathBuf,
-        app_dir: PathBuf,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.db_path);
-            let _ = std::fs::remove_dir_all(&self.app_dir);
-        }
     }
 
     /// A service on a temporary database. The Network channel listens on a
     /// free port, so that the test does not meet a running app.
     fn fixture(label: &str) -> Fixture {
-        let db_path =
-            std::env::temp_dir().join(format!("fini-test-device-{label}-{}.db", Uuid::new_v4()));
-        let app_dir =
-            std::env::temp_dir().join(format!("fini-test-app-{label}-{}", Uuid::new_v4()));
+        let db_path = temp_db_path(label);
+        let app_dir = db_path.parent().expect("test data folder").to_path_buf();
         std::fs::create_dir_all(&app_dir).unwrap();
         let conn = open_db_at_path(&db_path);
         let pool = DbPool::open_for_test(&db_path);
@@ -1665,12 +1652,7 @@ mod pair_tests {
             bus.clone(),
         );
         let service = DeviceService::new(identity, devices, channels, bus, network, bluetooth);
-        Fixture {
-            service,
-            conn,
-            db_path,
-            app_dir,
-        }
+        Fixture { service, conn }
     }
 
     /// The fixture with one paired device, `peer-a`.
