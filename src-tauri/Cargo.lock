@@ -551,8 +551,8 @@ dependencies = [
 
 [[package]]
 name = "ble-gatt"
-version = "0.2.2"
-source = "git+https://github.com/VRuzhentsov/ble-gatt?tag=v0.2.2#77676daffcab157197be6c40e25e908952dec341"
+version = "0.2.3"
+source = "git+https://github.com/VRuzhentsov/ble-gatt?rev=b4a786dc690bd52a89d9d66b4d52a12ce955d3b9#b4a786dc690bd52a89d9d66b4d52a12ce955d3b9"
 dependencies = [
  "async-trait",
  "bluer",
@@ -574,8 +574,8 @@ dependencies = [
 
 [[package]]
 name = "ble-gatt-iroh"
-version = "0.2.2"
-source = "git+https://github.com/VRuzhentsov/ble-gatt?tag=v0.2.2#77676daffcab157197be6c40e25e908952dec341"
+version = "0.2.3"
+source = "git+https://github.com/VRuzhentsov/ble-gatt?rev=b4a786dc690bd52a89d9d66b4d52a12ce955d3b9#b4a786dc690bd52a89d9d66b4d52a12ce955d3b9"
 dependencies = [
  "ble-gatt",
  "iroh",
@@ -7570,8 +7570,8 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-ble-gatt"
-version = "0.2.2"
-source = "git+https://github.com/VRuzhentsov/ble-gatt?tag=v0.2.2#77676daffcab157197be6c40e25e908952dec341"
+version = "0.2.3"
+source = "git+https://github.com/VRuzhentsov/ble-gatt?rev=b4a786dc690bd52a89d9d66b4d52a12ce955d3b9#b4a786dc690bd52a89d9d66b4d52a12ce955d3b9"
 dependencies = [
  "async-trait",
  "ble-gatt",
@@ -8933,7 +8933,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

@@ -818,7 +818,6 @@ impl BluetoothChannelService {
                         };
                         match accepted {
                             Ok(channel) => {
-                                let _step = owner.scanner.begin_pairing_step();
                                 if let Some(handled) = owner.route_inbound(channel).await {
                                     let _ = handled.await;
                                 }
@@ -910,7 +909,16 @@ impl BluetoothChannelService {
         // the session goes over it, with no search and no new connect.
         if let Some(channel) = self.remove_pairing_link(peer_id) {
             let address = channel.peer().0;
-            let guard = self.scanner.acquire_connect().await;
+            let guard = match self.scanner.acquire_connect().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    log::warn!("[transport][ble] discovery stop failed: {error}");
+                    if let Err(error) = channel.release().await {
+                        log::warn!("[transport][ble] pairing channel release failed: {error}");
+                    }
+                    return;
+                }
+            };
             let connected = self.connect_session(peer_id, &address).await;
             if let Err(err) = channel.release().await {
                 log::warn!("[transport][ble] pairing channel release failed: {err}");
@@ -935,7 +943,13 @@ impl BluetoothChannelService {
             if self.peer_connected_first(peer_id, answer_first).await {
                 return;
             }
-            let guard = self.scanner.acquire_connect().await;
+            let guard = match self.scanner.acquire_connect().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    log::warn!("[transport][ble] discovery stop failed: {error}");
+                    return;
+                }
+            };
             match self.connect_session(peer_id, &address).await {
                 Ok(link) => {
                     drop(guard);
@@ -1429,8 +1443,7 @@ mod tests {
     }
 
     fn scanner_probe_fixture(label: &str, device_id: &str) -> Fixture {
-        let parent = std::env::temp_dir()
-            .join(format!("fini-scanner-{label}-{}", Uuid::new_v4()));
+        let parent = std::env::temp_dir().join(format!("fini-scanner-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&parent).unwrap();
         let db_path = parent.join("fini.db");
         let db: Arc<dyn DbDataSource> =
@@ -1446,7 +1459,10 @@ mod tests {
             secret_key,
         };
         let service = BluetoothChannelService::new(
-            identity, devices, channels, Arc::new(EventBus::default()),
+            identity,
+            devices,
+            channels,
+            Arc::new(EventBus::default()),
         );
         let sessions = Arc::new(TestSessions::default());
         service.handlers.set(LinkHandlers {
@@ -1454,7 +1470,11 @@ mod tests {
             session: sessions.clone(),
         });
         eprintln!("scanner fixture label={label} db={}", db_path.display());
-        Fixture { service, sessions, db_path }
+        Fixture {
+            service,
+            sessions,
+            db_path,
+        }
     }
 
     struct ProbeControl {
@@ -1466,7 +1486,72 @@ mod tests {
         release: tokio::sync::Semaphore,
         outcome: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
         scan_stopped: tokio::sync::Notify,
+        scan_entered: tokio::sync::Notify,
         connects: std::sync::atomic::AtomicUsize,
+        gatt: Option<Arc<IdentifyGattControl>>,
+    }
+
+    struct IdentifyGattControl {
+        read_entered: tokio::sync::Notify,
+        read_release: tokio::sync::Semaphore,
+        disconnect_entered: tokio::sync::Notify,
+        disconnect_release: tokio::sync::Semaphore,
+        fail_disconnect: std::sync::atomic::AtomicBool,
+    }
+
+    struct IdentifyConnection {
+        inner: Box<dyn ble_gatt::GattConnection>,
+        control: Arc<IdentifyGattControl>,
+    }
+
+    #[async_trait]
+    impl ble_gatt::GattConnection for IdentifyConnection {
+        fn peer(&self) -> PeerAddress {
+            self.inner.peer()
+        }
+        fn session(&self) -> Option<u64> {
+            self.inner.session()
+        }
+        fn att_mtu(&self) -> u16 {
+            self.inner.att_mtu()
+        }
+        async fn read(&mut self, characteristic: CharacteristicUuid) -> ble_gatt::Result<Vec<u8>> {
+            self.control.read_entered.notify_one();
+            self.control.read_release.acquire().await.unwrap().forget();
+            self.inner.read(characteristic).await
+        }
+        async fn write_with_type(
+            &mut self,
+            characteristic: CharacteristicUuid,
+            value: Vec<u8>,
+            write_type: ble_gatt::WriteType,
+        ) -> ble_gatt::Result<()> {
+            self.inner
+                .write_with_type(characteristic, value, write_type)
+                .await
+        }
+        async fn subscribe(
+            &mut self,
+            characteristic: CharacteristicUuid,
+        ) -> ble_gatt::Result<ble_gatt::BoxStream<ble_gatt::Result<Vec<u8>>>> {
+            self.inner.subscribe(characteristic).await
+        }
+        async fn disconnect(&mut self) -> ble_gatt::Result<()> {
+            self.control.disconnect_entered.notify_one();
+            self.control
+                .disconnect_release
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            self.inner.disconnect().await?;
+            if self.control.fail_disconnect.swap(false, Ordering::SeqCst) {
+                return Err(ble_gatt::BleError::Gatt(
+                    "controlled disconnect failure".into(),
+                ));
+            }
+            Ok(())
+        }
     }
 
     struct ProbeResult {
@@ -1505,7 +1590,11 @@ mod tests {
 
     impl Drop for LiveSightings {
         fn drop(&mut self) {
-            self.control.events.lock().unwrap().push("native-scan-dropped");
+            self.control
+                .events
+                .lock()
+                .unwrap()
+                .push("native-scan-dropped");
             self.control.scan_stopped.notify_one();
         }
     }
@@ -1552,6 +1641,7 @@ mod tests {
         {
             if let Some(control) = &self.probe {
                 control.events.lock().unwrap().push("native-scan-admitted");
+                control.scan_entered.notify_one();
                 let receiver = control.sightings.lock().unwrap().take().ok_or_else(|| {
                     ble_gatt::BleError::GattBusy("the controlled scan is already used".into())
                 })?;
@@ -1573,12 +1663,23 @@ mod tests {
                         control: control.clone(),
                         finished: false,
                     };
-                    control.events.lock().unwrap().push("native-connect-entered");
+                    control
+                        .events
+                        .lock()
+                        .unwrap()
+                        .push("native-connect-entered");
                     control.entered.notify_one();
                     control.release.acquire().await.unwrap().forget();
                     let connected = self.driver.connect(peer).await;
                     result.finished = true;
-                    return connected;
+                    return connected.map(|inner| match &control.gatt {
+                        Some(gatt) => Box::new(IdentifyConnection {
+                            inner,
+                            control: gatt.clone(),
+                        })
+                            as Box<dyn ble_gatt::GattConnection>,
+                        None => inner,
+                    });
                 }
             }
             self.driver.connect(peer).await
@@ -1725,7 +1826,9 @@ mod tests {
             release: tokio::sync::Semaphore::new(0),
             outcome: std::sync::Mutex::new(Some(outcome)),
             scan_stopped: Default::default(),
+            scan_entered: Default::default(),
             connects: Default::default(),
+            gatt: None,
         });
         let driver = Arc::new(FirstAdvertiseFails {
             driver: inner,
@@ -1773,7 +1876,9 @@ mod tests {
                 let result = service.scanner.connect_heard_device(fingerprint).await;
                 match &result {
                     Ok(_) => eprintln!("scanner completion={completion} Identify=Ok"),
-                    Err(error) => eprintln!("scanner completion={completion} Identify=Err({error})"),
+                    Err(error) => {
+                        eprintln!("scanner completion={completion} Identify=Err({error})")
+                    }
                 }
                 control.events.lock().unwrap().push("identify-returned");
                 drop(result);
@@ -1782,8 +1887,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), control.scan_stopped.notified())
             .await
             .expect("the native listening pass gives way to Identify");
-        assert_eq!(control.connects.load(Ordering::SeqCst), 1,
-            "Identify must not bypass the pending native probe");
+        assert_eq!(
+            control.connects.load(Ordering::SeqCst),
+            1,
+            "Identify must not bypass the pending native probe"
+        );
         control.events.lock().unwrap().push("gate-released");
         control.release.add_permits(1);
         let finished = tokio::time::timeout(Duration::from_secs(2), completed)
@@ -1795,12 +1903,23 @@ mod tests {
         let _ = scan.await;
         let _ = identify.await;
         control.events.lock().unwrap().push("test-tasks-joined");
-        eprintln!("scanner completion={completion} finished={finished} native_connects={} events={:?}",
-            control.connects.load(Ordering::SeqCst), control.events.lock().unwrap());
+        eprintln!(
+            "scanner completion={completion} finished={finished} native_connects={} events={:?}",
+            control.connects.load(Ordering::SeqCst),
+            control.events.lock().unwrap()
+        );
         let local_close = service.shutdown().await;
-        control.events.lock().unwrap().push("local-owner-close-returned");
+        control
+            .events
+            .lock()
+            .unwrap()
+            .push("local-owner-close-returned");
         let remote_close = remote.close().await;
-        control.events.lock().unwrap().push("remote-owner-close-returned");
+        control
+            .events
+            .lock()
+            .unwrap()
+            .push("remote-owner-close-returned");
         eprintln!("scanner completion={completion} local_close={local_close:?} remote_close={remote_close:?} native_connects={} events={:?}",
             control.connects.load(Ordering::SeqCst), control.events.lock().unwrap());
         local_close.unwrap();
@@ -1817,6 +1936,495 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn scanner_keeps_a_pending_completion_probe_when_identify_starts() {
         check_scanner_probe_is_not_cancelled(true).await;
+    }
+
+    struct ScannerIdentifyFixture {
+        local: Fixture,
+        remote: Arc<PeerLink>,
+        incoming: ble_gatt::BoxStream<ble_gatt::ConnectionRequest>,
+        control: Arc<ProbeControl>,
+        sightings: tokio::sync::mpsc::UnboundedSender<ble_gatt::DiscoveredPeer>,
+        fast: ble_gatt::DiscoveredPeer,
+    }
+
+    impl ScannerIdentifyFixture {
+        async fn new(label: &str) -> Self {
+            use ble_gatt::drivers::mock::{MockDriver, MockNetwork};
+            use ble_gatt::Driver;
+            use futures_util::StreamExt;
+            let local = scanner_probe_fixture(label, "scanner-local");
+            let remote_fixture = scanner_probe_fixture("controlled-remote", "scanner-remote");
+            remote_fixture.service.advertiser.set_add_mode(true);
+            let network = MockNetwork::new();
+            let capabilities = ble_gatt::CapabilityReport {
+                central: true,
+                peripheral: true,
+            };
+            let remote = PeerLink::with_driver(
+                Arc::new(MockDriver::new(
+                    PeerAddress("AA:00:00:00:00:51".into()),
+                    network.clone(),
+                    capabilities,
+                )),
+                PeerLinkConfig::new(remote_fixture.service.advertiser.advertised_config()),
+            );
+            let incoming = remote.incoming().unwrap();
+            remote.set_advertising(true).await.unwrap();
+            let inner = Arc::new(MockDriver::new(
+                PeerAddress("AA:00:00:00:00:50".into()),
+                network,
+                capabilities,
+            ));
+            let fast = inner
+                .scan(local.service.advertiser.advertised_config().service)
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            let (sightings, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let control = Arc::new(ProbeControl {
+                events: Default::default(),
+                sightings: std::sync::Mutex::new(Some(receiver)),
+                entered: Default::default(),
+                release: tokio::sync::Semaphore::new(0),
+                outcome: Default::default(),
+                scan_stopped: Default::default(),
+                scan_entered: Default::default(),
+                connects: Default::default(),
+                gatt: Some(Arc::new(IdentifyGattControl {
+                    read_entered: Default::default(),
+                    read_release: tokio::sync::Semaphore::new(0),
+                    disconnect_entered: Default::default(),
+                    disconnect_release: tokio::sync::Semaphore::new(0),
+                    fail_disconnect: Default::default(),
+                })),
+            });
+            let driver = Arc::new(FirstAdvertiseFails {
+                driver: inner,
+                probe: Some(control.clone()),
+                advertise_calls: std::sync::atomic::AtomicUsize::new(1),
+                started: Default::default(),
+            });
+            let link = PeerLink::with_driver(
+                driver,
+                PeerLinkConfig::new(local.service.advertiser.advertised_config()),
+            );
+            let _incoming = link.incoming().unwrap();
+            assert!(local.service.peer_link.set(link.clone()).is_ok());
+            remote_fixture.service.shutdown().await.unwrap();
+            Self {
+                local,
+                remote,
+                incoming,
+                control,
+                sightings,
+                fast,
+            }
+        }
+
+        fn scan_count(&self) -> usize {
+            self.control
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| **event == "native-scan-admitted")
+                .count()
+        }
+
+        async fn wait(&self, entered: &tokio::sync::Notify) {
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+        }
+
+        async fn close(&self) {
+            self.local.service.shutdown().await.unwrap();
+            self.remote.close().await.unwrap();
+        }
+    }
+
+    async fn check_scanner_admission_after_scan_lock(change: u8) {
+        let fixture = ScannerIdentifyFixture::new("admission").await;
+        let scanner = fixture.local.service.scanner.clone();
+        scanner.set_add_device_mode(true);
+        let held = scanner.scan_lock().await;
+        let run = scanner.clone().run_for_test();
+        tokio::pin!(run);
+        assert!(
+            futures_util::poll!(&mut run).is_pending(),
+            "Scanner waits for the actual scan lock"
+        );
+        let mut step = None;
+        let mut connection = None;
+        let acquire = scanner.acquire_connect();
+        tokio::pin!(acquire);
+        match change {
+            0 => {
+                assert!(futures_util::poll!(&mut acquire).is_pending());
+            }
+            1 => {
+                step = Some(scanner.begin_pairing_step());
+            }
+            2 => {
+                scanner.set_add_device_mode(false);
+            }
+            _ => unreachable!(),
+        }
+        drop(held);
+        let barrier = scanner.scan_lock();
+        tokio::pin!(barrier);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = &mut run => panic!("Scanner remains live"),
+                () = async {
+                    if change == 0 { connection = Some((&mut acquire).await); }
+                    tokio::select! {
+                        scan_lock = &mut barrier => drop(scan_lock),
+                        () = fixture.control.scan_entered.notified() => {
+                            scanner.set_add_device_mode(false);
+                            drop((&mut barrier).await);
+                        },
+                    }
+                } => {},
+            }
+        })
+        .await
+        .unwrap();
+        let before_resume = fixture.scan_count();
+        if before_resume > 0 {
+            fixture.close().await;
+        }
+        assert_eq!(before_resume, 0, "a changed guard or wanted set must prevent SDK discovery admission under the scan lock; change={change}");
+        scanner.set_add_device_mode(true);
+        drop(step);
+        drop(connection);
+        fixture.sightings.send(fixture.fast.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = &mut run => panic!("Scanner remains live"),
+                () = fixture.control.entered.notified() => {},
+            }
+        })
+        .await
+        .unwrap();
+        fixture.control.release.add_permits(1);
+        let gatt = fixture.control.gatt.as_ref().unwrap();
+        gatt.read_release.add_permits(1);
+        gatt.disconnect_release.add_permits(1);
+        scanner.set_add_device_mode(false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = &mut run => panic!("Scanner remains live"),
+                () = async { fixture.wait(&fixture.control.scan_stopped).await; drop(scanner.scan_lock().await); } => {},
+            }
+        }).await.unwrap();
+        drop(run);
+        fixture.close().await;
+        assert_eq!(before_resume, 0, "a changed guard or wanted set must prevent SDK discovery admission under the scan lock; change={change}");
+        assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_rechecks_connect_after_scan_lock() {
+        check_scanner_admission_after_scan_lock(0).await;
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_rechecks_pairing_after_scan_lock() {
+        check_scanner_admission_after_scan_lock(1).await;
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_rechecks_add_mode_after_scan_lock() {
+        check_scanner_admission_after_scan_lock(2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_returns_discovery_stop_error_before_identify() {
+        use futures_util::StreamExt;
+        let mut fixture = ScannerIdentifyFixture::new("stop-error").await;
+        let scanner = fixture.local.service.scanner.clone();
+        let gatt = fixture.control.gatt.as_ref().unwrap().clone();
+        gatt.fail_disconnect.store(true, Ordering::SeqCst);
+        scanner.set_add_device_mode(true);
+        let scan = tokio::spawn(scanner.clone().run_for_test());
+        fixture.sightings.send(fixture.fast.clone()).unwrap();
+        fixture.wait(&fixture.control.entered).await;
+        fixture.control.release.add_permits(1);
+        fixture.wait(&gatt.read_entered).await;
+        let fingerprint = fingerprint_of("scanner-remote");
+        assert!(scanner.available.heard_address(fingerprint).is_some());
+        let mut identify = tokio::spawn({
+            let scanner = scanner.clone();
+            async move { scanner.connect_heard_device(fingerprint).await.err() }
+        });
+        fixture.wait(&fixture.control.scan_stopped).await;
+        assert!(
+            !identify.is_finished(),
+            "Identify waits for the metadata Read"
+        );
+        gatt.read_release.add_permits(1);
+        fixture.wait(&gatt.disconnect_entered).await;
+        assert!(
+            !identify.is_finished(),
+            "Identify waits for actual acquired Disconnect"
+        );
+        assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);
+        // Prepare the next live scan without changing the active scope.
+        let (next, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *fixture.control.sightings.lock().unwrap() = Some(receiver);
+        scanner.set_add_device_mode(false);
+        gatt.disconnect_release.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut identify).await;
+        let error = match result {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                identify.abort();
+                let _ = identify.await;
+                None
+            }
+        };
+        let connects = fixture.control.connects.load(Ordering::SeqCst);
+        drop(scanner.scan_lock().await);
+        let typed_error = scanner.acquire_connect().await.err();
+        let no_request = tokio::time::timeout(Duration::from_millis(50), fixture.incoming.next())
+            .await
+            .is_err();
+        if typed_error.is_none() || connects != 1 || error.is_none() || !no_request {
+            scan.abort();
+            let _ = scan.await;
+            let _ = fixture.local.service.shutdown().await;
+            fixture.remote.close().await.unwrap();
+            assert!(
+                typed_error.is_some(),
+                "a failed SDK drain must reach the waiting connect guard as a typed failure"
+            );
+            assert_eq!(
+                connects, 1,
+                "Identify must not call request after a failed scoped drain"
+            );
+            assert!(
+                no_request,
+                "no outgoing request or accept after failed discovery stop"
+            );
+            panic!("Identify must return the SDK stop error");
+        }
+        // A later clean Scanner scope clears only its own completed drain result.
+        scanner.set_add_device_mode(true);
+        fixture.wait(&fixture.control.scan_entered).await;
+        next.send(fixture.fast.clone()).unwrap();
+        wait_until(
+            "the resumed scan reads valid metadata",
+            Duration::from_secs(2),
+            || {
+                scanner
+                    .available
+                    .in_add_device(fingerprint_of("scanner-local"))
+                    .iter()
+                    .any(|candidate| candidate.name.as_deref() == Some("host"))
+            },
+        )
+        .await;
+        scanner.set_add_device_mode(false);
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), scanner.scan_lock())
+                .await
+                .unwrap(),
+        );
+        let recovered = scanner.acquire_connect().await.is_ok();
+        scan.abort();
+        let _ = scan.await;
+        let close = fixture.local.service.shutdown().await;
+        fixture.remote.close().await.unwrap();
+        assert!(
+            close
+                .as_ref()
+                .is_err_and(|error| error.contains("controlled disconnect failure")),
+            "owner close retains the real cleanup error: {close:?}"
+        );
+        assert!(typed_error.as_deref().is_some_and(|error| matches!(error, ble_gatt::BleError::Gatt(message) if message.contains("controlled disconnect failure"))), "the connect guard returns the typed SDK drain failure: {typed_error:?}");
+        assert!(
+            no_request,
+            "no outgoing request or accept after failed discovery stop"
+        );
+        assert_eq!(
+            connects, 1,
+            "Identify must not call request after a failed scoped drain"
+        );
+        assert!(error.as_deref().is_some_and(|error| error.contains("controlled disconnect failure")), "Identify must return the actual SDK stop error, not continue or wait forever: {error:?}");
+        assert!(
+            scanner.try_scan_lock().is_some(),
+            "the scan lock is released after failure"
+        );
+        assert!(
+            recovered,
+            "a later clean Scanner scope permits connections again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_stops_for_pairing_and_resumes_after_the_step() {
+        let fixture = ScannerIdentifyFixture::new("pairing-resume").await;
+        let scanner = fixture.local.service.scanner.clone();
+        scanner.set_add_device_mode(true);
+        let scan = tokio::spawn(scanner.clone().run_for_test());
+        fixture.sightings.send(fixture.fast.clone()).unwrap();
+        fixture.wait(&fixture.control.entered).await;
+        fixture.wait(&fixture.control.scan_entered).await;
+        fixture.control.release.add_permits(1);
+        let gatt = fixture.control.gatt.as_ref().unwrap();
+        fixture.wait(&gatt.read_entered).await;
+        let step = scanner.begin_pairing_step();
+        fixture.wait(&fixture.control.scan_stopped).await;
+        assert!(
+            scanner.try_scan_lock().is_none(),
+            "the scan lock protects the admitted Read"
+        );
+        gatt.read_release.add_permits(1);
+        fixture.wait(&gatt.disconnect_entered).await;
+        assert!(
+            scanner.try_scan_lock().is_none(),
+            "the scan lock protects actual Disconnect"
+        );
+        let (next, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *fixture.control.sightings.lock().unwrap() = Some(receiver);
+        gatt.disconnect_release.add_permits(1);
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), scanner.scan_lock())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            fixture.scan_count(),
+            1,
+            "pairing alone stops metadata admission"
+        );
+        assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);
+        drop(step);
+        fixture.wait(&fixture.control.scan_entered).await;
+        next.send(fixture.fast.clone()).unwrap();
+        scanner.set_add_device_mode(false);
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), scanner.scan_lock())
+                .await
+                .unwrap(),
+        );
+        let guard = scanner.acquire_connect().await.unwrap();
+        drop(guard);
+        scan.abort();
+        let _ = scan.await;
+        fixture.close().await;
+        assert_eq!(
+            fixture.scan_count(),
+            2,
+            "the existing Scanner resumes when the pairing step ends"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_identify_connects_only_after_read_and_disconnect() {
+        use futures_util::StreamExt;
+        let mut fixture = ScannerIdentifyFixture::new("identify-success").await;
+        let scanner = fixture.local.service.scanner.clone();
+        scanner.set_add_device_mode(true);
+        let scan = tokio::spawn(scanner.clone().run_for_test());
+        fixture.sightings.send(fixture.fast.clone()).unwrap();
+        fixture.wait(&fixture.control.entered).await;
+        let identify = tokio::spawn({
+            let scanner = scanner.clone();
+            async move {
+                let (mut link, _address, _guards) = scanner
+                    .connect_heard_device(fingerprint_of("scanner-remote"))
+                    .await
+                    .unwrap();
+                link.send(b"identify-out".to_vec()).await.unwrap();
+                assert_eq!(link.recv().await.unwrap().unwrap(), b"identify-in");
+            }
+        });
+        fixture.wait(&fixture.control.scan_stopped).await;
+        assert!(!identify.is_finished());
+        assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);
+        fixture.control.release.add_permits(1);
+        let gatt = fixture.control.gatt.as_ref().unwrap();
+        fixture.wait(&gatt.read_entered).await;
+        assert!(scanner.try_scan_lock().is_none());
+        gatt.read_release.add_permits(1);
+        fixture.wait(&gatt.disconnect_entered).await;
+        assert!(scanner.try_scan_lock().is_none());
+        assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);
+        gatt.disconnect_release.add_permits(1);
+        let request = tokio::time::timeout(Duration::from_secs(2), fixture.incoming.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let channel = tokio::time::timeout(Duration::from_secs(2), request.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), channel.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"identify-out"
+        );
+        channel.send(b"identify-in".to_vec()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), identify)
+            .await
+            .unwrap()
+            .unwrap();
+        channel.release().await.unwrap();
+        scanner.set_add_device_mode(false);
+        scan.abort();
+        let _ = scan.await;
+        fixture.close().await;
+        assert_eq!(
+            fixture.control.connects.load(Ordering::SeqCst),
+            2,
+            "one metadata connection followed by one outgoing Identify connection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scanner_pairing_step_keeps_delivery_discovery_available() {
+        let fixture = ScannerIdentifyFixture::new("pairing-delivery").await;
+        let scanner = fixture.local.service.scanner.clone();
+        let step = scanner.begin_pairing_step();
+        let search = scanner.find(
+            "scanner-remote",
+            scanner::Purpose::Delivery,
+            Duration::from_secs(5),
+        );
+        tokio::pin!(search);
+        assert!(futures_util::poll!(&mut search).is_pending());
+        let scan = tokio::spawn(scanner.clone().run_for_test());
+        let mut initial = fixture.fast.clone();
+        initial.manufacturer_data.clear();
+        initial.service_data.clear();
+        initial.name = None;
+        fixture.sightings.send(initial).unwrap();
+        let admitted =
+            tokio::time::timeout(Duration::from_secs(2), fixture.control.entered.notified())
+                .await
+                .is_ok();
+        fixture.control.release.add_permits(1);
+        let gatt = fixture.control.gatt.as_ref().unwrap();
+        gatt.read_release.add_permits(1);
+        gatt.disconnect_release.add_permits(1);
+        let found = if admitted { (&mut search).await } else { None };
+        let heard = found.is_some();
+        drop(found);
+        drop(step);
+        scan.abort();
+        let _ = scan.await;
+        fixture.close().await;
+        assert!(admitted, "a pairing step excludes Add Device available device identification, not independent delivery discovery");
+        assert!(
+            heard,
+            "delivery still receives the discovered address after metadata drain"
+        );
     }
 
     /// A failed advertisement update is tried again with no change of state:

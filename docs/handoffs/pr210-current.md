@@ -2,91 +2,88 @@
 
 ## Start here
 
-Continue Fini PR #210 (`docs/sync-state-reconciliation`). This is a **work-in-progress handoff, not a successful hot re-pair fix**. The user resumed implementation on December 5. Use the named tracking branch; the earlier detached checkout is no longer the active branch state.
+Continue Fini PR #210 on the named tracking branch `docs/sync-state-reconciliation`. Keep the PR a draft.
 
-The original code checkpoint was `48146e915017cc39659250e1ee5481ad40215ad8`, following:
+The SDK correction and its Fini integration now pass the software checks. Physical hot unpair and re-pair remains unverified on this source.
 
-- `20d0924406cf25875670588ba880700df5d27cc5`: Focus checklist editor-only fix and frontend test migration.
-- `8a5f474c4e160e3a8ec62ce53bed11394e9bdd8b`: Rust test-fixture migration; production regions unchanged.
-- `48146e915017cc39659250e1ee5481ad40215ad8`: **two intentionally failing Scanner owner regressions**.
+The SDK change is published in draft `VRuzhentsov/ble-gatt#46`. Fini's exact dependency is in the app and broker manifests and lock files:
 
-These commits were pushed to this PR using the existing authenticated GitHub CLI credential helper with a command-scoped HTTPS push. SSH had failed with `Permission denied (publickey)`. No keys, credentials or persistent remote configuration were changed. Fetch the existing PR branch to obtain the checkpoint plus this handoff commit; an offline source bundle is no longer required.
+- [App manifest](../../src-tauri/Cargo.toml) and [lock file](../../src-tauri/Cargo.lock).
+- [Broker manifest](../../ble-mock-broker/Cargo.toml) and [lock file](../../ble-mock-broker/Cargo.lock).
 
-## Verified gates
+All eight direct SDK entries select the same published change. The integration preserves the existing iroh dependency and package-lock file. Cargo changed one Windows dependency edge between packages already in the app lock; Windows execution remains unverified.
 
-- Frontend: 186 tests / 23 suites pass; normal typecheck and Vite build pass; independent review PASS. The production change is only `ActiveQuestPanel.vue`: collapsed progress, no editable checkboxes outside the existing editor; scope behavior retained.
-- Rust fixture migration: Quest39 / SpaceSync8 / Channel5 = 52 affected cases pass; independent review PASS. Only existing test regions changed in the three files.
-- Current full library: **139 executed, 137 passed / exactly two intended Scanner failures**, in two author runs and an independent parent rerun, with normal parallel execution and no ignored cases. All thirteen historical failures now pass. Independent source review PASS.
-- The thirteen historical failures were fixture defects: SQL-only rollback did not know custom migration32, and distinct database filenames shared the parent-derived document directory. Test-only historical setup now runs real ordered migrations through the required prior version; exact migration30 up/down assertions are retained. Pair and ordinary Bluetooth fixtures now use unique database parents. Production bytes, SQL migrations, locks, original assertions and Scanner regression code are unchanged. Affected DB/pair selection:26/26 passes; pair suite10/10 in four runs. No new cleanup or serialization.
-- New Scanner regressions: both actually execute and fail the intended pending-connect preservation assertion. They were repeated individually and in normal parallel execution; parent independently reran 0 pass / 2 fail. Both owners close successfully. Do not skip or weaken them to manufacture a green checkpoint.
-- Earlier qualified physical passes: fresh pairing in both directions; actual Bluetooth-only bidirectional payload and soft deletion; mapping stop/reapproval; paired Linux and test-phone restart/reconnect with new payload. **Those are evidence for earlier binaries, not this final source checkpoint.**
-- No normal full packaged Android Gradle-target PASS. Latest diagnostic packaging reused verified fresh native bytes with staged packaging. The frontend fix and final test commits were not integrated into the phone artifact. Windows remains unverified. Post-publication CI and a full review-feedback watch are not acceptance claims for this handoff.
+## Current software checks
 
-## Reproduce the actual RED
+- Full Rust library: **146 passed, zero failed, ignored or filtered**. The parent repeated the full run after the naming correction.
+- Scanner composition: **nine cases**, including the original two regressions. The functional correction passed five normal-parallel repetitions. The naming correction passed another normal-parallel run.
+- Normal app/backend and standalone broker compile checks pass. Cargo format and diff checks pass.
+- Independent full source review found no blocking functional issue. A small glossary finding in new comments and test names was corrected separately.
+- The original two regression functions and their assertions remain unchanged. The thirteen earlier fixture failures remain fixed.
+- Earlier frontend checks: 186 tests in 23 suites and the normal typecheck/Vite build passed. These remain earlier-source evidence, not a current Android package check.
+- Existing compiler warnings remain. No CI or Snyk pass is claimed for this stage.
 
-From `src-tauri/`, after checking available disk space:
+From the repository root, use the existing prepared dependencies and build target when available:
 
 ```sh
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline \
-  --no-default-features --features ui-plane,devtools \
-  --lib scanner_keeps_a_pending -- --nocapture
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test \
+  --manifest-path src-tauri/Cargo.toml --locked --offline \
+  --no-default-features --features ui-plane,devtools --lib
 ```
 
-Expected current result: exit101, two intended assertion failures. The tests use real `BluetoothChannelService`, actual `Scanner::run`/`connect_heard_device`, injected `PeerLink::with_driver`, a controlled live scan stream and a gated native-connect future, not a copied Boolean predicate. Each fixture has its own temporary database parent.
+The original focused selection, `--lib scanner_keeps_a_pending -- --nocapture`, now expects **two passing cases**, not the earlier intentional failures.
 
-Observed sequence: native metadata connect enters → Identify starts → discovery drops → pending native-connect future is cancelled instead of completing. The no-bypass native-connect count stays one. Initial/unnamed metadata and fast-record/completion variants both fail. The completion variant does not isolate which of two competing cancellation routes wins.
+## Corrected behavior and limits
 
-## Owner boundary and missing coverage
+The [communication architecture](../architecture/communication.md#channels) describes current ownership and scan-lock rules. The SDK now supplies consuming `Discovery::stop().await`. Fini awaits it under the scan lock before outgoing Identify. Waiting connections receive its actual typed failure. A failed stop does not permit a new outgoing connection.
 
-`Scanner` drops its managed discovery receiver before releasing `scan_lock`. Releasing that lock does **not** await SDK probe/native cleanup. The locked SDK's `probe_metadata` selects `output.closed()` and drops the pending metadata/native-connect future. SDK `request` can independently cancel a completion read before returning busy. `candidate_probe` does not cover autonomous managed probes.
+The scanner checks current state under the lock before it starts discovery. Pairing excludes available device identification in Add Device, but preserves delivery discovery outside Add Device. Incoming QUIC payload tasks do not retain the first-frame pairing step for their whole lifetime.
 
-The pinned public interface has no scoped stop-admission plus await-existing-probe/cleanup completion operation. Keeping the receiver alive permits more admission; whole-owner close would affect server and other peers. A PairingStep/scan-wanted predicate alone is not a complete correction. No SDK API or production transport fix was made.
+The software proof includes actual SDK metadata Connect, Read and acquired Disconnect gates, failure propagation, later successful recovery, request/accept and bidirectional payload. Tests use the actual Fini Scanner with SDK mock-driver composition, not a copied state predicate.
 
-Still needed: acquired-disconnect completion, actual metadata/payload success baseline, another peer/inbound preservation, automatic scan resume, stale-admission race, and independent completion-read preemption coverage. The checked-in RED proves an integration contract mismatch, **not** physical BlueZ causality.
+The SDK cannot await every native scan-stop or pending connection cleanup. Successful software checks do not prove physical radio cleanup. Live-QUIC pairing-step lifetime has source review and compile coverage, but no separate running-QUIC regression.
 
-Physical failures must remain separate:
+## Earlier physical results
 
-1. Older hot attempt: authenticated phone acceptance timed out before Fini LinkAcceptor. ALPN selection did not establish completed TLS.
-2. Latest instrumented attempt: earlier pre-TLS Identify busy, cancellation/quarantine and subsequent BlueZ missing-target errors. About399s elapsed after unpair, so this is hot-process coverage, not immediate-unpair timing. Cleanup calls Disconnect, not RemoveDevice; target-removal causality is unproved.
+Earlier test binaries passed fresh pairing in both directions, Bluetooth-only bidirectional payload, soft deletion, mapping stop/reapproval and paired restarts. Those results do not accept the new source or a new package.
 
-## SDK / design scope
-
-Locked `ble-gatt`, `ble-gatt-iroh` and Tauri plugin: **0.2.2**, revision `77676daffcab157197be6c40e25e908952dec341`; iroh **1.3.0**. Do not confuse this with older PR38 verification pins.
-
-`VRuzhentsov/ble-gatt` PR #38 is MERGED, head `94d3ef96cb892a9c8a49861dd726ed3c0ba804c1`, not an open publication target or the current lock revision.
-
-The user authorized SDK dependency fixes through a separate pull request on December5. This includes the necessary interface change and verified Fini integration. The standing process is in the Fini [dev skill](../../.agents/skills/dev/SKILL.md#work-on-ble-gatt). Treat required dependency work as the same authorized task. Follow the existing ADR12 architecture and meaningful owners; preserve wire format, other users and native bounds. Merge, release, destructive operations and device-security changes retain their separate approval rules. Never modify dependency/vendor caches.
-
-For Fini fixture semantics, ADR0014 and the current implementation plan supersede removed item IDs/activity/outbox/Ack/old SQL quest APIs.
+Hot unpair and re-pair remained failing on those earlier binaries. One attempt timed out before the Fini session accepted the connection. A later trace showed an earlier Identify busy error, cancelled metadata work and BlueZ missing-target errors. Their physical cause remains unproved; ALPN selection alone did not prove completed TLS or an accepted app session.
 
 ## Original-host state and safety
 
-The active checkout is `~/projects/fini/.worktrees/pr210-scanner-regression`, named branch `docs/sync-state-reconciliation` tracking its origin branch. A separate `pr210-physical` worktree remains at base `ad56e44903a8ca232b830c55798471875c02cf4a` with temporary tracing, older test drafts and test-only identity/capability overlays.
+- Active checkout: `~/projects/fini/.worktrees/pr210-scanner-regression`, on the existing named PR branch.
+- The separate `pr210-physical` worktree retains temporary tracing, older test drafts and test-only identity/capability settings. Its source is not the current integration.
+- [The archived physical patch](pr210-physical-worktree-wip.patch) preserves that older diagnostic state. Read its base and compare current source before using it. Do not apply its identity changes to a protected app.
+- Only test app identity: `com.fini.app.debug.e2e`. Preserve original release/debug apps, user data, pairings and unknown new records.
+- Last retained protected-package APK and metadata comparisons matched. This does not assert equal private database bytes.
+- Last retained task readback had the task pair unpaired and three task quests unchanged. Re-read live state before changing it.
+- At resumption, ADB listed no devices and old debug/HMR listeners were absent. Earlier process handles are historical; check current availability before device work.
+- Isolated Linux data: `~/.cache/agents/fini-pr210-wireless-debug/linux-app-data`. Known test space: `0f63a845-52c5-4acb-ba0b-d3c3c5353acc`. Keep hardware fixtures away from real Personal data.
+- Stop both relevant watchers before restoring package identity or capability settings. A watcher can otherwise deploy to the protected original debug package.
+- No wake, unlock, native-coordinate input, screenshots or global radio/security changes. Automatic Tauri launch can send `KEYCODE_WAKEUP`; use audited preparation and wireless deployment.
+- Recheck duplicate USB/wireless entries before deployment. Preserve the original apps when signing certificates differ.
+- No cleanup authorization. Heavy commands require at least 3,758,096,384 available bytes, two Cargo jobs and incremental compilation off. Keep one writer per shared Cargo target.
 
-`pr210-physical-worktree-wip.patch` beside this document preserves that full local source delta. It is **diagnostic material against ad56**, not production configuration: do not blindly apply it to the newer checkpoint or deploy its identity changes to protected apps. Refined Scanner tests are already committed in the checkpoint.
+## Evidence and continuation
 
-- Only test app identity: `com.fini.app.debug.e2e`. Preserve original release/debug apps and all user data/pairings. Last protected package APK/metadata comparisons matched.
-- Last task data readbacks: authorized pair unpaired; three task quests unchanged; preserve unknown new user records. At the December5 resumption, ADB enumerates no devices and old debug/HMR listeners are absent. Earlier retained process handles are historical, not live ownership claims. Recheck availability before hardware work; software work can continue.
-- Isolated Linux data: `~/.cache/agents/fini-pr210-wireless-debug/linux-app-data`. Known test space: `0f63a845-52c5-4acb-ba0b-d3c3c5353acc`. Never run unchanged hardware fixtures against real Personal data.
-- **Stop both relevant watchers before restoring package suffix/capability overlays**, or restoration can trigger deployment to the protected original debug package.
-- No wake/unlock/native-coordinate input/screenshots/global radio/security changes. Automatic Tauri launch can issue `KEYCODE_WAKEUP`; historical no-wake cannot be asserted. Use audited preparation/manual wireless deployment. Duplicate USB/wireless enumeration can bypass assumptions about `ANDROID_SERIAL`.
-- No cleanup authorization. Heavy commands require at least3,758,096,384 available bytes; jobs2, incremental0; prefer locked/offline checks. One writer per shared Cargo target.
+Original-host evidence is under `~/.cache/agents/`:
 
-## Evidence and next actions
-
-Original-host evidence roots under `~/.cache/agents/`:
-
-- `fini-pr210-frontend-specs/`: final source/build/test evidence and independent review.
-- `fini-pr210-rust-specs/`: complete fixture mapping, manifests, logs, independent review and retained full-suite RED.
-- `fini-pr210-scanner-regression/`: executed-test report, exact patches, eight retained command logs and `parent-scanner-red.log`.
-- `fini-pr210-resume/rust-fixtures/`: reviewed four-file fixture patch, source/log hashes, original and intermediate RED, final full/affected runs, `parent-full-lib.log` and `independent-review.md`.
-- `fini-pr210-wireless-debug/`: physical/reverse/restart receipts, `hottrace-report.md`, owner audits, artifacts/provenance and `separate-debug-capability-original.json` restoration backup. Raw logs, app data and APKs are not committed.
+- `fini-pr210-discovery-integration/`: original and corrected patches, source hashes, RED/GREEN logs, independent review and parent checks. Original reports remain unchanged. `ste-*` files describe the naming-only correction.
+- `ble-gatt-discovery-probe-lifetime/`: SDK implementation, validation-error correction, preserved initial failed review and final successful review.
+- `fini-pr210-resume/rust-fixtures/`: correction of the thirteen earlier library-fixture failures.
+- `fini-pr210-frontend-specs/` and `fini-pr210-rust-specs/`: earlier frontend and fixture checks.
+- `fini-pr210-scanner-regression/`: original two executed failures and source evidence.
+- `fini-pr210-wireless-debug/`: earlier physical receipts, traces, owner audits, package records and capability restoration backup. Raw logs, app data and APKs remain outside the repository.
 
 Next agent:
 
-1. Verify branch/head and current runtime/data state; retain the failing regressions.
-2. Implement the smallest scoped SDK ownership capability, or prove equivalent existing composition, with actual RED→GREEN and all preservation/cleanup/admission cases. SDK dependency work through its own PR is authorized by the dev skill.
-3. Integrate the verified dependency update into Fini; rerun repeated hot unpair→re-pair without restarting, native Bluetooth sessions and bidirectional payload with source/binary provenance.
-4. Obtain normal packaged-build coverage and qualify native/Windows acceptance separately. Apart from the two intentional Scanner regressions, the previously failing library cases now pass.
+1. Verify PR head, branch, current device access and task data. Retain the passing regression assertions.
+2. Use the exact SDK selected by the manifests; keep SDK changes in their own PR.
+3. Prepare current isolated Linux and test-phone binaries with source and binary provenance. Preserve the original apps and data.
+4. Prove fresh pairing both ways, green Bluetooth-only sessions and bidirectional payload on current binaries.
+5. Repeat hot unpair and re-pair without process restarts. Check payload and preserved task data after each attempt.
+6. Obtain normal packaged Android coverage. Record Windows acceptance separately.
 
-Suggested skills: repository dev/test, systematic-debugging, TDD, independent code review and handoff. This session excludes Git-workflow approval gates and KDE AskPass; ordinary Git operations are authorized. Work resumed on December5; check current local task/process status rather than treating the prior shutdown checkpoint as live state.
+The [development skill](../../.agents/skills/dev/SKILL.md#work-on-ble-gatt) authorizes necessary SDK corrections and interface changes as part of the Fini task. Merge, release, destructive operations and device-security changes retain their own approval rules. Dependency caches remain read-only.
+
+This session excludes Git-workflow approval gates and KDE AskPass. Ordinary Git publication to the existing PR branch is authorized. The existing authenticated gh helper supports command-scoped HTTPS without changing keys, credentials or persistent remotes.

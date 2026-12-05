@@ -143,6 +143,16 @@ has the channel on. It does not know what goes through the connection.
   result. A timeout or error does not prove native teardown.
   Add Device exit, a channel switch and Android Activity or page destruction
   do not close the whole owner.
+- `Scanner::acquire_connect` records connection intent before it waits for the scan lock.
+  The scanner holds that lock while it awaits `Discovery::stop()`.
+  Metadata work already started and its acquired disconnect must finish before the lock is released.
+  A stop error reaches waiting connections before Identify can open a new connection.
+  Only a later successful discovery stop clears the stored error.
+  The scanner checks current connection, pairing, Add Device and wanted state under the lock before discovery starts.
+  A pairing step stops available device identification while Add Device is open; delivery outside Add Device remains available.
+  Incoming first-frame routing holds a pairing step. A plain pairing handler keeps it until the handler returns.
+  A QUIC payload task does not keep that step for its whole lifetime.
+  These rules apply on Android too. SDK stop completion does not prove all native scan or pending connection cleanup.
 - Android lets an app start 5 scans in 30 s, and a scan above that hears
   nothing without an error. The scanner counts its starts and waits for a
   free one (`ANDROID_SCAN_STARTS`). The Bluetooth check that runs when a

@@ -57,7 +57,10 @@ impl BluetoothChannelService {
         // wait for it so this dial never overlaps one to the same peer.
         drop(scanner.candidate_probe().await);
         tokio::time::timeout(PAIRING_CONNECT_BUDGET, async {
-            let connect_guard = scanner.acquire_connect().await;
+            let connect_guard = scanner
+                .acquire_connect()
+                .await
+                .map_err(|error| error.to_string())?;
             let (endpoint, transport) = self.iroh_endpoint().await?;
             let peer = PeerAddress(address.to_string());
             transport.set_peer_address(peer_key, peer.clone());
@@ -377,6 +380,7 @@ impl BluetoothChannelService {
         &self,
         channel: PeerChannel,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        let step = self.scanner.begin_pairing_step();
         let first = match tokio::time::timeout(FIRST_DATAGRAM_TIMEOUT, channel.recv()).await {
             Ok(Some(Ok(first))) => first,
             outcome => {
@@ -390,6 +394,8 @@ impl BluetoothChannelService {
                 return None;
             }
         };
+        // A session's payload task must not hold a pairing step for its whole lifetime.
+        // Plain pairing frames keep the step until their handler returns.
         if ble_gatt_iroh::is_quic_initial(&first) {
             match self.iroh_endpoint().await {
                 Ok((_, transport)) => Some(transport.attach_after(channel, first)),
@@ -409,9 +415,10 @@ impl BluetoothChannelService {
                 .map(|(_, transport)| transport);
             let link: Box<dyn DataLink> = Box::new(BleDataLink::after(channel, first, session));
             let handlers = self.handlers.get().cloned()?;
-            Some(tokio::spawn(
-                async move { handlers.peer.accept(link).await },
-            ))
+            Some(tokio::spawn(async move {
+                let _step = step;
+                handlers.peer.accept(link).await;
+            }))
         }
     }
 }

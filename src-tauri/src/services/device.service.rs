@@ -419,7 +419,10 @@ impl DeviceService {
             .available
             .heard_address(fingerprint)
             .ok_or("the device is not available; open Add Device on it again")?;
-        let _connect = scanner.acquire_connect().await;
+        let _connect = scanner
+            .acquire_connect()
+            .await
+            .map_err(|error| error.to_string())?;
         let mut link = self
             .bluetooth
             .connect(
