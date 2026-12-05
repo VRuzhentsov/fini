@@ -18,6 +18,8 @@ All eight direct SDK entries select the same published change. The integration p
 - Full Rust library: **146 passed, zero failed, ignored or filtered**. The parent repeated the full run after the naming correction.
 - Scanner composition: **nine cases**, including the original two regressions. The functional correction passed five normal-parallel repetitions. The naming correction passed another normal-parallel run.
 - Normal app/backend and standalone broker compile checks pass. Cargo format and diff checks pass.
+- Normal ARM64 Android packaging now passes, including frontend, Rust, Kotlin and Gradle APK/AAB builds. A further build used locked/offline Cargo dependencies.
+- The retained normal APK is unsigned and uses protected identity `com.fini.app`. It is build evidence only: do not install it.
 - Independent full source review found no blocking functional issue. A small glossary finding in new comments and test names was corrected separately.
 - The original two regression functions and their assertions remain unchanged. The thirteen earlier fixture failures remain fixed.
 - Earlier frontend checks: 186 tests in 23 suites and the normal typecheck/Vite build passed. These remain earlier-source evidence, not a current Android package check.
@@ -69,6 +71,8 @@ Hot unpair and re-pair remained failing on those earlier binaries. One attempt t
 Original-host evidence is under `~/.cache/agents/`:
 
 - `fini-pr210-discovery-integration/`: original and corrected patches, source hashes, RED/GREEN logs, independent review and parent checks. Original reports remain unchanged. `ste-*` files describe the naming-only correction.
+- `fini-pr210-android-current/`: successful normal ARM64 builds, actual Cargo arguments, source checks and APK/native-library hashes. All tracked files remained unchanged during the build.
+- `fini-pr210-hardware-current/`: current isolated test-package and Linux build preparation. Check its report before use; a build result is not physical acceptance.
 - `ble-gatt-discovery-probe-lifetime/`: SDK implementation, validation-error correction, preserved initial failed review and final successful review.
 - `fini-pr210-resume/rust-fixtures/`: correction of the thirteen earlier library-fixture failures.
 - `fini-pr210-frontend-specs/` and `fini-pr210-rust-specs/`: earlier frontend and fixture checks.
@@ -82,7 +86,7 @@ Next agent:
 3. Prepare current isolated Linux and test-phone binaries with source and binary provenance. Preserve the original apps and data.
 4. Prove fresh pairing both ways, green Bluetooth-only sessions and bidirectional payload on current binaries.
 5. Repeat hot unpair and re-pair without process restarts. Check payload and preserved task data after each attempt.
-6. Obtain normal packaged Android coverage. Record Windows acceptance separately.
+6. Retain normal Android packaging evidence. Record Windows acceptance separately.
 
 The [development skill](../../.agents/skills/dev/SKILL.md#work-on-ble-gatt) authorizes necessary SDK corrections and interface changes as part of the Fini task. Merge, release, destructive operations and device-security changes retain their own approval rules. Dependency caches remain read-only.
 
