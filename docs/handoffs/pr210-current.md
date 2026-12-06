@@ -256,6 +256,33 @@ phone. Evidence is under `~/.cache/agents/fini-android-test-2/`.
   can run
   `wsl -d podman-machine-default -- podman volume rm fini-android-target fini-android-test2-src`.
 
+#### Android round 2: continued check (2026-12-06)
+
+At 17:40 EST, the local branch and the remote PR head were `671071b`.
+The PR was open and remained a draft. The source under test is still
+`721e79b`; no fixes were made.
+
+- The owner was asked to connect the phone, accept USB debugging, and
+  remove only `com.fini.app.debug` by hand.
+- `~/.cache/agents/android-phone/platform-tools/adb.exe devices -l` showed
+  only `List of devices attached`, with no device rows. Android round 2
+  remains blocked. No install, app start, package removal, or device data
+  change ran. The release package hashes could not be read without the phone.
+- C: had 17,210,363,904 free bytes, above the 12 GB stop limit.
+  No build ran, and no container or volume was created.
+- The prepared files still exist. Their SHA-256 values are:
+  - `apk/main-cd8fe8f.apk`:
+    `504aacbcf1a1de3b3326933351cb0ac46c33696de4b2dcadcb076de659ea9e14`.
+  - `apk/pr-721e79b.apk`:
+    `266c42ecc7c187aaf3fb1e00e509b856694d0ab57f7677f522c65b672f4545b1`.
+  - `bin/fini`:
+    `decb350f36063ab5519d5f53aa8eea2728d5447c40a6ecac53f2146bb6d47f05`.
+- `gh pr checks 210 --repo VRuzhentsov/fini` showed the app CI jobs as
+  skipped, Snyk security as failed, and Snyk code as passed. These are remote
+  check results, not new test runs. CI B1 and B2 were not run again.
+- Backend M6, backend M8, and frontend M5 still need the owner's decisions.
+  Continue with the device steps above after the owner connects the phone.
+
 Confirmed by running, minor:
 
 - Trailing space on each migrated checklist line:
