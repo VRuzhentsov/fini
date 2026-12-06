@@ -281,7 +281,28 @@ The PR was open and remained a draft. The source under test is still
   skipped, Snyk security as failed, and Snyk code as passed. These are remote
   check results, not new test runs. CI B1 and B2 were not run again.
 - Backend M6, backend M8, and frontend M5 still need the owner's decisions.
-  Continue with the device steps above after the owner connects the phone.
+
+At 17:42 EST, adb detected `19141FDEE00BBU` as `device` (Pixel 6 Pro).
+`pm list packages com.fini.app.debug` returned `package:com.fini.app.debug`.
+The test remains blocked until the owner removes the debug app by hand.
+Do not install `main` over the migrated PR data. No install or removal ran.
+
+The release package was read only. `dumpsys package com.fini.app` showed
+version `0.3.21`, version code `3021`, and last update `2026-11-24 00:53:13`.
+SHA-256 values before any test install:
+
+| Release APK | SHA-256 |
+|---|---|
+| `base.apk` | `cb8199a22f577b1c05a04bf2d5df6d06458f568a7a6668920e6e027de7ee11af` |
+| `split_config.arm64_v8a.apk` | `df775559c522c63e90a0ba05c4909ac12d43d3fc320a55fc9100008406a0f1ae` |
+| `split_config.en.apk` | `1b65f3cf608514a8dde5c39a8c0fb251d7a63a8b554193741900eb4643ee2227` |
+| `split_config.fr.apk` | `dc7a3088d1836412e47c50a72b408f6994385492968cd334c82d3a0bcc37eaea` |
+| `split_config.uk.apk` | `7f936208b8bd82c04326807fdc2564c9e444257cda8ffb6549d38d9cbb24b01e` |
+| `split_config.xxxhdpi.apk` | `c29ff1611e45bfad4305975c9fc5be9f81f5d5b93508a317576fd616d71bfe69` |
+| `split_config.zh.apk` | `4d21818a819c1cf4eb02be4221e1ba94c05f786f11e9bda4c49f3b4f9b28f420` |
+
+Read the release APK paths and hashes again before and after the device test.
+These APK hashes do not prove equal private data bytes.
 
 Confirmed by running, minor:
 
