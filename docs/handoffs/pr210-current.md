@@ -8,18 +8,22 @@ The SDK correction and its Fini integration now pass the software checks. Physic
 
 Android testing uses only `com.fini.app.debug`. The user rejected alternative
 test identities. The previously created alternative package was uninstalled,
-and its absence was verified. Release and existing debug APK records remained
-unchanged. Updating the existing debug app currently requires its original
-signing key; the available build signer does not match. Preserve its data.
+and its absence was verified.
 
-The remaining-key audit is complete. Standard offline Gradle signing reports
-read all five known existing debug keys through read-only mounts. None of their
-public certificate SHA-256 values matches the installed debug app. Earlier
-passwordless PKCS12 listings did not expose those certificates; they were
-inconclusive, not proof of a mismatch. No key was generated or copied, and no
-app or device operation was performed during this audit. The next required input
-is the original signing machine, existing key location or signing workflow.
-This targeted audit does not prove that no other matching key exists.
+The user then explicitly approved removal of the old debug app and its data.
+That app was removed. A fresh current ARM64 debug build was installed
+successfully through wireless ADB. The APK hash on the phone matches the
+built APK. Release APK paths and hashes stayed unchanged before removal,
+after removal and after installation. This does not prove equal private data
+bytes. No app launch, wake or runtime acceptance is claimed.
+
+The new APK used the normal frontend, Rust, Kotlin and Gradle build path,
+with locked/offline Cargo dependencies and the existing debug signing key.
+No signing key was generated or changed. The former original-key blocker
+is resolved for this fresh installation; further key discovery is not needed.
+The earlier five-key audit remains historical evidence, not a current blocker.
+The [Android procedure](../android.md#packages-and-runtime) distinguishes an
+update that keeps debug data from an explicitly approved fresh installation.
 
 The SDK change is published in draft `VRuzhentsov/ble-gatt#46`. Fini's exact dependency is in the app and broker manifests and lock files:
 
@@ -87,14 +91,14 @@ Hot unpair and re-pair remained failing on those earlier binaries. One attempt t
 - Active checkout: `~/projects/fini/.worktrees/pr210-scanner-regression`, on the existing named PR branch.
 - The separate `pr210-physical` worktree retains temporary tracing, older test drafts and test-only identity/capability settings. Its source is not the current integration.
 - [The archived physical patch](pr210-physical-worktree-wip.patch) preserves that older diagnostic state. Read its base and compare current source before using it. Do not apply its identity changes to a protected app.
-- Only Android test app identity: `com.fini.app.debug`. Preserve the release app and all existing debug data, pairings and unknown records. Earlier alternative-package instructions and artifacts are obsolete; do not install them.
-- Last retained protected-package APK and metadata comparisons matched. This does not assert equal private database bytes.
-- Last retained task readback had the task pair unpaired and three task quests unchanged. Re-read live state before changing it.
-- At resumption, ADB listed no devices and old debug/HMR listeners were absent. Earlier process handles are historical; check current availability before device work.
+- Only Android test app identity: `com.fini.app.debug`. The old debug app and its data were removed with explicit approval. Preserve the release app, new debug data and unknown records. Earlier alternative-package instructions and artifacts are obsolete; do not install them.
+- Release APK paths and hashes matched across the approved debug reset. This does not assert equal private release database bytes.
+- The older task readback predates the approved debug reset. Re-read live state before using any old task IDs or changing records.
+- The fresh installation used authorized wireless ADB. Check current device access and listeners before runtime work; earlier process handles are historical.
 - Isolated Linux data: `~/.cache/agents/fini-pr210-wireless-debug/linux-app-data`. Known test space: `0f63a845-52c5-4acb-ba0b-d3c3c5353acc`. Keep hardware fixtures away from real Personal data.
 - Stop both relevant watchers before restoring package identity or capability settings. A watcher can otherwise deploy to the protected original debug package.
 - No wake, unlock, native-coordinate input, screenshots or global radio/security changes. Automatic Tauri launch can send `KEYCODE_WAKEUP`; use audited preparation and wireless deployment.
-- Recheck duplicate USB/wireless entries before deployment. Preserve the original apps when signing certificates differ.
+- Recheck duplicate USB/wireless entries before deployment. Follow the approved debug update or reset procedure; preserve the release app.
 - No cleanup authorization. Heavy commands require at least 3,758,096,384 available bytes, two Cargo jobs and incremental compilation off. Keep one writer per shared Cargo target.
 
 ## Evidence and continuation
@@ -105,7 +109,7 @@ Original-host evidence is under `~/.cache/agents/`:
 - `fini-pr210-discovery-integration/`: original and corrected patches, source hashes, RED/GREEN logs, independent review and parent checks. Original reports remain unchanged. `ste-*` files describe the naming-only correction.
 - `fini-pr210-android-current/`: successful normal ARM64 builds, actual Cargo arguments, source checks and APK/native-library hashes. All tracked files remained unchanged during the build.
 - `fini-pr210-hardware-current/`: Linux build and earlier diagnostic build evidence. Its alternative-identity Android APK is obsolete and must not be installed. The active Android suffix settings now use `.debug`.
-- `fini-pr210-package-correction/`: verified removal, preserved release/debug APK records and original debug signing-certificate audit. Check the current key-search report before an update.
+- `fini-pr210-package-correction/`: earlier signer audit, then the approved debug reset, normal rebuild and verified fresh installation. See `debug-reset-user-approved.json`, `debug-reinstall-build.log` and `debug-reinstall-verification.json`.
 - `ble-gatt-discovery-probe-lifetime/`: SDK implementation, validation-error correction, preserved initial failed review and final successful review.
 - `fini-pr210-resume/rust-fixtures/`: correction of the thirteen earlier library-fixture failures.
 - `fini-pr210-frontend-specs/` and `fini-pr210-rust-specs/`: earlier frontend and fixture checks.
@@ -116,7 +120,7 @@ Next agent:
 
 1. Verify PR head, branch, current device access and task data. Retain the passing regression assertions.
 2. Use the exact SDK selected by the manifests; keep SDK changes in their own PR.
-3. Locate the original debug signing key, then prepare current Linux and `com.fini.app.debug` binaries with source and binary provenance. Preserve the release app and existing debug data. Keep any key-access blocker explicit.
+3. Use the installed current `com.fini.app.debug` and verify the current Linux binary with source and binary provenance. Refresh device access. Preserve the release app, new debug data and unknown records.
 4. Prove fresh pairing both ways, green Bluetooth-only sessions and bidirectional payload on current binaries.
 5. Repeat hot unpair and re-pair without process restarts. Check payload and preserved task data after each attempt.
 6. Retain normal Android packaging evidence. Record Windows acceptance separately.
