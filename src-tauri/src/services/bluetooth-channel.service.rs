@@ -1279,8 +1279,8 @@ mod tests {
         async fn accept(&self, _link: Box<dyn DataLink>) {}
     }
 
-    struct Fixture {
-        service: Arc<BluetoothChannelService>,
+    pub(super) struct Fixture {
+        pub(super) service: Arc<BluetoothChannelService>,
         sessions: Arc<TestSessions>,
         db_path: std::path::PathBuf,
     }
@@ -1442,7 +1442,15 @@ mod tests {
         service.shutdown().await.unwrap();
     }
 
-    fn scanner_probe_fixture(label: &str, device_id: &str) -> Fixture {
+    pub(super) fn scanner_probe_fixture(label: &str, device_id: &str) -> Fixture {
+        scanner_identify_peer_fixture(label, device_id, Arc::new(NoPeerLinks))
+    }
+
+    pub(super) fn scanner_identify_peer_fixture(
+        label: &str,
+        device_id: &str,
+        peer: Arc<dyn crate::services::channel_service::PeerLinkHandler>,
+    ) -> Fixture {
         let parent = std::env::temp_dir().join(format!("fini-scanner-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&parent).unwrap();
         let db_path = parent.join("fini.db");
@@ -1466,7 +1474,7 @@ mod tests {
         );
         let sessions = Arc::new(TestSessions::default());
         service.handlers.set(LinkHandlers {
-            peer: Arc::new(NoPeerLinks),
+            peer,
             session: sessions.clone(),
         });
         eprintln!("scanner fixture label={label} db={}", db_path.display());

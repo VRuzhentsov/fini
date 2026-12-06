@@ -422,3 +422,236 @@ impl BluetoothChannelService {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ble_gatt::drivers::mock::{MockDriver, MockNetwork};
+    use futures_util::StreamExt;
+    use tokio::sync::{mpsc, Semaphore};
+
+    struct HeldPayload {
+        accepted: mpsc::UnboundedSender<Box<dyn DataLink>>,
+        release: Semaphore,
+        finished: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl crate::services::channel_service::PeerLinkHandler for HeldPayload {
+        async fn accept(&self, link: Box<dyn DataLink>) {
+            assert!(self.accepted.send(link).is_ok());
+            self.release.acquire().await.unwrap().forget();
+            self.finished.notify_one();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn incoming_quic_payload_keeps_scanner_pairing_available() {
+        let (accepted, mut payloads) = mpsc::unbounded_channel();
+        let held = Arc::new(HeldPayload {
+            accepted,
+            release: Semaphore::new(0),
+            finished: Default::default(),
+        });
+        let local = super::super::tests::scanner_identify_peer_fixture(
+            "quic-local",
+            "quic-local",
+            held.clone(),
+        );
+        let remote = super::super::tests::scanner_probe_fixture("quic-remote", "quic-remote");
+        let target = super::super::tests::scanner_probe_fixture("quic-target", "quic-target");
+        target.service.advertiser.set_add_mode(true);
+        let network = MockNetwork::new();
+        let capabilities = ble_gatt::CapabilityReport {
+            central: true,
+            peripheral: true,
+        };
+        let local_link = PeerLink::with_driver(
+            Arc::new(MockDriver::new(
+                PeerAddress("AA:00:00:00:00:61".into()),
+                network.clone(),
+                capabilities,
+            )),
+            PeerLinkConfig::new(local.service.advertiser.advertised_config()),
+        );
+        let mut incoming = local_link.incoming().unwrap();
+        local_link.set_advertising(true).await.unwrap();
+        assert!(local.service.peer_link.set(local_link).is_ok());
+        let remote_link = PeerLink::with_driver(
+            Arc::new(MockDriver::new(
+                PeerAddress("AA:00:00:00:00:62".into()),
+                network.clone(),
+                capabilities,
+            )),
+            PeerLinkConfig::new(remote.service.advertiser.advertised_config()),
+        );
+        let _remote_incoming = remote_link.incoming().unwrap();
+        remote_link.set_advertising(true).await.unwrap();
+        assert!(remote.service.peer_link.set(remote_link).is_ok());
+        let target_link = PeerLink::with_driver(
+            Arc::new(MockDriver::new(
+                PeerAddress("AA:00:00:00:00:63".into()),
+                network,
+                capabilities,
+            )),
+            PeerLinkConfig::new(target.service.advertiser.advertised_config()),
+        );
+        let mut pairing_incoming = target_link.incoming().unwrap();
+        target_link.set_advertising(true).await.unwrap();
+        assert!(target.service.peer_link.set(target_link).is_ok());
+        let ((mut sender, guards), incoming_task) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        remote
+                            .service
+                            .connect_for_pairing(
+                                &local.service.identity.endpoint_id,
+                                "AA:00:00:00:00:61",
+                            )
+                            .await
+                            .unwrap()
+                    },
+                    async {
+                        let channel = incoming.next().await.unwrap().accept().await.unwrap();
+                        local.service.route_inbound(channel).await.unwrap()
+                    },
+                )
+            })
+            .await
+            .expect("the actual incoming QUIC connection opens");
+        drop(guards);
+        let mut payload = tokio::time::timeout(Duration::from_secs(2), payloads.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload.peer_key().as_deref(),
+            Some(remote.service.identity.endpoint_id.as_str())
+        );
+        sender.send(b"before-pairing".to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), payload.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"before-pairing"
+        );
+        payload.send(b"payload-held".to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), sender.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"payload-held"
+        );
+        assert!(
+            !incoming_task.is_finished(),
+            "the incoming QUIC task is still live"
+        );
+        assert_eq!(held.release.available_permits(), 0);
+
+        let scanner = local.service.scanner.clone();
+        let mut events = local.service.bus.subscribe();
+        scanner.set_add_device_mode(true);
+        let scan = tokio::spawn(scanner.clone().run_for_test());
+        let fingerprint = super::super::fingerprint_of("quic-target");
+        let heard = tokio::time::timeout(Duration::from_secs(2), async {
+            while scanner.available.heard_address(fingerprint).is_none() {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            !incoming_task.is_finished(),
+            "the QUIC payload task remains live during discovery"
+        );
+        assert_eq!(held.release.available_permits(), 0);
+        if heard {
+            let ((mut identify, address, identify_guards), channel) =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(
+                        async { scanner.connect_heard_device(fingerprint).await.unwrap() },
+                        async {
+                            pairing_incoming
+                                .next()
+                                .await
+                                .unwrap()
+                                .accept()
+                                .await
+                                .unwrap()
+                        },
+                    )
+                })
+                .await
+                .expect("Scanner Identify opens before the QUIC payload is released");
+            assert_eq!(address, "AA:00:00:00:00:63");
+            identify.send(b"identify-out".to_vec()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), channel.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                b"identify-out"
+            );
+            channel.send(b"identify-in".to_vec()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), identify.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                b"identify-in"
+            );
+            drop(identify);
+            drop(identify_guards);
+            channel.release().await.unwrap();
+            sender.send(b"after-pairing".to_vec()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), payload.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                b"after-pairing"
+            );
+            payload.send(b"still-held".to_vec()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), sender.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                b"still-held"
+            );
+            assert!(
+                !incoming_task.is_finished(),
+                "Identify did not end the incoming QUIC payload task"
+            );
+            assert_eq!(held.release.available_permits(), 0);
+        }
+        scanner.set_add_device_mode(false);
+        scan.abort();
+        let _ = scan.await;
+        drop(sender);
+        drop(payload);
+        held.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), held.finished.notified())
+            .await
+            .unwrap();
+        let local_close = local.service.shutdown().await;
+        let remote_close = remote.service.shutdown().await;
+        let target_close = target.service.shutdown().await;
+        let task_close = tokio::time::timeout(Duration::from_secs(2), incoming_task).await;
+        eprintln!("incoming QUIC heard={heard} local_close={local_close:?} remote_close={remote_close:?} task_close={task_close:?}");
+        assert!(heard, "a retained incoming QUIC payload must not keep the first-frame pairing step and block Scanner discovery for the next Identify");
+        local_close.unwrap();
+        remote_close.unwrap();
+        target_close.unwrap();
+        task_close.unwrap().unwrap();
+    }
+}

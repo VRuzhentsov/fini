@@ -30,7 +30,7 @@ All eight direct SDK entries select the same published change. The integration p
 
 ## Current software checks
 
-- Full Rust library: **146 passed, zero failed, ignored or filtered**. The parent repeated the full run after the naming correction.
+- Full Rust library: **147 passed, zero failed, ignored or filtered**. The parent repeated the final test-only source three times with the normal parallel runner.
 - Scanner composition: **nine cases**, including the original two regressions. The functional correction passed five normal-parallel repetitions. The naming correction passed another normal-parallel run.
 - Normal app/backend and standalone broker compile checks pass. Cargo format and diff checks pass.
 - Normal ARM64 Android packaging now passes, including frontend, Rust, Kotlin and Gradle APK/AAB builds. A further build used locked/offline Cargo dependencies.
@@ -58,7 +58,23 @@ The scanner checks current state under the lock before it starts discovery. Pair
 
 The software proof includes actual SDK metadata Connect, Read and acquired Disconnect gates, failure propagation, later successful recovery, request/accept and bidirectional payload. Tests use the actual Fini Scanner with SDK mock-driver composition, not a copied state predicate.
 
-The SDK cannot await every native scan-stop or pending connection cleanup. Successful software checks do not prove physical radio cleanup. Live-QUIC pairing-step lifetime has source review and compile coverage, but no separate running-QUIC regression.
+The SDK cannot await every native scan-stop or pending connection cleanup. Successful software checks do not prove physical radio cleanup.
+
+The running-QUIC test `incoming_quic_payload_keeps_scanner_pairing_available`
+uses actual Fini incoming routing and accepted payloads over the SDK mock radio.
+While the QUIC task stays live, Scanner discovers a third peer and opens the
+request link used by Identify. Test payloads pass in both directions on that
+link. QUIC payloads still pass afterward. The test does not send the complete
+application Identify exchange.
+Holding the old pairing-step guard for the task's lifetime fails this check.
+The current code passes. Only test composition and assertions were added;
+production code and both original Scanner regression functions remain unchanged.
+
+The first test attempt used the peer already carrying QUIC.
+Identify timed out on the current code. Its cause remains unproved;
+the log is retained as an unresolved same-peer result.
+It is not the guard-lifetime RED result. The final test covers another peer,
+not same-peer hot re-pair, native cleanup, Android execution or Windows execution.
 
 ## Earlier physical results
 
@@ -85,6 +101,7 @@ Hot unpair and re-pair remained failing on those earlier binaries. One attempt t
 
 Original-host evidence is under `~/.cache/agents/`:
 
+- `fini-pr210-live-quic-lifetime/`: original source-only investigation, then the running-QUIC regression, guard-lifetime RED/GREEN logs and three parent full-library runs. The unresolved same-peer attempt remains separate from the final third-peer test.
 - `fini-pr210-discovery-integration/`: original and corrected patches, source hashes, RED/GREEN logs, independent review and parent checks. Original reports remain unchanged. `ste-*` files describe the naming-only correction.
 - `fini-pr210-android-current/`: successful normal ARM64 builds, actual Cargo arguments, source checks and APK/native-library hashes. All tracked files remained unchanged during the build.
 - `fini-pr210-hardware-current/`: Linux build and earlier diagnostic build evidence. Its alternative-identity Android APK is obsolete and must not be installed. The active Android suffix settings now use `.debug`.
