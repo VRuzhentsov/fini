@@ -11,19 +11,22 @@ blockers, major findings, test results and the rules for the next test round.
 The sections after it are earlier BLE and SDK state.
 
 Test state: all known defects re-confirmed on `721e79b`, round 3 (Windows).
-No defect is fixed on this head. Android round 2 did not run: the phone was
-not detected over adb. Only an off-device PR CLI migration ran.
+No defect is fixed on this head. Android round 2 now ran on the Pixel 6 Pro:
+migration ran once, all 620 quest ids and 5 spaces were kept, 132 alarms
+were scheduled on each start, and frontend M1 and M2 were confirmed.
+See "Android round 2: device results (2026-12-06)" below.
 
 Android testing uses only `com.fini.app.debug`. The user rejected alternative
 test identities. The previously created alternative package was uninstalled,
 and its absence was verified.
 
-Current Android state: the owner removed the old debug app by hand. The
-migration test installed `main` `cd8fe8f` as a fresh debug app, then updated
-it to PR `721e79b`. `com.fini.app.debug` now holds the PR build with migrated
-test data. The release app `com.fini.app` is unchanged. Before Android
-round 2, the owner was asked to remove the debug app by hand. Round 2 could
-not reach the phone, so the current state of `com.fini.app.debug` is unknown.
+Current Android state: after the owner explicitly approved removal by the
+agent, only `com.fini.app.debug` was removed. Android round 2 then installed
+`main` `cd8fe8f`, seeded 620 quests, and updated to PR `721e79b`. The debug
+app now holds migrated test data and is stopped. Mobile checks changed one
+test quest title and one quest's order. All seven release APK paths and
+hashes matched before removal, after removal, and after the test round.
+This does not prove equal private release data bytes.
 
 Earlier state: the user explicitly approved removal of the old debug app and its data.
 That app was removed. A fresh current ARM64 debug build was installed
@@ -216,10 +219,11 @@ install): PASS, except the trailing space.
 - After the update, the PR scheduled exactly 4 alarms, with no duplicates
   after the second start. No crash.
 
-Android round 2 (`main` `cd8fe8f` to PR `721e79b`): NOT RUN ON THE DEVICE.
-The phone (serial `19141FDEE00BBU`) did not show in `adb devices` during a
-40 min poll (40 of 40 polls "device not found"). No adb command reached the
-phone. Evidence is under `~/.cache/agents/fini-android-test-2/`.
+Android round 2 first attempt (`main` `cd8fe8f` to PR `721e79b`): NOT RUN
+ON THE DEVICE. The phone (serial `19141FDEE00BBU`) did not show in
+`adb devices` during a 40 min poll (40 of 40 polls "device not found").
+No adb command reached the phone. The continuation below completed the
+device checks. Evidence is under `~/.cache/agents/fini-android-test-2/`.
 
 - Ready for the next try: debug APKs `apk/main-cd8fe8f.apk` (SHA-256
   `504aacbc…`) and `apk/pr-721e79b.apk` (SHA-256 `266c42ec…`), the PR Linux
@@ -234,7 +238,7 @@ phone. Evidence is under `~/.cache/agents/fini-android-test-2/`.
   - Space order and quests: PASS. A plain double trailing space and unicode
     are kept.
   - Trailing space on checklist lines: still present (known defect).
-- Still unchecked on the device:
+- Unchecked on the device at the first attempt (results now follow below):
   - alarms scheduled (`dumpsys alarm`);
   - crashes in logcat;
   - startup time and `dumpsys meminfo` with 620 quests;
@@ -303,6 +307,107 @@ SHA-256 values before any test install:
 
 Read the release APK paths and hashes again before and after the device test.
 These APK hashes do not prove equal private data bytes.
+
+#### Android round 2: device results (2026-12-06)
+
+The owner then explicitly approved removal by the agent. Only
+`com.fini.app.debug` was removed, and its absence was checked. The release
+APK hashes matched before and after removal. The device checks ran from
+17:48 to 18:03 EST on Pixel 6 Pro `19141FDEE00BBU`, over USB.
+
+Both APKs identify as `com.fini.app.debug`. Their versions are
+`0.3.21+dev.cd8fe8f` and `0.3.21+dev.721e79b`, with version code `3021`.
+Both have certificate SHA-256
+`e275d84dd02ff36e04b4e13b11f7fa8cf8f23f5a4776dfbd9ae392f34ec5e517`.
+The APK hashes match the prepared files recorded above.
+
+Procedure: install `main`, start it once, stop it, and pull `fini.db` with
+`run-as`. Apply `scripts/seed.sql` and `scripts/bulk.sql` to the copy in
+Podman. Copy it back while the debug app is stopped. The local and phone
+DB SHA-256 values both were
+`e46a8b2a6e164db80d27bac49aa57e78f76c139888e69c039a954bf4611736d5`.
+Start `main` twice, stop it, then install the PR APK with `adb install -r`.
+Start the PR app twice. Save the stopped app's DB, WAL, SHM, space files,
+and logs after each PR start. Run the PR Linux CLI on the first saved copy
+inside `localhost/fini-android-build:latest`, not on the live phone data.
+
+| Check | Result |
+|---|---|
+| Migration once | PASS. Version 31: `2026-12-06 22:51:56`; version 32: `2026-12-06 22:51:57`. Both timestamps are unchanged after the second start. All three saved DBs pass `integrity_check`. |
+| Spaces | PASS. All 5 ids, names, and orders are kept: Personal, Family, Work, MigTest Beta, MigTest Alpha. |
+| Quests | PASS for all 620 ids. Both the phone UI command and the PR Linux CLI return the same 623 rows (620 ids plus 3 completed repeating days). |
+| Stored SQL | The old quest, space, and occurrence rows are unchanged after migration. Each two-way `EXCEPT` comparison returns 0 differences. |
+| Non-repeating fields | All 558 quests match their old fields after the known checklist marker change and the energy/priority name conversion. The 121 checklist descriptions keep the known extra space. |
+| Repeating quests | All 60 bulk repeating quests keep their non-description fields. Shown checklist ticks are day-specific, not the stored template ticks. The daily control keeps completed days 12-03 and 12-04, and its 12-05 title edit. The weekly control keeps the completed 11-29 day and active 12-06 day. |
+| Trailing space | CONFIRMED. `MT one-time checklist` becomes `Pack list:\n- [x] passport \n- [ ] charger \n- [ ] snacks `. Plain double trailing spaces and `café ✓` are kept. |
+| Reminders and alarms | PASS for scheduling. `main` has 136 reminder rows after startup; the PR has 132. The four removed rows belong to completed, non-repeating quests (Bulk 126, 252, 378, 504). Both PR starts have exactly 132 active debug-package alarms, not 264. |
+| Panic and crash checks | No Rust panic in the collected PR logs. The crash-buffer reads for both debug process ids are empty. BLE scan permission errors are present. |
+| Frontend M1 | CONFIRMED on mobile. Unsaved Focus text is lost after an unrelated quest update; see the trace below. |
+| Frontend M2 | CONFIRMED in mobile store state. A move returns to the old position when the command resolves; see the trace below. |
+| Release app | PASS for APK preservation. All seven APK paths and hashes are unchanged after the round. No release install, removal, launch, or private data read ran. |
+
+PR startup and memory, with 620 quests:
+
+| Measure | First PR start | Second PR start |
+|---|---|---|
+| `am start -W` Activity `TotalTime` | 410 ms | 452 ms |
+| Host time to Vue root and quest text, sampled through the bridge | Not ready at 7.552 s; ready at 9.583 s | Not ready at 7.584 s; ready at 9.604 s |
+| `dumpsys meminfo` total PSS | 343,813 KiB | 327,045 KiB |
+| `dumpsys meminfo` total RSS | 501,976 KiB | 484,156 KiB |
+| `top` process CPU sample | 0.0% | 3.3% |
+
+The Activity time is not the time to show quests. The bridge times include
+host command time and a first 4 s request timeout. They are sampled bounds,
+not exact first-paint times. The CPU values are single samples, not an
+average. The `main` frontend needed a diagnostic module import during the
+check, so this round has no equal natural-start UI baseline for `main`.
+These 620-quest measurements do not replace the Windows 4,930-quest M5 test.
+
+Frontend M1 trace (`evidence/device-r2-fe-m1.json`):
+
+```text
+Focus title: Bulk 140
+Type with no blur: Bulk 140 TYPED-NOT-SAVED; focused=true
+After 3 s, no other write: same text; focused=true
+Update another quest: MT no description (Android r2 edit)
+After 3 s: Bulk 140; focused=true
+```
+
+Frontend M2 trace (`evidence/device-r2-fe-m2.json`):
+
+```text
+moveQuest(last, {before: first}); old position 558
+900 ms: optimistic position 0
+1017 ms: command resolves; position 558
+1077 ms: sampled frame; position 63
+2518 ms: settled position 63
+```
+
+The trace proves the store result. It does not prove a painted frame at
+position 558 or a native drag gesture. The final position follows the
+active display sort, not position 0.
+
+Evidence is under `~/.cache/agents/fini-android-test-2/`:
+
+- `evidence/device-r2-apk-identity-verified.txt`: package versions and certificates.
+- `evidence/device-r2-quest-field-comparison.json`, `device-r2-data-summary.json`,
+  and `device-r2-recurring-comparison.json`: field and day readback.
+- `evidence/device-r2-alarms-summary.json` and the `*-alarms-debug-only.json`
+  files: active alarm counts from the full dumps, not cancellation history.
+  The earlier `*-alarms.txt` files are truncated views; do not count from them.
+- `evidence/device-r2-pr-start1-*` and `device-r2-pr-start2-*`: launch,
+  readiness, memory, CPU, and crash evidence.
+- `evidence/device-r2-release-verification.json`: the seven unchanged release APK hashes.
+- `work/device-r2-main-before-update.tar`, `device-r2-pr-after-start1.tar`,
+  and `device-r2-pr-after-start2.tar`: stopped debug data with WAL and SHM.
+
+Remaining limits: notification delivery and visible toast are not proved.
+`POST_NOTIFICATIONS` is denied on this fresh debug install; no permission
+was changed. Device sync, the 500-file compaction case, CI B1/B2, and the
+owner decisions remain outside this run. No fix was made. No Windows app
+ran. No build or named volume was created. The temporary phone seed copy
+was removed. C: had 17,184,788,480 free bytes at the end, above the stop limit.
+The debug app remains installed and stopped with the test data.
 
 Confirmed by running, minor:
 
