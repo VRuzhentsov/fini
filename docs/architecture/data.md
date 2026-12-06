@@ -5,6 +5,12 @@ composition and SQLite access are in [`db.md`](../db.md). Model and storage
 conversion rules are in [`code-design.md`](code-design.md#objects-own-their-state-and-their-behavior).
 These rules describe the implementation contract, not completed runtime checks.
 
+## Local-first boundary
+
+Fini is local-first. The main app stores and processes data on the device.
+The main app has no cloud database or cloud backend. Device-to-device sync
+preserves local data ownership.
+
 ## Data ownership
 
 1. Loro is the source of truth for spaces and quests. All other data belongs to the device and is not shared: reminders, snoozes, focus history, settings, pairs, channels, mappings. It leaves the device only through a backup export and import.
