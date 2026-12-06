@@ -8,6 +8,13 @@ build and deploy commands are in [`development.md`](development.md),
 
 ## Packages and runtime
 
+- Use only `com.fini.app.debug` for Android development and testing. Preserve
+  `com.fini.app` and its data. Alternative test package identities are not
+  authorized.
+- Before an update, compare the installed debug certificate with the new APK.
+  If they differ, locate the original signing key or its signing workflow.
+  Preserve the installed debug app and data; do not bypass the mismatch with
+  another package identity or by deleting the installed debug app.
 - Package: `com.fini.app` (Play Store release). `make android-debug-deploy` installs the true `debug` buildType as a separate `com.fini.app.debug` package instead (see `src-tauri/gen/android/app/build.gradle.kts`'s `applicationIdSuffix`) -- coexists safely alongside a Play-Store-installed `com.fini.app` on the same device, no certificate conflict, no uninstall ever required. Confirm which one an automation session is actually attached to via `ipc_get_backend_state`'s `app.identifier` before trusting device state.
 - The `mcp___hypothesi_tauri-mcp-server__*` driver_session/webview_*/ipc_* tools can attach to the `com.fini.app.debug` build (it's `devtools`-capable, unlike the Play Store release). Reach for that connection only when genuine IPC-level introspection is actually needed -- prefer plain `adb`/logcat/screenshots for observation and the devtools bridge for interaction otherwise; the tauri-mcp bridge is resource-heavy and should not be the default interaction path.
 - Preferred runtime commands: `make android-devices`, `make android-connect`, `make android-dev`.
