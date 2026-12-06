@@ -6,11 +6,26 @@ Continue Fini PR #210 on the named tracking branch `docs/sync-state-reconciliati
 
 The SDK correction and its Fini integration now pass the software checks. Physical hot unpair and re-pair remains unverified on this source.
 
+Read "Review and test state (2026-12-06)" first. It holds the current
+blockers, major findings, test results and the rules for the next test round.
+The sections after it are earlier BLE and SDK state.
+
+Test state: all known defects re-confirmed on `721e79b`, round 3 (Windows).
+No defect is fixed on this head. Android round 2 did not run: the phone was
+not detected over adb. Only an off-device PR CLI migration ran.
+
 Android testing uses only `com.fini.app.debug`. The user rejected alternative
 test identities. The previously created alternative package was uninstalled,
 and its absence was verified.
 
-The user then explicitly approved removal of the old debug app and its data.
+Current Android state: the owner removed the old debug app by hand. The
+migration test installed `main` `cd8fe8f` as a fresh debug app, then updated
+it to PR `721e79b`. `com.fini.app.debug` now holds the PR build with migrated
+test data. The release app `com.fini.app` is unchanged. Before Android
+round 2, the owner was asked to remove the debug app by hand. Round 2 could
+not reach the phone, so the current state of `com.fini.app.debug` is unknown.
+
+Earlier state: the user explicitly approved removal of the old debug app and its data.
 That app was removed. A fresh current ARM64 debug build was installed
 successfully through wireless ADB. The APK hash on the phone matches the
 built APK. Release APK paths and hashes stayed unchanged before removal,
@@ -32,9 +47,532 @@ The SDK change is published in draft `VRuzhentsov/ble-gatt#46`. Fini's exact dep
 
 All eight direct SDK entries select the same published change. The integration preserves the existing iroh dependency and package-lock file. Cargo changed one Windows dependency edge between packages already in the app lock; Windows execution remains unverified.
 
+## Review and test state (2026-12-06)
+
+### Head
+
+- Reviewed and tested head: `721e79b`. Merge base with `main`: `cd8fe8f`.
+- The backend and frontend reviews are static. Windows and Android tests ran
+  debug builds of this head.
+
+### Blockers
+
+Paths are relative to `src-tauri/src/` for Rust.
+
+- **CI B1:** the CLI tests do not compile with the CI features.
+  `services/cli/tests.rs` (unchanged from `main`, compiled through
+  `cli.service.rs:1375-1377`) calls removed functions `handle_quest`,
+  `handle_space` and `handle_import`. CI uses
+  `BE_FEATURES = 'cli-plane,ui-plane,desktop-updater'`
+  (`scripts/ci-gate.mts:25`, `be-compile` `:298`, `be-unit` `:303`). The
+  "147 passed" run below used `ui-plane,devtools`, which does not compile
+  `cli` (`services/mod.rs:17-19`). Check with
+  `cargo test --features cli-plane,ui-plane,desktop-updater --no-run`.
+- **CI B2:** `npm run lint` fails on the custom ci-gate checks.
+  `scripts/ci-gate.mts:279` (`FileNameRule`) accepts only `.repository.rs`
+  in `repositories/`; `:256-260` (`ImplRule`) requires the removed
+  `Repository` trait. Plan §3 "Deferred tooling cleanup" is not done.
+
+### Major findings: backend
+
+- **M1:** one invalid record or one stray folder stops the data source, the
+  app start and every CLI command. `loro-space-doc.data-source.rs:106-125`,
+  `:242-253`, `:303-327`; `lib.rs:420`.
+- **M2:** orphan cleanup uses the stale in-process doc cache and deletes the
+  other process's new rows. `space.repository.rs:19-35`,
+  `quest.repository.rs:245-273`, `reminder.repository.rs:17-27`.
+- **M3:** migration 32 deletes an existing `spaces/` folder.
+  `services/db/space-docs-import.rs:190-198`.
+- **M4:** the full foreign-key check at each open stops the app and the CLI on
+  any old violation. `services/db.service.rs:290-327`.
+- **M5:** the 1 s comparison costs a full CPU core and stalls the UI with many
+  quests. `lib.rs:556-576`, `space-sync.service.rs:1139-1217`,
+  `space-sync/state.rs:17-50`, `reminder.repository.rs:84`.
+- **M6:** among deleted copies, the smallest `space_id` wins, so restore uses
+  stale data and purge removes newer edits. `quest.repository.rs:23-37`.
+- **M7:** a move between spaces keeps stale day marks in the destination.
+  `quest.repository.rs:450-494`.
+- **M8:** at cutover, edits and deletes not yet synced are settled by Loro
+  peer order, not `updated_at`. `services/db/space-docs-import.rs:200-237`.
+- **M9:** the vector exchange sends updates on any unequal vector and writes
+  redundant update files. `space-sync.service.rs:1029-1053`.
+- **M10:** on Android, update files are compacted only at app start.
+  `lib.rs:555`.
+
+### Major findings: frontend
+
+- **M1:** any quest event resets unsaved text in the open Focus editor.
+  `src/stores/quest.ts:222-226`, `src/components/QuestEditor.vue:44-50`.
+- **M2:** a drag move snaps back; a rebalance costs 2N IPC calls.
+  `src/stores/quest.ts:321-329`.
+- **M3:** per-quest events are not batched; the deleted list is read on every
+  event after one visit. `src/stores/quest.ts:257-299`.
+- **M4:** in the Focus panel, a closed scope sheet leaves the unsaved
+  checklist edit on screen. `src/components/FocusView/ActiveQuestPanel.vue:59-64`, `:274-278`.
+- **M5:** the collapsed Focus card has no checklist ticks.
+  `src/components/FocusView/ActiveQuestPanel.vue:225-227`.
+- **M6:** architecture and feature docs are out of date.
+  `docs/architecture/communication.md:51`, `specs/backup/README.md:19-37`,
+  `specs/space/README.md:12`.
+- **M7:** hand-off files are committed under `docs/handoffs/` (this file and
+  `pr210-physical-worktree-wip.patch`). Move them out of the repository
+  before merge.
+- **M8:** e2e tests do not cover migration, delete against edit, peer alarm
+  cancel or other-version status. `specs/e2e/`.
+
+### Test results
+
+Windows round 1 (`v0.3.21` CLI data, PR debug app and CLI): PASS.
+
+- Migration 32 ran once on first start and wrote `snapshot.bin` for each
+  space. A second start did not run it again.
+- Quests, day marks, plain descriptions, 6 reminders and 3 Focus rows match
+  the `v0.3.21` dump. The old tables are unchanged; `integrity_check` is ok.
+- CLI-started migration, 5 CLIs plus the app at the same first open,
+  downgrade guard (exit 5), Windows paths with spaces and accents, old
+  format 3 archive: PASS.
+- CLI write to app UI: 189-1039 ms. 520 CLI writes with a parallel reader
+  during compaction: 0 errors.
+
+Windows round 2 (`main` debug app data, PR debug app):
+
+- `main` app data to PR app: PASS, 24 of 24 records equal, except the
+  trailing space.
+- Reminders: a migrated reminder fired; reminders of CLI-completed and
+  CLI-deleted quests did not fire. PASS. The toast on screen was not checked.
+- Backup export (format 4) and import into an empty data folder: PASS,
+  76 of 76 records equal.
+- Confirmed by running: backend M1, M2 (space and Focus rows), M3, M4, M5, M7;
+  frontend M1, M2.
+
+Windows round 3 (`main` `cd8fe8f` debug app data, PR `721e79b` debug app and
+CLI). The head did not change since round 2, so no fix was expected.
+
+| Item | Verdict |
+|---|---|
+| Upgrade from `main` app data to the PR app | PASS. Migration ran once; 22 of 25 records equal, the other 3 differ only by the trailing space. |
+| Trailing space | CONFIRMED, on checklists made through app IPC and through the CLI |
+| Backend M1 (stray folder, one invalid record) | CONFIRMED: app exit 101, CLI exit 5 |
+| Backend M2 | CONFIRMED: a) 4 of 4; b) 16 of 40 spaces lost; c) 8 of 40 Focus rows lost |
+| Backend M3 | CONFIRMED, both variants (older `fini.db` restored, `fini.db` deleted) |
+| Backend M4 | CONFIRMED before and after migration, CLI and app |
+| Backend M5 (4 930 quests) | CONFIRMED and severe. The second start is as slow as the first. |
+| Backend M7 | CONFIRMED |
+| Frontend M1 | CONFIRMED |
+| Frontend M2 | CONFIRMED in store state, small and large data |
+| Backup round trip | PASS, 97 of 97 records equal. Count mismatch CONFIRMED (50 against 49). |
+| Failed migration leftover | CONFIRMED |
+| Compiler warnings | Unchanged: app 16 against 1 on `main` (only the LNK4099 linker note); CLI 148 against 40 |
+
+Backend M5, round 3 measurements:
+
+| Measure | `main` app | PR app |
+|---|---|---|
+| Launch to devtools bridge answers | 2.4 s | 47.0 s (1st start), 44.2 s (2nd start) |
+| Launch to quests shown | 4.2 s | 49.3 s (1st start), 46.4 s (2nd start, already migrated) |
+| Idle CPU after a 20 s settle | 0 % | 95-96 % of one core; 95 % at the 2nd start |
+| Working set | 56 MB | 1.11 GB at first paint; 1.49-1.53 GB idle; 1.78 GB at the 2nd start |
+| `space_list` from UI (p50 / max) | 2 / 3 ms | 2 / 3 ms |
+| Find Focus from UI (p50 / max) | 30 / 41 ms | 199 / 226 ms |
+| Full quest list from UI | 73 ms | 244 ms |
+| UI title edit | 7, 3, 3 ms | 39 368 ms, 36 706 ms |
+| UI drag move (`moveQuest`) | - | 23 815 ms |
+| CLI title edit to UI | no live refresh (no baseline) | 19.0 s, 19.6 s, 18.3 s (CLI itself 447-469 ms) |
+
+New findings in round 3:
+
+- **The slow start (46 s) is not the migration.** With 4 930 quests, the
+  already migrated second start also takes 46 s. During that time the
+  devtools bridge does not answer, and the log has no line between the last
+  Loro export and the network listener. The cause is a step in the setup hook
+  or before the first window load (for example the first reconcile or
+  reminder scheduling over all quests), not migration 32.
+- **`main` has no baseline for the CLI-to-app delay.** In the `main` app, a
+  CLI title edit is returned by `get_quests`, but the screen still showed the
+  old title after more than 100 s. The PR adds this refresh: 0.2-1 s on small
+  data, about 19 s on 4 930 quests.
+- **The M2 loss amount varies with timing.** M2b lost 16 of 40 spaces
+  (round 2: 11). M2c lost 8 of 40 Focus rows (round 2: 3).
+- **The failed migration leaves `snapshot.bin` files.** After the M4 failure,
+  the SQL rolls back (`max(version)` stays `00000000000030`), but `spaces/`
+  keeps 4 `snapshot.bin` files in each data folder.
+- **The backup count mismatch comes from a quest with a copy in two
+  spaces.** The M7 quest has a copy in space 1 and in space 3. The manifest
+  and `fini import --inspect` count copies (50); `backup_import` counts ids
+  (49).
+- **The trailing-space fix must not trim a real double trailing space.** The
+  control quest `"Line with two trailing spaces  \nnext line"` kept its double
+  trailing space after migration. A fix that trims all trailing whitespace
+  breaks this quest. Remove only the one space before `<!--k=`.
+
+Not covered in round 3: CI B1 compile check; backend M6, M8, M9, M10; the M2
+reminder-row case; device sync; the toast on screen; Windows ARM64.
+
+Android round 1 (Pixel 6 Pro, `main` `cd8fe8f` to PR `721e79b`, update
+install): PASS, except the trailing space.
+
+- Migration ran once. 5 of 5 spaces and 20 of 20 quests are kept, with
+  repeating days, reminders and Focus.
+- After the update, the PR scheduled exactly 4 alarms, with no duplicates
+  after the second start. No crash.
+
+Android round 2 (`main` `cd8fe8f` to PR `721e79b`): NOT RUN ON THE DEVICE.
+The phone (serial `19141FDEE00BBU`) did not show in `adb devices` during a
+40 min poll (40 of 40 polls "device not found"). No adb command reached the
+phone. Evidence is under `~/.cache/agents/fini-android-test-2/`.
+
+- Ready for the next try: debug APKs `apk/main-cd8fe8f.apk` (SHA-256
+  `504aacbc…`) and `apk/pr-721e79b.apk` (SHA-256 `266c42ec…`), the PR Linux
+  CLI `bin/fini`, and seed SQL `scripts/seed.sql` (round 1 data) plus
+  `scripts/bulk.sql` (600 quests over 5 spaces, 620 quests in total).
+- Off-device result (not an Android result): the PR Linux CLI migrated a copy
+  of the 620-quest `main` DB (`scripts/cli-migrate.sh`,
+  `evidence/cli-offline-migrate.txt`).
+  - Migration once: PASS. One row each for 31 and 32; the second run did not
+    make `spaces/` again.
+  - Time: first command with the migration 513 ms; second command 220 ms.
+  - Space order and quests: PASS. A plain double trailing space and unicode
+    are kept.
+  - Trailing space on checklist lines: still present (known defect).
+- Still unchecked on the device:
+  - alarms scheduled (`dumpsys alarm`);
+  - crashes in logcat;
+  - startup time and `dumpsys meminfo` with 620 quests;
+  - frontend M1 and M2 on mobile;
+  - migration once, space order and quests on the device.
+- Steps to finish the round when the phone is connected (paths relative to
+  `~/.cache/agents/fini-android-test-2/`):
+  1. `adb -s 19141FDEE00BBU shell pm list packages com.fini.app.debug` must
+     be empty. Record the `com.fini.app` hashes (`pm path` and `sha256sum`,
+     `dumpsys package` lastUpdateTime).
+  2. `adb install apk/main-cd8fe8f.apk`, start the app once, stop it. Pull
+     `fini.db` through `run-as`, apply `scripts/seed.sql`, then
+     `scripts/bulk.sql`, push it back and compare the SHA-256.
+  3. Start `main` twice. Then `adb install -r apk/pr-721e79b.apk`. Start the
+     app; measure `am start -W` and `dumpsys meminfo com.fini.app.debug`;
+     collect `dumpsys alarm` and the logcat crash buffer. Start it a second
+     time. Pull the data and read it back with `bin/fini`.
+- Leftover Podman volumes from this round (removal was blocked): the owner
+  can run
+  `wsl -d podman-machine-default -- podman volume rm fini-android-target fini-android-test2-src`.
+
+Confirmed by running, minor:
+
+- Trailing space on each migrated checklist line:
+  `services/db/space-docs-import.rs:274-286`. Windows app path, Windows CLI
+  path and Android.
+- A failed migration leaves written `spaces/<id>/snapshot.bin` files
+  (`r2/d-m4/spaces`). With M4 the folder stays for good.
+- Backup count: the export manifest says `quests: 52`, the import says
+  `quests: 51`. The manifest counts copies in each space (the M7 quest has
+  two); the import counts ids.
+- Build warnings on the Windows MSVC target: app (`ui-plane,devtools`) 16
+  against 0 on `main`; CLI (`cli-plane`) 148 against 40. Windows-only
+  `unused import: File` at `repositories/loro-space-doc.data-source.rs:2`
+  and `services/db/space-docs-import.rs:4`. CLI build:
+  `unexpected cfg condition name: mobile` at `services/reminder.service.rs:5`.
+
+Not reproduced:
+
+- Backend M2 for reminder rows. 30 CLI-created dated quests all kept their
+  reminder. The 1 s compare reloads docs before it reads reminders. The
+  resume reconciler path needs a system resume.
+
+Not covered:
+
+- Backend M6, M8, M9, M10 (Android 500-file compaction was not exercised).
+- Device sync over iroh or Bluetooth on this head.
+- The `v0.3.21` desktop app, Windows toast on screen, Windows ARM64.
+- Android data seeded through the UI or IPC, and Android UI readback.
+
+### Evidence
+
+Windows logs are under `~/.cache/agents/fini-win-test/` (round 2 in
+`r2/logs/`, round 3 in `round3/logs/`). Android evidence is under
+`~/.cache/agents/fini-android-test/` (round 2 in
+`~/.cache/agents/fini-android-test-2/`). The items below are from round 2;
+the round 3 confirmations follow them.
+
+**Backend M1, stray folder.** Migrate a copy, then `mkdir spaces/tmp`.
+
+```text
+CLI (every command): missing text: name            exit 5
+App: panicked … Failed to setup app: error encountered during setup hook:
+     missing text: name                             exit 101
+```
+
+**Backend M1, invalid record.** With `loro-crdt@1.19.1`, write one update
+that sets a quest's `energy` to `"tiny"`.
+
+```text
+CLI quest list --space-id 3 (other space): invalid quest energy   exit 5
+App: setup panic                                                  exit 101
+```
+
+**Backend M2.**
+
+- a) Run `fini space create` while the app runs, then call `space_list` in
+  the app at once. 4 of 4 tries: the row is gone, `spaces/<id>` stays,
+  `space update --id <id>` gives `space … not found`. Control: 3 creates with
+  no app list in 2 s all stay.
+- b) The app creates 40 spaces while `fini space list` runs in a loop
+  (52 runs): 29 rows stay, 40 folders exist. 11 spaces are lost.
+- c) The app creates 40 quests and sets Focus on each while `fini focus get`
+  runs in a loop (73 runs): 37 of 40 quests keep a `focus_history` row.
+  Focus then shows "M2c focus 39", not 40.
+
+**Backend M3.** Migrate a copy with the PR CLI, then create the quest
+"Written after migration" (Loro only).
+
+- Restore an older `fini.db`: migration 32 runs again and rebuilds `spaces/`
+  from SQL. The new quest and its update file are gone, with no message.
+- Delete `fini.db`: 0 quests. Only Personal, Family and Work stay; the custom
+  space folder and all quest docs are deleted.
+
+**Backend M4.** In a copy of the `main` DB, with `foreign_keys=OFF`, insert
+one `quest_occurrences` row for a quest id that does not exist.
+
+```text
+main CLI: exit 0
+PR CLI:   database migration has 1 foreign key violations   exit 5
+PR app:   setup panic                                       exit 101
+```
+
+The same failure occurs on an already migrated DB (version 32).
+
+**Backend M5.** About 4 930 quests created with the `main` CLI in 3 spaces
+(each 10th repeats daily, each 7th has a due time), then the PR app on a
+migrated copy.
+
+| Measure | `main` app | PR app |
+|---|---|---|
+| Idle CPU | 0 % | 98-100 % of one core, constant |
+| Working set | 70 MB | 1.2-1.8 GB |
+| Start until quests show | a few s | about 45 s |
+| `space_list` from UI | 5 ms | 2-7 ms |
+| Find Focus from UI | 31 ms | 121-189 ms |
+| Full quest list from UI | 68 ms | 191 ms |
+| UI title edit (`quest_update`) | - | 39 178 ms |
+| UI drag move (`quest_move`) | - | 38 697 ms |
+| CLI title edit to UI | - | 14.9 s, 19.0 s, 19.1 s |
+
+With the small data set, the PR app uses 0 % idle CPU and 63 MB. A devtools
+eval sent while a command waited on the lock timed out after 30 s.
+
+**Backend M7.**
+
+| Step | Days of the quest |
+|---|---|
+| Create daily quest from 12-04 in space 1 | 12-04 active @1 |
+| Complete 12-04 | 12-04 completed @1, 12-05 active @1 |
+| Move 1 to 3 | 12-04 completed @3, 12-05 active @3 |
+| Reopen 12-04 in space 3 | 12-04 active @3 |
+| Move 3 to 1 | 12-04 completed @1, 12-05 active @1 |
+
+**Frontend M1.** Open the Focus card editor. Type " TYPED-NOT-SAVED" in the
+title, with no blur. After 3 s the text is still there. Run
+`fini quest update` on another quest ("Trip list"). After 3 s the input
+shows "M2c focus 39" again while it has focus. The typed text is lost.
+
+**Frontend M2.** Call the store `moveQuest(last, {before: first})` and sample
+`activeQuests` on each animation frame.
+
+- Small data: position 0 during the call, old position 45 at 10 ms after it
+  resolves, position 0 at 18 ms. No painted frame caught it.
+- 4 930 quests: the call took 38.7 s. A painted frame showed the old position
+  4929; 35 ms later the quest was at 430, not at 0. Position 430 comes from
+  the display sort (`activeOrder`).
+
+**Trailing space.** On `v0.3.21` or `main`, run
+`fini quest create --title "Pack bag" --item headphones --item charger`. Start
+the PR build, then run `fini --json quest get --id <id>`.
+
+```text
+v0.3.21 / main: "- [ ] headphones <!--k=…-->\n…"
+PR:             "- [ ] headphones \n- [ ] charger "
+Android:        "Pack list:\n- [x] passport \n- [ ] charger \n- [ ] snacks "
+```
+
+Fix direction: remove the one space before `<!--k=`. Keep other trailing
+spaces: a plain double trailing space must stay.
+
+**Failed migration leftover.** Start the PR app on the M4 DB. Migration 32
+fails and the SQL rolls back, but `spaces/<id>/snapshot.bin` stays for each
+space in `r2/d-m4/spaces`.
+
+#### Windows round 3 confirmations
+
+Paths are relative to `~/.cache/agents/fini-win-test/round3/`. All four
+debug binaries are kept in `bin/` (hashes in `logs/built-exe-sha256.txt`).
+The apps ran only from `~/.cache/agents/fini-winbuild/e2e/fini-app.exe`
+(`scripts/ra3.sh`), with test data folders set through `FINI_DB_PATH`,
+`FINI_APP_DATA_DIR` and `WEBVIEW2_USER_DATA_FOLDER`. The owner data and
+`Fini.log` hashes match before and after.
+
+**Upgrade and trailing space** (`logs/up-diff.txt`). Start the `main` app on
+an empty folder and seed it with `scripts/main-data.js` (IPC). With the `main`
+CLI, add `quest create --title "Pack bag" --item headphones --item charger`
+and a control quest with the description
+`"Line with two trailing spaces  \nnext line"`. Stop the app, then start the
+PR app two times.
+
+```text
+__diesel_schema_migrations: 31|2026-12-06 20:52:12  32|2026-12-06 20:52:12   (unchanged after the 2nd start)
+run 1: 8 snapshot exports (4 migration + 4 compaction); run 2: 4 (compaction only)
+PRAGMA integrity_check: ok
+main:    "- [ ] headphones <!--k=18f6…-->\n- [ ] charger <!--k=740b…-->"
+PR:      "- [ ] headphones \n- [ ] charger "
+control: "Line with two trailing spaces  \nnext line"   (same on main and PR)
+```
+
+**Backend M1** (`logs/m1-stray.txt`, `logs/m1-badrecord.txt`). Stray folder:
+copy the migrated data, then `mkdir spaces/tmp`. Invalid record:
+`scripts/bad-record-run.sh` writes one update that sets `energy` to `"tiny"`.
+
+```text
+stray:  space list / quest list / focus get: missing text: name   exit=5
+        app: Failed to setup app: … missing text: name            exit=101
+record: quest list --space-id 3 (other space): invalid quest energy  exit=5
+        app: Failed to setup app: … invalid quest energy             exit=101
+```
+
+**Backend M2** (`scripts/m2a3.sh`, `logs/m2a.txt`, `logs/m2b.txt`,
+`logs/m2c.txt`). a) `fini space create`, then app `space_list` at once.
+b) The app creates 40 spaces while `fini space list` runs in a loop. c) The
+app creates 40 quests and sets Focus on each while `fini focus get` runs in a
+loop.
+
+```text
+a) app space_list right after: Personal,Family,Work,R2 Space   (4 of 4 tries)
+   after 2 s: row in CLI space list=0 folder=yes; space update: space 958088c1-… not found
+b) cli space list runs=45; app created 40 spaces; rows left=24; folders=40
+c) cli focus get runs=51 fails=0; new_quests_with_focus_row = 32 (of 40)
+```
+
+**Backend M3** (`scripts/m3-3.sh`, `logs/m3.txt`). Migrate with the PR CLI,
+then create "Written after migration" in the custom space.
+
+```text
+older fini.db restored: 'Written after migration' present: 0   (update file gone, no message)
+fini.db deleted:        quests after reset: 0; only Personal, Family, Work
+```
+
+**Backend M4 and the failed migration leftover** (`scripts/m4-3.sh`,
+`logs/m4.txt`). With `foreign_keys=OFF`, insert a `quest_occurrences` row
+for `'no-such-quest'`.
+
+```text
+pre-migration DB:  main CLI exit=0
+                   PR CLI: database migration has 1 foreign key violations  exit=5
+                   PR app: Failed to setup app: … 1 foreign key violations  exit=101
+migrated DB (32):  PR CLI exit=5; PR app exit=101 (same message)
+after the failure: max(version)=00000000000030; m4/spaces and m4-app/spaces keep 4 snapshot.bin each
+```
+
+**Backend M5** (`logs/m5-main.txt`, `logs/m5-pr.txt`, `logs/m5-pr-2nd.txt`,
+`logs/pr-big.stdout`). Copy the round 2 data set of 4 930 quests to
+`big-main` and `big-pr`. Start the `main` app on `big-main` and the PR app on
+`big-pr`, then start the PR app a second time. The measurements are in "Test
+results". PR startup timeline at the first start:
+
+```text
+20:57:57     launch
+20:57:58-59  migration snapshot exports (Loro)
+             <46 s with no log line>
+20:58:45     [transport][network] listening on [0.0.0.0:45455]
+```
+
+**Backend M7** (`logs/m7.json`).
+
+```text
+completed 12-04 in space 1 -> 2026-12-04:completed@1 2026-12-05:active@1
+moved 1->3                 -> 2026-12-04:completed@3 2026-12-05:active@3
+reopened 12-04 in space 3  -> 2026-12-04:active@3
+moved 3->1                 -> 2026-12-04:completed@1 2026-12-05:active@1   <- completed again
+```
+
+**Frontend M1** (`logs/fe-m1.txt`). Type " TYPED-NOT-SAVED" in the Focus
+card title with no blur, wait 3 s, then run
+`fini quest update --id <Call plumber> --title "Call plumber (CLI edit)"` on
+another quest.
+
+```text
+after 3 s:          "Reminder soon TYPED-NOT-SAVED"  focused=true
+3 s after CLI edit: "Reminder soon"                  focused=true
+```
+
+**Frontend M2** (`logs/fe-m2-small.json`, `logs/fe-m2-big.json`). Call the
+store `moveQuest(last, {before: first})` and sample `activeQuests` on each
+animation frame.
+
+```text
+small: t=0 pos 0; t=9 resolved -> pos 5 (old position); t=18 pos 0
+big:   t=0 pos 0; t=23815 resolved -> pos 4929 (old position); t=23829 pos 430, wanted 0
+```
+
+**Backup count** (`logs/backup-export.json`, `logs/backup-import.json`,
+`logs/backup-diff.txt`). Export all 31 spaces from the PR app, import into an
+empty PR app, then compare the CLI dumps: 97 of 97 records equal.
+
+```text
+export manifest:       "counts":{"spaces":31,"quests":50,"quest_occurrences":4}
+fini import --inspect: "quests": 50
+backup_import result:  {"imported":true,"spaces":31,"quests":49,"quest_occurrences":4}
+```
+
+### Open owner decisions
+
+- **Backend M6:** which deleted copy restore uses. Proposal: the latest
+  `deleted_at`, then `space_id`. This changes the A34 order.
+- **Backend M8:** the cutover rule. Options: require sync of all devices on
+  the old version before the upgrade (release notes, ADR, app text), or on
+  the first merge of a space rewrite each differing quest from the row with
+  the newer `updated_at`.
+- **Frontend M5:** Focus collapsed ticks. Options: restore index-based ticks
+  (D8) with a day-scoped description write, or record the removal in the plan
+  ledger.
+
+### Next round test rules
+
+Windows:
+
+- Run debug builds only from `C:\Users\Will\.cache\agents\fini-winbuild\e2e\fini-app.exe`.
+  The firewall rule "Fini dev build" already allows this path.
+  `~/.cache/agents/fini-winbuild/scripts/build-e2e.sh:18` copies the build
+  there. Never run a Fini build from a new path: Windows then adds a new
+  firewall rule.
+- Set `FINI_DB_PATH`, `FINI_APP_DATA_DIR` and `WEBVIEW2_USER_DATA_FOLDER`
+  below `~/.cache/agents/fini-win-test/` for each run.
+- Use debug builds only. A release build enables autostart
+  (`lib.rs:454-463`), and the autostart entry starts without the test
+  variables, so it migrates the owner's real data.
+- The app always writes logs to `%LOCALAPPDATA%\fini\logs`. Before the first
+  run, copy the owner's `Fini.log` and record its hash and mtime. After the
+  tests, restore it and check the hash.
+- Build only in Podman `localhost/fini-winbuild:local`. Stop when free disk
+  space on C: is below 12 GB.
+
+Android:
+
+- Use only `com.fini.app.debug`. Never install, update or remove
+  `com.fini.app`.
+- Phone: Pixel 6 Pro, serial `19141FDEE00BBU`, over USB. adb:
+  `~/.cache/agents/android-phone/platform-tools/adb.exe`.
+- The auto-mode permission classifier blocks `adb uninstall` and devtools
+  eval scripts. Ask the owner at the start to remove the debug app by hand.
+- Seed data with SQL: stop the app, pull `fini.db` through `run-as`, apply
+  the SQL, push it back and compare the SHA-256. This worked in round 1.
+
+Leftover firewall rules (remove from an admin shell):
+
+```text
+netsh advfirewall firewall delete rule name="fini-app-pr.exe"
+netsh advfirewall firewall delete rule name="fini-app-main.exe"
+```
+
 ## Current software checks
 
-- Full Rust library: **147 passed, zero failed, ignored or filtered**. The parent repeated the final test-only source three times with the normal parallel runner.
+- Full Rust library: **147 passed, zero failed, ignored or filtered**. The parent repeated the final test-only source three times with the normal parallel runner. This run does not compile the `cli` module; with the CI features the tests do not compile (CI B1 above).
 - Scanner composition: **nine cases**, including the original two regressions. The functional correction passed five normal-parallel repetitions. The naming correction passed another normal-parallel run.
 - Normal app/backend and standalone broker compile checks pass. Cargo format and diff checks pass.
 - Normal ARM64 Android packaging now passes, including frontend, Rust, Kotlin and Gradle APK/AAB builds. A further build used locked/offline Cargo dependencies.
