@@ -12,6 +12,15 @@ and its absence was verified. Release and existing debug APK records remained
 unchanged. Updating the existing debug app currently requires its original
 signing key; the available build signer does not match. Preserve its data.
 
+The remaining-key audit is complete. Standard offline Gradle signing reports
+read all five known existing debug keys through read-only mounts. None of their
+public certificate SHA-256 values matches the installed debug app. Earlier
+passwordless PKCS12 listings did not expose those certificates; they were
+inconclusive, not proof of a mismatch. No key was generated or copied, and no
+app or device operation was performed during this audit. The next required input
+is the original signing machine, existing key location or signing workflow.
+This targeted audit does not prove that no other matching key exists.
+
 The SDK change is published in draft `VRuzhentsov/ble-gatt#46`. Fini's exact dependency is in the app and broker manifests and lock files:
 
 - [App manifest](../../src-tauri/Cargo.toml) and [lock file](../../src-tauri/Cargo.lock).
