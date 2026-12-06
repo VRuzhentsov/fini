@@ -536,7 +536,7 @@ backup_import result:  {"imported":true,"spaces":31,"quests":49,"quest_occurrenc
 
 Windows:
 
-- Run debug builds only from `C:\Users\Will\.cache\agents\fini-winbuild\e2e\fini-app.exe`.
+- Run debug builds only from `~/.cache/agents/fini-winbuild/e2e/fini-app.exe`.
   The firewall rule "Fini dev build" already allows this path.
   `~/.cache/agents/fini-winbuild/scripts/build-e2e.sh:18` copies the build
   there. Never run a Fini build from a new path: Windows then adds a new
