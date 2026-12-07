@@ -40,6 +40,26 @@ The bundle layout:
 | `project/uploads/` | Supplemental references (pasted images, grilling notes). |
 | `project/tmp/` | Scratch screenshots. Ignore unless the chat cites them. |
 
+## Work on ble-gatt
+
+Fini depends on `VRuzhentsov/ble-gatt`. Fixes in that repository are part of
+an authorized Fini task when evidence places the defect there. This includes
+necessary SDK interface changes that directly fix the defect.
+
+1. Trace the Fini failure to the exact SDK source selected by its manifest and lock file.
+2. Read the SDK repository instructions. Change its writable source checkout, not a dependency or vendor cache.
+3. Use a named SDK branch and a separate SDK pull request. Reuse a suitable open SDK pull request.
+4. When the previous SDK pull request is merged, open a follow-up pull request for the new fix.
+5. Put the fix in the object that owns the behavior. Follow the SDK architecture and keep unrelated behavior unchanged.
+6. Prove the SDK fix and its use in Fini. Preserve other peers, server work, native bounds and user data.
+7. Commit and push the verified SDK change. Link its pull request from the active Fini pull request.
+8. Update Fini to the exact verified SDK revision and update its lock files through the normal tools.
+9. Report SDK checks, Fini checks and hardware checks as separate results. Keep missing checks explicit.
+
+Treat this dependency work as the same authorized task, not a new scope
+approval. Keep merge, release, destructive operations and device-security
+changes subject to their own approval rules.
+
 ## No legacy in alpha
 
 Fini is in open alpha and has not been publicly released. Treat the current source and schema as the only supported contract: do not add, preserve, or test legacy compatibility for prior Energy/Priority values, sync payloads, backup formats, migrations, or rollback paths unless the user explicitly directs it.
