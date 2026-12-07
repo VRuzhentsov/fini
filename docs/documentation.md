@@ -22,7 +22,7 @@ All documents are in `docs/`:
 
 | Kind | Place |
 |---|---|
-| Architecture: how a part of the app works | `docs/architecture/<part>.md` (for example `communication.md`) |
+| Architecture: the target design of a part of the app | `docs/architecture/<part>.md` (for example `communication.md`) |
 | How code is shaped, in all parts of the app | `docs/architecture/code-design.md` |
 | Data ownership and space-document storage | [`architecture/data.md`](architecture/data.md) |
 | Code style rules, backend and frontend | [`code-style.md`](code-style.md) |
@@ -42,6 +42,21 @@ A README or a companion spec next to the code is an older form. When you
 change one, move its content to the right place in `docs/`, delete it from the
 code tree, and update the links to it. Do not start new docs next to code.
 
+## Target design
+
+Documentation defines the approved target design, not a description of the
+current code. State responsibilities, boundaries, behavior contracts,
+constraints and the reasons for design decisions.
+
+Keep details that code or config already defines in that code or config.
+Link to it instead of repeating field lists, event variants, function
+signatures or control flow. Include a code detail only when it explains a
+design rule or an external contract.
+
+Keep differences between the target design and implementation explicit.
+Record unfinished work and verification results in plans, handoffs or pull
+requests. A gap in the code does not change the target design.
+
 ## How to write
 
 - Write in STE (ASD-STE100): read `docs/naming.md` first. Use short sentences,
@@ -49,8 +64,6 @@ code tree, and update the links to it. Do not start new docs next to code.
   technical noun or verb that is not in the STE dictionary must be in
   `docs/glossary.md`.
 - One place for each topic. Other documents link to it; they do not repeat it.
-- Write what the code does now. Put what is not done yet in a short "Not done
-  yet" section, not between the facts.
 - Name code by its real names (types, functions, files), so that a reader can
   find it.
 - Keep docs simple and quick to read. Write only the critical, high-level
@@ -70,8 +83,6 @@ code tree, and update the links to it. Do not start new docs next to code.
 
 - Write a rule in general words. Do not name the incident that caused it.
 - Do not add a condition that the rule does not need.
-- Keep facts that code or config already holds in that code or config. The
-  document links to it.
 - Refer to the manifest (`Cargo.toml`, `package.json`) for versions. Keep
   versions, tags and commit hashes out of docs.
 - Base each rule on a source or on a decision that was made. Do not invent
