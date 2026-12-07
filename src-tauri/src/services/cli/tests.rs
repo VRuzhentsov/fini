@@ -550,8 +550,10 @@ fn top_level_import_inspect_emits_manifest_json_without_mutating_target_db() {
             .expect("create backup archive");
         drop(source);
 
+        // One test connection closes and checkpoints the WAL before the file comparison.
+        // A larger pool can still close a connection on a worker after this context drops.
         let target = CliContext::from_pool(
-            DbPool::open(&target_db_path).expect("open target database"),
+            DbPool::open_for_test(&target_db_path),
             target_dir.path().to_path_buf(),
         )
         .unwrap_or_else(|err| panic!("create target context: {}", err.message));
@@ -565,6 +567,8 @@ fn top_level_import_inspect_emits_manifest_json_without_mutating_target_db() {
             })
             .expect("seed target database");
         drop(target);
+        assert!(!target_db_path.with_extension("db-wal").exists());
+        assert!(!target_db_path.with_extension("db-shm").exists());
         let target_before =
             std::fs::read(&target_db_path).expect("read target database before inspect");
 
@@ -598,6 +602,8 @@ fn top_level_import_inspect_emits_manifest_json_without_mutating_target_db() {
         assert_eq!(parsed["valid"], true);
         assert_eq!(parsed["manifest"]["counts"]["spaces"], 1);
         assert_eq!(parsed["manifest"]["spaces"][0]["id"], "inspect-space");
+        assert!(!target_db_path.with_extension("db-wal").exists());
+        assert!(!target_db_path.with_extension("db-shm").exists());
         let target_after =
             std::fs::read(&target_db_path).expect("read target database after inspect");
         assert_eq!(
