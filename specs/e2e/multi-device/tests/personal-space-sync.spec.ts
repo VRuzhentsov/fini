@@ -7,7 +7,6 @@ import { pollUntil } from '../helpers/dom.ts';
 import {
   syncPersonalSpace,
   expectNoIncomingSpaceSyncDialog,
-  openDeviceDetailsFromSettings,
   waitForPersonalLastSyncedLabel,
 } from '../helpers/personal-sync.ts';
 
@@ -49,7 +48,7 @@ test('already mapped Personal space does not prompt again during automatic sync'
   await expectNoIncomingSpaceSyncDialog(testDeviceB);
 });
 
-test('ending and re-enabling Personal sync records the end then syncs again', async ({ testDeviceA, testDeviceB }) => {
+test('ending Personal sync keeps peer permission and re-enabling syncs again', async ({ testDeviceA, testDeviceB }) => {
   const [syncedA, syncedB] = await pairTestDevices([testDeviceA, testDeviceB], { pairInUi: true });
 
   await syncPersonalSpace(testDeviceA, syncedB.identity.device_id, testDeviceB, syncedA.identity.device_id);
@@ -65,23 +64,12 @@ test('ending and re-enabling Personal sync records the end then syncs again', as
   expect(localStatus.mapped_space_ids).not.toContain(PERSONAL_SPACE_ID);
   expect(localStatus.end_of_sync_at_by_space[PERSONAL_SPACE_ID]).toBeTruthy();
 
-  // The open session must deliver the stored end to the peer.
-  const endedStatus = await pollUntil(
-    'peer records the end of Personal sync',
-    async () => {
-      const status = await testDeviceB.invoke<{
-        mapped_space_ids: string[];
-        end_of_sync_at_by_space: Record<string, string | null>;
-      }>('space_sync_status', { peerDeviceId: syncedA.identity.device_id });
-      if (status.mapped_space_ids.includes(PERSONAL_SPACE_ID)) {
-        return false;
-      }
-      return status;
-    },
-  );
-  expect(endedStatus.mapped_space_ids).not.toContain(PERSONAL_SPACE_ID);
-  expect(endedStatus.end_of_sync_at_by_space[PERSONAL_SPACE_ID])
-    .toBe(localStatus.end_of_sync_at_by_space[PERSONAL_SPACE_ID]);
+  const peerStatus = await testDeviceB.invoke<{
+    mapped_space_ids: string[];
+    end_of_sync_at_by_space: Record<string, string | null>;
+  }>('space_sync_status', { peerDeviceId: syncedA.identity.device_id });
+  expect(peerStatus.mapped_space_ids).toContain(PERSONAL_SPACE_ID);
+  expect(peerStatus.end_of_sync_at_by_space[PERSONAL_SPACE_ID]).toBeNull();
 
   const title = `Personal sync resumed ${Date.now()}`;
   const created = await testDeviceA.invoke<Quest>('quest_create', {
@@ -99,12 +87,7 @@ test('ending and re-enabling Personal sync records the end then syncs again', as
     peerDeviceId: syncedB.identity.device_id,
     mappedSpaceIds: [PERSONAL_SPACE_ID],
   });
-  await openDeviceDetailsFromSettings(testDeviceB, syncedA.identity.device_id);
-  await testDeviceB.page.waitForSelector(
-    `[data-testid="incoming-space-sync-dialog"][data-dialog-kind="approve"][data-peer-device-id="${syncedA.identity.device_id}"][data-space-id="${PERSONAL_SPACE_ID}"]`,
-    60_000,
-  );
-  await testDeviceB.page.click('[data-testid="approve-space-sync"]');
+  await expectNoIncomingSpaceSyncDialog(testDeviceB);
 
   expect(await waitForQuest(testDeviceB, created.id, title)).toMatchObject({
     id: created.id,

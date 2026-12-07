@@ -26,6 +26,8 @@ discussion. Later approved decisions refine the design:
   the collapsed Focus card. A repeating quest's tick changes its shown day.
 - Interrupted migration recovery uses durable ownership and exact file
   hashes. It preserves unrelated files and changed output.
+- Sync permission stays local to each device. A peer rejects a session that
+  its own permission does not allow; remote messages do not change that setting.
 
 The lasting contracts are in the [data architecture](../architecture/data.md)
 and [communication architecture](../architecture/communication.md). Read

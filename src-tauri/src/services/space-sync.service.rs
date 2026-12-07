@@ -157,7 +157,6 @@ struct Sessions {
     incoming_updates: Vec<(String, String, Vec<u8>)>,
     incoming_vectors: Vec<(String, String, Vec<u8>)>,
     incoming_space_mapping_updates: HashMap<String, IncomingSpaceMappingUpdate>,
-    incoming_space_sync_ends: HashMap<String, IncomingSpaceSyncEnd>,
 }
 
 type LocalRows = (
@@ -718,6 +717,7 @@ impl SpaceSyncService {
     ) -> Option<u32> {
         let mut close_code = None;
         let kind = link.kind();
+        let mut partial_updates = HashMap::new();
 
         // Our own Bluetooth address, for the peer's diagnostics, once for
         // each Network session.
@@ -732,23 +732,6 @@ impl SpaceSyncService {
             }
         }
 
-        // Mapping ends are durable rows, sent at each session start.
-        if let Ok(rows) = self.mappings.rows(peer_device_id) {
-            for (space_id, _, ended_at, _) in rows {
-                if let Some(ended_at) = ended_at {
-                    if send_frame(
-                        link.as_mut(),
-                        &PeerFrame::SpaceSyncEnd { space_id, ended_at },
-                    )
-                    .await
-                    .is_err()
-                    {
-                        self.release_session(peer_device_id, kind);
-                        return link.close_code();
-                    }
-                }
-            }
-        }
         let mut comparison = tokio::time::interval(COMPARE_INTERVAL);
 
         loop {
@@ -769,11 +752,26 @@ impl SpaceSyncService {
                             break;
                         }
                     };
-                    self.receive_frame(frame, link.as_mut(), peer_device_id).await;
+                    if !self.channels.is_enabled(peer_device_id, kind) {
+                        link.close(CLOSE_BYE, "bye");
+                        break;
+                    }
+                    self.receive_frame(frame, link.as_mut(), peer_device_id, &mut partial_updates).await;
                 }
                 Some(command) = rx.recv() => {
                     match command {
                         SessionCommand::Forward(frame) => {
+                            // A queued frame cannot keep an ended local mapping alive.
+                            let allowed = self.channels.is_enabled(peer_device_id, kind) && match &frame {
+                                PeerFrame::SpaceVersionVector { space_id, .. }
+                                | PeerFrame::SpaceUpdates { space_id, .. } =>
+                                    self.mappings.is_active(peer_device_id, space_id).unwrap_or(false),
+                                PeerFrame::SpaceMappingUpdate { mapped_space_ids, .. } =>
+                                    mapped_space_ids.iter().all(|id|
+                                        self.mappings.is_active(peer_device_id, id).unwrap_or(false)),
+                                _ => true,
+                            };
+                            if !allowed { continue; }
                             if send_frame(link.as_mut(), &frame).await.is_err() {
                                 break;
                             }
@@ -804,6 +802,7 @@ impl SpaceSyncService {
         frame: PeerFrame,
         _link: &mut dyn DataLink,
         peer_device_id: &str,
+        partial_updates: &mut HashMap<String, IncomingSpaceUpdates>,
     ) {
         match frame {
             PeerFrame::SpaceVersionVector { space_id, version_vector } => {
@@ -814,9 +813,28 @@ impl SpaceSyncService {
                 }
                 self.wake.notify_one();
             }
-            PeerFrame::SpaceUpdates { space_id, updates } => {
-                if !self.mappings.is_active(peer_device_id, &space_id).unwrap_or(false) { return; }
+            PeerFrame::SpaceUpdates { space_id, updates, update_id, offset, total_len } => {
+                if !self.mappings.is_active(peer_device_id, &space_id).unwrap_or(false) {
+                    partial_updates.remove(&space_id);
+                    return;
+                }
                 let Ok(bytes) = STANDARD.decode(updates) else { return; };
+                if offset == 0 {
+                    partial_updates.insert(space_id.clone(), IncomingSpaceUpdates {
+                        update_id: update_id.clone(), total_len, bytes: Vec::new(),
+                    });
+                }
+                let Some(partial) = partial_updates.get_mut(&space_id) else { return; };
+                if partial.update_id != update_id { return; }
+                if partial.total_len != total_len || partial.bytes.len() != offset
+                    || bytes.is_empty() || bytes.len() > total_len.saturating_sub(offset)
+                {
+                    partial_updates.remove(&space_id);
+                    return;
+                }
+                partial.bytes.extend_from_slice(&bytes);
+                if partial.bytes.len() != total_len { return; }
+                let bytes = partial_updates.remove(&space_id).unwrap().bytes;
                 if let Ok(mut sessions) = self.sessions.lock() {
                     sessions.incoming_updates.push((peer_device_id.to_string(), space_id, bytes));
                 }
@@ -836,14 +854,6 @@ impl SpaceSyncService {
                 }
                 // The frontend takes it.
                 self.bus.publish(Event::SpaceMappingRequestsChanged);
-            }
-            PeerFrame::SpaceSyncEnd { space_id, ended_at } => {
-                let key = format!("{peer_device_id}:{space_id}");
-                let end = IncomingSpaceSyncEnd { from_device_id: peer_device_id.to_string(), space_id, ended_at };
-                if let Ok(mut sessions) = self.sessions.lock() {
-                    sessions.incoming_space_sync_ends.insert(key, end);
-                }
-                self.wake.notify_one();
             }
             PeerFrame::BluetoothAddressUpdate { address } => {
                 let Some(address) = crate::services::device_service::normalize_bluetooth_address(&address) else {
@@ -1004,30 +1014,13 @@ impl SpaceSyncService {
         if self.activity_ready() {
             start_sync_service_once();
         }
-        let (ends, vectors, updates) = {
+        let (vectors, updates) = {
             let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
             (
-                sessions
-                    .incoming_space_sync_ends
-                    .drain()
-                    .map(|(_, v)| v)
-                    .collect::<Vec<_>>(),
                 std::mem::take(&mut sessions.incoming_vectors),
                 std::mem::take(&mut sessions.incoming_updates),
             )
         };
-        for end in ends {
-            if self
-                .mappings
-                .rows(&end.from_device_id)?
-                .iter()
-                .any(|(id, _, _, enabled_at)| id == &end.space_id && end.ended_at > *enabled_at)
-            {
-                self.mappings
-                    .stop(&end.from_device_id, &[end.space_id], &end.ended_at)?;
-                self.bus.publish(Event::SpaceMappingRequestsChanged);
-            }
-        }
         for (peer, space, bytes) in vectors {
             if !self.mappings.is_active(&peer, &space)? {
                 continue;
@@ -1044,13 +1037,22 @@ impl SpaceSyncService {
             } else {
                 let updates = self.docs.export_updates(&space, &bytes)?;
                 if !updates.is_empty() {
-                    self.queue_for_peer(
-                        &peer,
-                        PeerFrame::SpaceUpdates {
-                            space_id: space.clone(),
-                            updates: STANDARD.encode(updates),
-                        },
-                    );
+                    let update_id = uuid::Uuid::new_v4().to_string();
+                    // Encoding expands the bytes. Half the frame budget leaves
+                    // room for base64 and the JSON envelope on both channels.
+                    let chunk_len = crate::services::channel_service::iroh_link::MAX_FRAME_LEN / 2;
+                    for (index, chunk) in updates.chunks(chunk_len).enumerate() {
+                        self.queue_for_peer(
+                            &peer,
+                            PeerFrame::SpaceUpdates {
+                                space_id: space.clone(),
+                                updates: STANDARD.encode(chunk),
+                                update_id: update_id.clone(),
+                                offset: index * chunk_len,
+                                total_len: updates.len(),
+                            },
+                        );
+                    }
                 }
                 self.send_vector(&peer, &space)?;
             }
@@ -1384,11 +1386,13 @@ impl SpaceSyncService {
         }
         let mapped =
             mapping::set_mappings(&self.devices, &self.spaces, &self.mappings, peer, desired)?;
-        for (space_id, _, ended_at, _) in self.mappings.rows(peer)? {
-            if before.contains(&space_id) {
-                if let Some(ended_at) = ended_at {
-                    self.queue_for_peer(peer, PeerFrame::SpaceSyncEnd { space_id, ended_at });
-                }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(frames) = sessions.pending_frames.get_mut(peer) {
+                frames.retain(|frame| match frame {
+                    PeerFrame::SpaceVersionVector { space_id, .. }
+                    | PeerFrame::SpaceUpdates { space_id, .. } => mapped.contains(space_id),
+                    _ => true,
+                });
             }
         }
         let custom = mapping::custom_space_descriptors(&self.spaces, &requested)?;
@@ -1672,11 +1676,12 @@ pub struct IncomingSpaceMappingUpdate {
     pub sent_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IncomingSpaceSyncEnd {
-    pub from_device_id: String,
-    pub space_id: String,
-    pub ended_at: String,
+/// A session owns its partial transfers. Disconnecting discards them; the
+/// next version-vector comparison resends the still-missing durable updates.
+struct IncomingSpaceUpdates {
+    update_id: String,
+    total_len: usize,
+    bytes: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -1891,9 +1896,14 @@ mod tests {
         let frame = || PeerFrame::SpaceUpdates {
             space_id: "1".to_string(),
             updates: STANDARD.encode(&updates),
+            update_id: "update".to_string(),
+            offset: 0,
+            total_len: updates.len(),
         };
         let mut link = Link::default();
-        f.service.receive_frame(frame(), &mut link, "peer-a").await;
+        f.service
+            .receive_frame(frame(), &mut link, "peer-a", &mut HashMap::new())
+            .await;
         f.service.compare().unwrap();
         assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
         assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
@@ -1908,12 +1918,16 @@ mod tests {
         f.service.compare().unwrap();
         assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
         f.service.devices.update("peer-b", "Peer B", None).unwrap();
-        f.service.receive_frame(frame(), &mut link, "peer-b").await;
+        f.service
+            .receive_frame(frame(), &mut link, "peer-b", &mut HashMap::new())
+            .await;
         f.service.compare().unwrap();
         assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
         assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
         let other_space = f.service.docs.version_vector("2").unwrap();
-        f.service.receive_frame(frame(), &mut link, "peer-a").await;
+        f.service
+            .receive_frame(frame(), &mut link, "peer-a", &mut HashMap::new())
+            .await;
         assert_eq!(f.service.sessions.lock().unwrap().incoming_updates.len(), 1);
         f.service.compare().unwrap();
         assert_eq!(f.service.quests.get(&quest.id).unwrap(), quest);
@@ -1941,9 +1955,9 @@ mod tests {
         assert!(!f.service.has_queued_frames("peer-a"));
     }
 
-    /// The mapping row, not an outbox, survives restart and drives session start.
+    /// A device keeps its local permission after restart without changing its peer.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ending_a_sync_is_kept_until_the_peer_hears_of_it() {
+    async fn ending_a_sync_is_local_and_survives_restart() {
         let f = Fixture::new();
         let session = f.reachable();
         f.service
@@ -1959,7 +1973,7 @@ mod tests {
         let rows = f.service.mappings.rows("peer-a").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "1");
-        let ended_at = rows[0].2.clone().expect("durable end");
+        assert!(rows[0].2.is_some());
         assert!(f.service.list_mappings("peer-a").unwrap().is_empty());
         let reopened = Fixture::open(&f.app_dir);
         assert_eq!(reopened.service.mappings.rows("peer-a").unwrap(), rows);
@@ -1972,15 +1986,11 @@ mod tests {
             .start_session(Box::new(link), rx, "peer-a")
             .await;
         let frames = frames.lock().unwrap();
-        assert_eq!(frames.len(), 1);
-        assert!(
-            matches!(&frames[0], PeerFrame::SpaceSyncEnd { space_id, ended_at: actual }
-            if space_id == "1" && actual == &ended_at)
-        );
+        assert!(frames.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn syncing_a_space_again_drops_its_undelivered_end() {
+    async fn syncing_a_space_again_clears_its_local_end() {
         let f = Fixture::new();
         let session = f.reachable();
         f.service
@@ -2016,7 +2026,7 @@ mod tests {
             .await;
         assert!(
             frames.lock().unwrap().is_empty(),
-            "the old end must not reach the new session"
+            "session start must not change the peer's permission"
         );
     }
 

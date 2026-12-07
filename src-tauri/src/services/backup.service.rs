@@ -479,6 +479,25 @@ pub fn import_backup(
             .get(&(kind, id))
             .is_some_and(|choice| *choice == "local")
     };
+    let selected = Archive::selected_quests(&archive.quests);
+    let mut skipped_moved_ids = HashSet::new();
+    // Reject moved-id restoration before creating spaces or writing archive values.
+    for source in &selected {
+        let Some(local) = quests.find_stored_record(&source.id)? else {
+            continue;
+        };
+        if local.moved_to.is_none() {
+            continue;
+        }
+        if keep_local("quest", &source.id) {
+            skipped_moved_ids.insert(source.id.clone());
+        } else if source.moved_to.is_none() {
+            return Err(format!(
+                "cannot restore moved quest {} from a backup; keep the local quest to skip it",
+                source.id
+            ));
+        }
+    }
     for source in &archive.spaces {
         let target = &map[&source.id];
         if !local_spaces.iter().any(|space| &space.id == target) {
@@ -487,7 +506,6 @@ pub fn import_backup(
             spaces.create_space(&space)?;
         }
     }
-    let selected = Archive::selected_quests(&archive.quests);
     let mut imported_ids = HashSet::new();
     for source in &selected {
         if keep_local("quest", &source.id) {
@@ -503,6 +521,7 @@ pub fn import_backup(
         if !selected
             .iter()
             .any(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
+            || skipped_moved_ids.contains(&mark.quest_id)
             || keep_local("quest_occurrence", &mark.sync_id())
         {
             continue;
@@ -928,13 +947,16 @@ fn list_conflicts(
         };
         let mut backup = source.clone();
         backup.space_id = destination.clone();
-        if let Some(local) = quests.find_stored(&backup.id)? {
+        if let Some(local) = quests.find_stored_record(&backup.id)? {
             if local != backup {
                 result.push(BackupConflict {
                     entity_type: "quest".to_string(),
                     id: backup.id.clone(),
                     title: backup.title.clone(),
-                    local_summary: format!("{} ({})", local.title, local.status),
+                    local_summary: match &local.moved_to {
+                        Some(id) => format!("{} (moved to {})", local.title, id),
+                        None => format!("{} ({})", local.title, local.status),
+                    },
                     backup_summary: format!("{} ({})", backup.title, backup.status),
                     local: serde_json::to_value(local).map_err(|error| error.to_string())?,
                     backup: serde_json::to_value(backup).map_err(|error| error.to_string())?,

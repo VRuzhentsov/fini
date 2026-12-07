@@ -248,17 +248,27 @@ settle, and periodically while connected. They exchange missing document updates
 and can relay edits received from another pair. CLI writes enter this flow
 through the app's local update import; the CLI runs no sync sessions.
 
+A space history can exceed the channel's frame limit. Updates travel in
+bounded frames, including encoding overhead. A partial transfer changes no
+document. After a disconnect, version comparison finds the still-missing data.
+
 Pair or channel changes end sessions whose permission is gone and start eligible
 connections. Discovery facts and session changes wake sync work. Android
 Bluetooth work waits for the Activity; this is not a background-reconnect
 guarantee.
 
+Each device owns its sync permission. Enabling sync lets that device try to
+connect; the peer accepts only when its own permission allows the session.
+Disabling sync closes the local session. The peer keeps its own setting and
+rejects attempts while sync is off there. Devices exchange data and session
+results, not commands to enable or disable sync on the other device.
+
 ## Spaces that a pair syncs
 
 A pair syncs only the spaces that the two devices map.
 
-- A mapping is for one pair and one space. The two devices keep the same
-  mapping state.
+- A mapping is a local permission for one pair and one space. Each device
+  keeps its own mapping state and checks it before sending or importing data.
 - One device asks to sync a space. The other device shows the request, and
   the person approves one space at a time.
 - A built-in space has the same id on the two devices. A custom space can
@@ -266,8 +276,9 @@ A pair syncs only the spaces that the two devices map.
   (`space_sync_resolve_custom_space_mapping`).
 - A new mapping compares the space documents and sends the missing updates.
   Later comparisons send further changes in the background.
-- To stop, one device ends the mapping. The two devices write
-  `end_of_sync_at`.
+- To stop, a device ends its own mapping. The peer keeps its permission.
+  Re-enabling a local mapping needs no new approval while the peer still
+  permits that space. Mapping timestamps are local history, not peer ordering.
 - The approval is for the pair and the space, not for a channel. A change of
   channel, a reconnect, or a tick does not ask again.
 

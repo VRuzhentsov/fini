@@ -133,9 +133,12 @@ impl QuestRepository {
     }
     pub fn find_stored(&self, id: &str) -> Result<Option<Quest>, String> {
         Ok(self
-            .docs
-            .get_quest(id)?
+            .find_stored_record(id)?
             .filter(|quest| quest.moved_to.is_none()))
+    }
+    /// Include moved deletion records when comparing an archive with local data.
+    pub(crate) fn find_stored_record(&self, id: &str) -> Result<Option<Quest>, String> {
+        self.docs.get_quest(id)
     }
     pub fn get_quest_space(&self, id: &str) -> Result<(Quest, Space), String> {
         let quest = self.get(id)?;

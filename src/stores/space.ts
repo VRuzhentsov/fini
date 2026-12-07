@@ -58,7 +58,12 @@ export const useSpaceStore = defineStore("space", () => {
     const space = await invoke<Space>("space_create", {
       input: { name, item_order },
     });
-    spaces.value.push(space);
+    const index = spaces.value.findIndex((s) => s.id === space.id);
+    if (index === -1) {
+      spaces.value.push(space);
+    } else {
+      spaces.value[index] = space;
+    }
     return space;
   }
 

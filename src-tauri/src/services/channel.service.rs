@@ -335,6 +335,9 @@ pub mod codec {
             let frame = PeerFrame::SpaceUpdates {
                 space_id: "1".to_string(),
                 updates: "AAECA/8=".to_string(),
+                update_id: "update".to_string(),
+                offset: 0,
+                total_len: 5,
             };
             let bytes = encode_frame(&frame).expect("encode");
             let envelope: FrameEnvelope = serde_json::from_slice(&bytes).unwrap();
@@ -344,12 +347,13 @@ pub mod codec {
             assert_eq!(
                 inner,
                 serde_json::json!({
-                    "type": "space_updates", "space_id": "1", "updates": "AAECA/8="
+                    "type": "space_updates", "space_id": "1", "updates": "AAECA/8=",
+                    "update_id": "update", "offset": 0, "total_len": 5
                 })
             );
             let decoded = decode_frame(&bytes).expect("decode");
             assert!(
-                matches!(decoded, PeerFrame::SpaceUpdates { space_id, updates }
+                matches!(decoded, PeerFrame::SpaceUpdates { space_id, updates, .. }
                 if space_id == "1" && updates == "AAECA/8=")
             );
         }
@@ -507,8 +511,9 @@ pub mod iroh_link {
     /// is no auth frame (2026-10-13: TLS only). Version 5: a repeating quest is
     /// one quest with its occurrence marks (ADR-0012 D11). Version 6: a
     /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
-    /// space version vectors and Loro updates replace entity events.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/7";
+    /// space version vectors and Loro updates replace entity events. Version 8:
+    /// updates travel in chunks; sync permission stays local to each device.
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/8";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.
@@ -528,10 +533,9 @@ pub mod iroh_link {
             .build()
     }
 
-    /// Largest frame accepted from a peer. A full sync batch is far below this;
-    /// the cap stops a broken or hostile peer from making this device allocate
-    /// without bound.
-    const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+    /// Largest frame accepted from a peer. Space history travels in smaller
+    /// chunks, including its base64 encoding and JSON envelope.
+    pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
     /// How long a closing link waits for the peer to take what was sent last.
     /// Dropping a QUIC connection discards data still in flight, which would
@@ -667,6 +671,9 @@ pub mod iroh_link {
         }
 
         async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            if payload.len() > MAX_FRAME_LEN {
+                return Err(format!("frame is over the {MAX_FRAME_LEN}-byte limit"));
+            }
             let send = self.send.as_mut().ok_or("link closed")?;
             let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
             let mut framed = Vec::with_capacity(4 + payload.len());
@@ -800,15 +807,19 @@ pub enum PeerFrame {
         version_vector: String,
     },
     #[serde(rename = "space_updates")]
-    SpaceUpdates { space_id: String, updates: String },
+    SpaceUpdates {
+        space_id: String,
+        updates: String,
+        update_id: String,
+        offset: usize,
+        total_len: usize,
+    },
     #[serde(rename = "space_mapping_update")]
     SpaceMappingUpdate {
         mapped_space_ids: Vec<String>,
         custom_spaces: Vec<CustomSpaceDescriptor>,
         sent_at: String,
     },
-    #[serde(rename = "space_sync_end")]
-    SpaceSyncEnd { space_id: String, ended_at: String },
     /// This device's own Bluetooth address, sent once on a Network session
     /// by a device that can read it (Linux).
     #[serde(rename = "bluetooth_address_update")]
