@@ -246,8 +246,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CI=1 npx tauri signer generate --ci -w "$RUNNER_TEMP/pr-bundle-verify.key" -p ""
-          { echo "TAURI_SIGNING_PRIVATE_KEY<<KEYEOF"; cat "$RUNNER_TEMP/pr-bundle-verify.key"; echo; echo "KEYEOF"; } >> "$GITHUB_ENV"
+          CI=1 npx tauri signer generate --ci -w "$RUNNER_TEMP/pr-bundle-verify.key" -p "" > /dev/null
+          key="$(cat "$RUNNER_TEMP/pr-bundle-verify.key")"
+          printf '::add-mask::%s\n' "$key"
+          { echo "TAURI_SIGNING_PRIVATE_KEY<<KEYEOF"; printf '%s\n' "$key"; echo "KEYEOF"; } >> "$GITHUB_ENV"
 
       # Same command release-tag.yml uses to build the real Windows desktop
       # bundle (minus the NSIS artifact staging/zipsign steps, which need

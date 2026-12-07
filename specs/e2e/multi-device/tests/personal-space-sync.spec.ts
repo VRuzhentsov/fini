@@ -69,7 +69,7 @@ test('ending Personal sync keeps peer permission and re-enabling syncs again', a
     end_of_sync_at_by_space: Record<string, string | null>;
   }>('space_sync_status', { peerDeviceId: syncedA.identity.device_id });
   expect(peerStatus.mapped_space_ids).toContain(PERSONAL_SPACE_ID);
-  expect(peerStatus.end_of_sync_at_by_space[PERSONAL_SPACE_ID]).toBeNull();
+  expect(peerStatus.end_of_sync_at_by_space).not.toHaveProperty(PERSONAL_SPACE_ID);
 
   const title = `Personal sync resumed ${Date.now()}`;
   const created = await testDeviceA.invoke<Quest>('quest_create', {
