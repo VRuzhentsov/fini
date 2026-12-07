@@ -1,7 +1,8 @@
 # Communication
 
-How two devices pair, connect, and sync their spaces. The code is in the
-services, repositories and commands of `src-tauri/src/` (see "The parts").
+How the app publishes domain events, and how two devices pair, connect,
+and sync their spaces. The code is in the services, repositories and commands
+of `src-tauri/src/` (see "The parts").
 The words are in [`docs/glossary.md`](../glossary.md).
 
 ## The standard
@@ -79,6 +80,29 @@ The screens: `SettingsView.vue` (devices, pair requests),
 `DeviceSetupDialog.vue` (Add Device), `DeviceView.vue` (one
 paired device: channel switches, spaces, sync queue, Unlink), and
 `IncomingSpaceResolutionDialog.vue` (a request to sync a space).
+
+## Quest events
+
+`Event` has `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored`
+and `QuestPurged`. Each public event carries `questId` and its kebab-case
+`type` through `fini-event`. No quest event carries a display list or tells
+the frontend what to show. The frontend decides its response.
+`QuestDeleted` also captures reminders for Rust cancellation only;
+`#[serde(skip)]` keeps them out of the public event.
+
+Compare selected domain state and day marks before and after each local write,
+CLI import or peer import. Use `QuestCreated` for a new identity,
+`QuestDeleted` for live to deleted, and `QuestRestored` for deleted to live.
+Use `QuestUpdated` for another changed selected state. Use `QuestPurged` only
+when a purge leaves no copy. An unchanged selected state gives no quest event.
+Local space removal gives `QuestDeleted` when the identity leaves this device.
+The selection rule is in [`data.md`](data.md#moves-copies-and-local-space-deletion).
+
+`ReminderService::schedule_reminders` schedules every eligible reminder row
+after create, update or restore, including imports. Delete and purge cancel
+notifications by quest id. A space-name change uses `SpaceUpdated { space_id }`.
+The existing `SpaceDataChanged` covers full imports and local membership/order
+changes, not each later quest-only import.
 
 ## Pairing
 

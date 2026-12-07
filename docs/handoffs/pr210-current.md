@@ -1075,6 +1075,6 @@ Next agent:
 5. Repeat hot unpair and re-pair without process restarts. Check payload and preserved task data after each attempt.
 6. Retain normal Android packaging evidence. Record Windows acceptance separately.
 
-The [development skill](../../.agents/skills/dev/SKILL.md#work-on-ble-gatt) authorizes necessary SDK corrections and interface changes as part of the Fini task. Merge, release, destructive operations and device-security changes retain their own approval rules. Dependency caches remain read-only.
+The [development guidelines](../development.md#work-on-ble-gatt) authorize necessary SDK corrections and interface changes as part of the Fini task. Merge, release, destructive operations and device-security changes retain their own approval rules. Dependency caches remain read-only.
 
 This session excludes Git-workflow approval gates and KDE AskPass. Ordinary Git publication to the existing PR branch is authorized. The existing authenticated gh helper supports command-scoped HTTPS without changing keys, credentials or persistent remotes.
