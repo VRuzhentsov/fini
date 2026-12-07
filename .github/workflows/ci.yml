@@ -304,6 +304,7 @@ jobs:
           path: |
             tmp/fini-e2e-multi-device/
             specs/e2e/test-results/
+            ${{ runner.temp }}/fini-windows-startup/
           if-no-files-found: ignore
 
   # Two virtual phones on one virtual Bluetooth medium (ADR-0013); the job is

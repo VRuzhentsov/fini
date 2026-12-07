@@ -27,9 +27,28 @@ if ($subsystem -ne 2) {
   throw "Desktop app is a console program (PE subsystem $subsystem): the installer contains the CLI"
 }
 
-$process = Start-Process -FilePath $app -PassThru
+$temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$logs = Join-Path $temp 'fini-windows-startup'
+New-Item -ItemType Directory -Path $logs -Force | Out-Null
+$stdout = Join-Path $logs 'stdout.log'
+$stderr = Join-Path $logs 'stderr.log'
+$env:RUST_BACKTRACE = 'full'
+
+$process = Start-Process -FilePath $app -PassThru `
+  -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 Start-Sleep -Seconds 15
 if ($process.HasExited) {
-  throw "Desktop app stopped after start with exit code $($process.ExitCode)"
+  $exitCode = $process.ExitCode
+  foreach ($file in @($stdout, $stderr)) {
+    if (Test-Path -LiteralPath $file) {
+      Write-Host "=== $file ==="
+      Get-Content -LiteralPath $file
+    }
+  }
+  $appLogs = Join-Path $env:LOCALAPPDATA 'fini/logs'
+  if (Test-Path -LiteralPath $appLogs) {
+    Copy-Item -LiteralPath $appLogs -Destination $logs -Recurse -Force
+  }
+  throw "Desktop app stopped after start with exit code $exitCode"
 }
 Stop-Process -Id $process.Id -Force
