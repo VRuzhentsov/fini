@@ -81,29 +81,8 @@ suffix rules. Its cleanup is deferred; it does not define this architecture.
 7. Publish events after durable writes, on `EventBus` (ADR-0010 D8).
    Repositories publish nothing. Commands and import callers publish domain
    facts; subscribers read the current state through repositories.
-
-## Quest events
-
-`Event` has `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored`
-and `QuestPurged`. Each public event carries `questId` and its kebab-case
-`type` through `fini-event`. No quest event carries a display list or tells
-the frontend what to show. The frontend decides its response.
-`QuestDeleted` also captures reminders for Rust cancellation only;
-`#[serde(skip)]` keeps them out of the public event.
-
-Compare selected domain state and day marks before and after each local write,
-CLI import or peer import. Use `QuestCreated` for a new identity,
-`QuestDeleted` for live to deleted, and `QuestRestored` for deleted to live.
-Use `QuestUpdated` for another changed selected state. Use `QuestPurged` only
-when a purge leaves no copy. An unchanged selected state gives no quest event.
-Local space removal gives `QuestDeleted` when the identity leaves this device.
-The selection rule is in [`data.md`](architecture/data.md#copies-and-local-space-deletion).
-
-`ReminderService::schedule_reminders` schedules every eligible reminder row
-after create, update or restore, including imports. Delete and purge cancel
-notifications by quest id. A space-name change uses `SpaceUpdated { space_id }`.
-The existing `SpaceDataChanged` covers full imports and local membership/order
-changes, not each later quest-only import.
+   The event contract is in
+   [Quest events](architecture/communication.md#quest-events).
 
 ## Each connection is set up the same way
 
