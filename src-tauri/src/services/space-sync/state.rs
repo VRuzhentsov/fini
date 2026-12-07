@@ -82,7 +82,8 @@ impl SpaceState {
         for quest_id in ids {
             let before = self.quests.get(&quest_id);
             let next = after.quests.get(&quest_id);
-            if before == next && self.reminders.get(&quest_id) == after.reminders.get(&quest_id) {
+            // Device reminders do not change the quest. The CLI comparison schedules changed rules.
+            if before == next {
                 continue;
             }
             let event = match (before, next) {
