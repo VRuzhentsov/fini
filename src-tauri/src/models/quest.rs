@@ -153,6 +153,9 @@ pub struct Quest {
     pub is_checklist: bool,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    /// The new quest id after a move. This deletion record is for sync only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -789,17 +792,11 @@ impl EditScope {
 #[derive(Default)]
 pub(crate) struct UpdateQuestInputBuilder {
     status: Option<String>,
-    repeat_rule: Option<String>,
 }
 
 impl UpdateQuestInputBuilder {
     pub(crate) fn status(mut self, status: &str) -> Self {
         self.status = Some(status.to_string());
-        self
-    }
-
-    pub(crate) fn repeat_rule(mut self, repeat_rule: String) -> Self {
-        self.repeat_rule = Some(repeat_rule);
         self
     }
 
@@ -813,7 +810,7 @@ impl UpdateQuestInputBuilder {
             priority: None,
             due: None,
             due_time: None,
-            repeat_rule: self.repeat_rule,
+            repeat_rule: None,
             is_checklist: None,
         }
     }

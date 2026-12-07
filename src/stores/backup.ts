@@ -70,7 +70,7 @@ export const useBackupStore = defineStore("backup", () => {
     mappings: BackupSpaceMappingInput[],
     resolutions: BackupConflictResolutionInput[],
   ): Promise<BackupImportResult> {
-    return invoke<BackupImportResult>("backup_import", { path, mappings, resolutions });
+    return invoke<BackupImportResult>("backup_import", { input: { path, mappings, resolutions } });
   }
 
   return { exportBackup, compareImport, importBackup };

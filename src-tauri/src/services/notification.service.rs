@@ -29,10 +29,10 @@ pub const FOREGROUND_FIRE_EVENT: &str = "notification://foreground-fire";
 // Tauri event emitted when the user taps a reminder notification.
 pub const TAP_EVENT: &str = "notification://tap";
 
+pub type ReminderTimer = (String, Option<tauri::async_runtime::JoinHandle<()>>);
+
 /// Each reminder timer keeps its quest id, even after a CLI removes its row.
-pub struct SchedulerState(
-    pub Mutex<HashMap<String, (String, Option<tauri::async_runtime::JoinHandle<()>>)>>,
-);
+pub struct SchedulerState(pub Mutex<HashMap<String, ReminderTimer>>);
 
 impl SchedulerState {
     pub fn new() -> Self {

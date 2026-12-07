@@ -499,7 +499,7 @@ mod tests {
         let mut pairing_incoming = target_link.incoming().unwrap();
         target_link.set_advertising(true).await.unwrap();
         assert!(target.service.peer_link.set(target_link).is_ok());
-        let ((mut sender, guards), incoming_task) =
+        let ((mut sender, guards), (incoming_task,)) =
             tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
                     async {
@@ -514,7 +514,7 @@ mod tests {
                     },
                     async {
                         let channel = incoming.next().await.unwrap().accept().await.unwrap();
-                        local.service.route_inbound(channel).await.unwrap()
+                        (local.service.route_inbound(channel).await.unwrap(),)
                     },
                 )
             })

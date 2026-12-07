@@ -1,6 +1,5 @@
 use crate::models::*;
-#[cfg(feature = "ui-plane")]
-use crate::repositories::ReminderRepository;
+
 use crate::repositories::{
     LocalWrite, LoroSpaceDocDataSource, QuestRepository, SpaceDocDataSource, SpaceRepository,
 };
@@ -10,10 +9,7 @@ use crate::services::db::space_docs_import::{
 };
 use crate::services::db::utc_now;
 #[cfg(feature = "ui-plane")]
-use crate::services::{
-    event_bus_service::EventBus,
-    space_sync_service::{state::SpaceState, SpaceSyncService},
-};
+use crate::services::{event_bus_service::EventBus, space_sync_service::SpaceSyncService};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{Double, Text};
@@ -131,6 +127,13 @@ pub struct BackupConflictResolutionInput {
     pub id: String,
     pub resolution: String,
 }
+#[cfg(feature = "ui-plane")]
+#[derive(Debug, Deserialize)]
+pub struct BackupImportInput {
+    pub path: String,
+    pub mappings: Vec<BackupSpaceMappingInput>,
+    pub resolutions: Vec<BackupConflictResolutionInput>,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupImportResult {
     pub imported: bool,
@@ -192,60 +195,26 @@ pub fn backup_import(
     app: AppHandle,
     spaces: State<Arc<SpaceRepository>>,
     quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    reminder_service: State<Arc<crate::services::reminder::ReminderService>>,
     space_sync: State<Arc<SpaceSyncService>>,
     bus: State<Arc<EventBus>>,
-    path: String,
-    mappings: Vec<BackupSpaceMappingInput>,
-    resolutions: Vec<BackupConflictResolutionInput>,
+    input: BackupImportInput,
 ) -> Result<BackupImportResult, String> {
-    let (path, _folder) = open_archive_path(&app, &path)?;
-    let mut spaces_changed = false;
+    let (path, _folder) = open_archive_path(&app, &input.path)?;
+    let before = spaces
+        .list()?
+        .into_iter()
+        .map(|space| space.id)
+        .collect::<HashSet<_>>();
     let result = space_sync.update_local(false, || {
-        let before = SpaceState::get(docs.inner().as_ref(), &reminders)?;
-        let result = import_backup(&spaces, &quests, &path, &mappings, &resolutions);
-        let after = SpaceState::get(docs.inner().as_ref(), &reminders)?;
-        spaces_changed = before.spaces.keys().ne(after.spaces.keys());
-        // Quest events cover selected changes. Schedule reminder-only changes here.
-        for (id, rows) in &after.reminders {
-            let rules = |rows: &[Reminder]| {
-                let mut values = rows
-                    .iter()
-                    .map(|row| {
-                        (
-                            row.id.clone(),
-                            row.kind.clone(),
-                            row.mm_offset,
-                            (row.kind == crate::models::reminder::REMINDER_ABSOLUTE)
-                                .then(|| row.due_at_utc.clone())
-                                .flatten(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                values.sort();
-                values
-            };
-            if serde_json::to_value(before.quests.get(id)).ok()
-                == serde_json::to_value(after.quests.get(id)).ok()
-                && rules(rows)
-                    != rules(
-                        before
-                            .reminders
-                            .get(id)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
-                    )
-            {
-                reminder_service.schedule_reminders(&app, id)?;
-                space_sync.record_local_reminders(id, rows)?;
-            }
-        }
-        result
+        import_backup(&spaces, &quests, &path, &input.mappings, &input.resolutions)
     });
+    let after = spaces
+        .list()?
+        .into_iter()
+        .map(|space| space.id)
+        .collect::<HashSet<_>>();
     // SpaceSync already publishes a full read when space membership changes.
-    if result.is_ok() && !spaces_changed {
+    if result.is_ok() && before == after {
         bus.publish(Event::SpaceDataChanged);
     }
     result
@@ -437,7 +406,7 @@ pub fn compare_import(
         .collect();
     let conflicts = list_conflicts(quests, &archive, &map)?;
     Ok(BackupImportPreflight {
-        manifest: archive.manifest.clone(),
+        manifest: archive.manifest,
         required_space_mappings: required,
         conflicts,
     })
@@ -518,7 +487,7 @@ pub fn import_backup(
             spaces.create_space(&space)?;
         }
     }
-    let selected = archive.selected_quests();
+    let selected = Archive::selected_quests(&archive.quests);
     let mut imported_ids = HashSet::new();
     for source in &selected {
         if keep_local("quest", &source.id) {
@@ -538,8 +507,13 @@ pub fn import_backup(
         {
             continue;
         }
-        quests.update_occurrence(mark)?;
-        imported_marks += 1;
+        quests.import_occurrence(mark)?;
+        if selected
+            .iter()
+            .any(|quest| quest.id == mark.quest_id && quest.moved_to.is_none())
+        {
+            imported_marks += 1;
+        }
     }
     // All current document writes are durable before this single local-data transaction.
     spaces.local_data().write_transaction(|db| {
@@ -581,7 +555,10 @@ pub fn import_backup(
     Ok(BackupImportResult {
         imported: true,
         spaces: archive.spaces.len(),
-        quests: imported_ids.len(),
+        quests: selected
+            .iter()
+            .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
+            .count(),
         quest_occurrences: imported_marks,
     })
 }
@@ -645,12 +622,19 @@ struct Archive {
     local_snoozes: Vec<NotificationSnooze>,
 }
 impl Archive {
-    fn selected_quests(&self) -> Vec<Quest> {
+    fn selected_quests(quests: &[Quest]) -> Vec<Quest> {
         let mut selected = BTreeMap::<String, Quest>::new();
-        for quest in &self.quests {
+        for quest in quests {
             if selected.get(&quest.id).is_none_or(|old| {
-                (quest.deleted_at.is_some(), quest.space_id.as_bytes())
-                    < (old.deleted_at.is_some(), old.space_id.as_bytes())
+                (
+                    quest.moved_to.is_none(),
+                    quest.deleted_at.is_some(),
+                    quest.space_id.as_bytes(),
+                ) < (
+                    old.moved_to.is_none(),
+                    old.deleted_at.is_some(),
+                    old.space_id.as_bytes(),
+                )
             }) {
                 selected.insert(quest.id.clone(), quest.clone());
             }
@@ -937,7 +921,7 @@ fn list_conflicts(
     map: &HashMap<String, String>,
 ) -> Result<Vec<BackupConflict>, String> {
     let mut result = Vec::new();
-    let selected = archive.selected_quests();
+    let selected = Archive::selected_quests(&archive.quests);
     for source in &selected {
         let Some(destination) = map.get(&source.space_id) else {
             continue;

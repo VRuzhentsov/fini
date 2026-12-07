@@ -55,15 +55,23 @@ defineExpose({ flushPendingItem: addItem });
 <template>
   <div class="flex flex-col gap-1">
     <div v-for="(item, index) in draftItems" :key="index" class="flex min-h-9 items-center gap-2">
-      <input type="checkbox" class="checkbox checkbox-sm checkbox-success" :checked="item.checked"
-        :disabled="disabled || renderFlags.readonly" aria-label="Check item" @change="setChecked(index, $event)" />
-      <input v-if="renderFlags.edit" class="input input-ghost input-sm min-w-0 flex-1" :value="item.text"
-        :disabled="disabled" aria-label="Checklist item text" @change="updateText(index, $event)" />
+      <input
+        type="checkbox" class="checkbox checkbox-sm checkbox-success" :checked="item.checked"
+        :disabled="disabled || renderFlags.readonly" aria-label="Check item" @change="setChecked(index, $event)"
+      />
+      <input
+        v-if="renderFlags.edit" class="input input-ghost input-sm min-w-0 flex-1" :value="item.text"
+        :disabled="disabled" aria-label="Checklist item text" @change="updateText(index, $event)"
+      />
       <span v-else class="min-w-0 flex-1 text-sm" :class="{ 'line-through opacity-50': item.checked }">{{ item.text }}</span>
-      <button v-if="renderFlags.edit" type="button" class="btn btn-ghost btn-xs" :disabled="disabled"
-        aria-label="Remove item" @click="removeItem(index)">×</button>
+      <button
+        v-if="renderFlags.edit" type="button" class="btn btn-ghost btn-xs" :disabled="disabled"
+        aria-label="Remove item" @click="removeItem(index)"
+      >×</button>
     </div>
-    <input v-if="renderFlags.edit" v-model="newText" class="input input-ghost input-sm w-full" placeholder="Add item"
-      :data-testid="addItemTestId" :disabled="disabled" @keydown="receiveKey" @blur="addItem" />
+    <input
+      v-if="renderFlags.edit" v-model="newText" class="input input-ghost input-sm w-full" placeholder="Add item"
+      :data-testid="addItemTestId" :disabled="disabled" @keydown="receiveKey" @blur="addItem"
+    />
   </div>
 </template>

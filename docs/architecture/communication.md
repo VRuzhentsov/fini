@@ -48,9 +48,32 @@ app start (composition root)    lib.rs
 
 The repositories (`repositories/`) read and write the stored data:
 `DeviceRepository`, `ChannelRepository`, `SpaceMappingRepository`,
-`OutboxRepository`. `SpaceSyncService` and `DeviceService` hear each other
+`SpaceRepository` and `QuestRepository`. Space documents hold the synced data;
+the [data architecture](data.md) describes their ownership and storage.
+`SpaceSyncService` and `DeviceService` hear each other
 only through the event bus. The UI gets every event as the Tauri event
-`fini-event`; its stores are `device.store.ts` and `space-sync.store.ts`.
+`fini-event`; its stores include `device.store.ts`, `space-sync.store.ts`
+and `quest.ts`.
+
+### Frontend quest state
+
+The quest store subscribes before its first list read. It collects quest ids
+from events. Each batch uses one filtered `quest_list` call for non-deleted quests.
+A batch reads Focus once. Events that arrive during a read form the next batch.
+`SpaceDataChanged` replaces the batch with a full list read.
+Read generations prevent an older answer from replacing a newer filter's data.
+The store reads deleted quests after events only while Recently deleted is open.
+
+A move keeps its displayed position until the store merges the returned rows.
+The store merges all returned rank keys together, including a rebalance.
+An older event read repeats if a move completed during that read.
+Other occurrences keep their own fields when only their rank changes.
+
+An unchanged Focus answer keeps the same object. `QuestEditor` owns local text
+until the person submits it or changes the quest or occurrence.
+Changed stored fields reach an editor field only while it has no local edit.
+Closing the Focus scope sheet restores the displayed description and checklist
+from the quest, without changing local title text.
 
 The screens: `SettingsView.vue` (devices, pair requests),
 `DeviceSetupDialog.vue` (Add Device), `DeviceView.vue` (one
@@ -281,8 +304,9 @@ only one device connects first (`BluetoothChannelService::answers_first`):
 - The keeper runs a tick when woken. On Android, the Bluetooth parts wait
   for the Activity.
 - A frame goes over the first green channel, the primary first.
-- Work for a device with no green channel stays in the outbox. SpaceSync
-  does not connect and does not try again: a new session wakes it.
+- Durable space documents keep changes for a device with no green channel.
+  SpaceSync compares version vectors when a session starts and during later comparisons.
+  It sends missing document updates through `SpaceVersionVector` and `SpaceUpdates`.
 - A pair or a channel that changes (`PairedDevicesChanged`,
   `ChannelsChanged`) ends the sessions whose channel is not on any more, and
   wakes the keeper: a channel that is on now gets its session.
@@ -302,8 +326,8 @@ A pair syncs only the spaces that the two devices map.
 - A built-in space has the same id on the two devices. A custom space can
   need a choice: a new space, or a space that exists
   (`space_sync_resolve_custom_space_mapping`).
-- A new mapping first sends all quest changes of the space (the bootstrap).
-  Then each change syncs in the background.
+- A new mapping compares the space documents and sends the missing updates.
+  Later comparisons send further changes in the background.
 - To stop, one device ends the mapping. The two devices write
   `end_of_sync_at`.
 - The approval is for the pair and the space, not for a channel. A change of
@@ -329,5 +353,3 @@ A pair syncs only the spaces that the two devices map.
   power while idle. This needs a ble-gatt change.
 - Android should reconnect from the background scan that the Bluetooth chip
   filters. This needs a ble-gatt change.
-- SpaceSync reads the outbox one event at a time. Issue #196 is about a
-  change mark for each device and space.

@@ -49,22 +49,26 @@ export async function pairTestDevicesOverBluetooth(
   }
 
   await a.testDevice.invoke('device_update_paired_device', {
-    peerDeviceId: b.identity.device_id,
-    displayName: b.identity.hostname,
-    bluetoothAddress: fakeBluetoothAddress(1),
-    viaBluetooth: true,
-    // The key that a pairing pins (ADR-0009 D8). Without it, the app
-    // rejects each Bluetooth session.
-    endpointId: b.identity.endpoint_id,
+    input: {
+      peer_device_id: b.identity.device_id,
+      display_name: b.identity.hostname,
+      bluetooth_address: fakeBluetoothAddress(1),
+      via_bluetooth: true,
+      // The key that a pairing pins (ADR-0009 D8). Without it, the app
+      // rejects each Bluetooth session.
+      endpoint_id: b.identity.endpoint_id,
+    },
   });
   await b.testDevice.invoke('device_update_paired_device', {
-    peerDeviceId: a.identity.device_id,
-    displayName: a.identity.hostname,
-    bluetoothAddress: fakeBluetoothAddress(0),
-    viaBluetooth: true,
-    // The key that a pairing pins (ADR-0009 D8). Without it, the app
-    // rejects each Bluetooth session.
-    endpointId: a.identity.endpoint_id,
+    input: {
+      peer_device_id: a.identity.device_id,
+      display_name: a.identity.hostname,
+      bluetooth_address: fakeBluetoothAddress(0),
+      via_bluetooth: true,
+      // The key that a pairing pins (ADR-0009 D8). Without it, the app
+      // rejects each Bluetooth session.
+      endpoint_id: a.identity.endpoint_id,
+    },
   });
 
   return [a, b];

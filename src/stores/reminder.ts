@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
 import { useReminderNotifications } from "../composables/useReminderNotifications";
+import { useQuestStore } from "./quest";
 
 export interface Reminder {
   id: string;
@@ -27,15 +28,18 @@ export interface UpdateReminderInput {
 
 export const useReminderStore = defineStore("reminder", () => {
   const { ensureReminderNotificationsAllowed } = useReminderNotifications();
+  const quests = useQuestStore();
 
   async function listReminders(questId: string): Promise<Reminder[]> {
+    questId = await quests.currentQuestId(questId);
     return invoke<Reminder[]>("reminder_list", { questId });
   }
 
   async function createReminder(input: CreateReminderInput): Promise<Reminder> {
     const due = input.due_at_utc ?? (input.mm_offset != null ? "relative" : null);
     await ensureReminderNotificationsAllowed({ due });
-    return invoke<Reminder>("reminder_create", { input });
+    const questId = await quests.currentQuestId(input.quest_id);
+    return invoke<Reminder>("reminder_create", { input: { ...input, quest_id: questId } });
   }
 
   async function updateReminder(id: string, input: UpdateReminderInput): Promise<Reminder> {

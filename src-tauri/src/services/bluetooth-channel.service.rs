@@ -1885,7 +1885,7 @@ mod tests {
                 match &result {
                     Ok(_) => eprintln!("scanner completion={completion} Identify=Ok"),
                     Err(error) => {
-                        eprintln!("scanner completion={completion} Identify=Err({error})")
+                        eprintln!("scanner completion={completion} Identify=Err({error})");
                     }
                 }
                 control.events.lock().unwrap().push("identify-returned");
@@ -2129,7 +2129,6 @@ mod tests {
                 () = async { fixture.wait(&fixture.control.scan_stopped).await; drop(scanner.scan_lock().await); } => {},
             }
         }).await.unwrap();
-        drop(run);
         fixture.close().await;
         assert_eq!(before_resume, 0, "a changed guard or wanted set must prevent SDK discovery admission under the scan lock; change={change}");
         assert_eq!(fixture.control.connects.load(Ordering::SeqCst), 1);

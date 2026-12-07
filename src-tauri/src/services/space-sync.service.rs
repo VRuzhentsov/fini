@@ -160,6 +160,25 @@ struct Sessions {
     incoming_space_sync_ends: HashMap<String, IncomingSpaceSyncEnd>,
 }
 
+type LocalRows = (
+    Vec<(String, i64)>,
+    BTreeMap<String, Vec<crate::models::Reminder>>,
+);
+
+pub struct SpaceSyncInput {
+    pub identity: Identity,
+    pub docs: Arc<dyn SpaceDocDataSource>,
+    pub quests: Arc<QuestRepository>,
+    pub reminders: Arc<ReminderRepository>,
+    pub spaces: Arc<SpaceRepository>,
+    pub mappings: Arc<SpaceMappingRepository>,
+    pub devices: Arc<DeviceRepository>,
+    pub channels: Arc<ChannelRepository>,
+    pub bus: Arc<EventBus>,
+    pub network: Arc<NetworkChannelService>,
+    pub bluetooth: Arc<BluetoothChannelService>,
+}
+
 pub struct SpaceSyncService {
     identity: Identity,
     docs: Arc<dyn SpaceDocDataSource>,
@@ -191,29 +210,26 @@ pub struct SpaceSyncService {
     comparison_lock: Mutex<()>,
     comparison_requested: std::sync::atomic::AtomicBool,
     edited_at: Mutex<Option<Instant>>,
-    cli_rows: Mutex<
-        Option<(
-            Vec<(String, i64)>,
-            BTreeMap<String, Vec<crate::models::Reminder>>,
-        )>,
-    >,
+    cli_rows: Mutex<Option<LocalRows>>,
     cli_before: Mutex<Option<state::SpaceState>>,
 }
 
 impl SpaceSyncService {
-    pub fn new(
-        identity: Identity,
-        docs: Arc<dyn SpaceDocDataSource>,
-        quests: Arc<QuestRepository>,
-        reminders: Arc<ReminderRepository>,
-        spaces: Arc<SpaceRepository>,
-        mappings: Arc<SpaceMappingRepository>,
-        devices: Arc<DeviceRepository>,
-        channels: Arc<ChannelRepository>,
-        bus: Arc<EventBus>,
-        network: Arc<NetworkChannelService>,
-        bluetooth: Arc<BluetoothChannelService>,
-    ) -> Result<Arc<Self>, String> {
+    pub fn new(input: SpaceSyncInput) -> Result<Arc<Self>, String> {
+        let SpaceSyncInput {
+            identity,
+            docs,
+            quests,
+            reminders,
+            spaces,
+            mappings,
+            devices,
+            channels,
+            bus,
+            network,
+            bluetooth,
+        } = input;
+        quests.move_stored_quest_references()?;
         let cli_rows = Self::local_rows(&spaces)?;
         let cli_state = state::SpaceState::get(docs.as_ref(), &reminders)?;
         Ok(Arc::new_cyclic(|me| Self {
@@ -247,10 +263,6 @@ impl SpaceSyncService {
         self.me
             .upgrade()
             .expect("SpaceSync lives as long as its tasks")
-    }
-
-    pub fn identity(&self) -> &Identity {
-        &self.identity
     }
 
     fn channel(&self, kind: ChannelKind) -> Arc<dyn ChannelService> {
@@ -512,16 +524,6 @@ impl SpaceSyncService {
         self.sessions
             .lock()
             .is_ok_and(|sessions| sessions.running.keys().any(|(id, _)| id == peer_device_id))
-    }
-
-    /// Sends a frame over a running session with this peer, on the first
-    /// channel in its order. `false` when none runs.
-    pub fn push_to_peer(&self, peer_device_id: &str, frame: PeerFrame) -> bool {
-        let order = self.channel_order_for(peer_device_id);
-        let Ok(sessions) = self.sessions.lock() else {
-            return false;
-        };
-        Self::forward(&sessions, peer_device_id, frame, order)
     }
 
     fn forward(
@@ -1041,13 +1043,15 @@ impl SpaceSyncService {
                 self.mappings.record_synced(&peer, &space, &utc_now())?;
             } else {
                 let updates = self.docs.export_updates(&space, &bytes)?;
-                self.queue_for_peer(
-                    &peer,
-                    PeerFrame::SpaceUpdates {
-                        space_id: space.clone(),
-                        updates: STANDARD.encode(updates),
-                    },
-                );
+                if !updates.is_empty() {
+                    self.queue_for_peer(
+                        &peer,
+                        PeerFrame::SpaceUpdates {
+                            space_id: space.clone(),
+                            updates: STANDARD.encode(updates),
+                        },
+                    );
+                }
                 self.send_vector(&peer, &space)?;
             }
         }
@@ -1066,9 +1070,10 @@ impl SpaceSyncService {
                 continue;
             }
             self.mappings.record_synced(&peer, &space, &utc_now())?;
+            let references_moved = self.quests.move_stored_quest_references()?;
             let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
             self.publish_changes(&before, &after, false);
-            if first {
+            if first || references_moved {
                 self.bus.publish(Event::SpaceDataChanged);
             } else if before.spaces.get(&space).map(|s| (&s.name, &s.created_at))
                 != after.spaces.get(&space).map(|s| (&s.name, &s.created_at))
@@ -1151,8 +1156,21 @@ impl SpaceSyncService {
         }
         let before = pending.as_ref().ok_or("CLI comparison state is missing")?;
         let changed_spaces = self.docs.compare_update_files()?;
-        // Missing folders complete interrupted local removals in the repository.
-        self.spaces.list()?;
+        let next_rows = Self::local_rows(&self.spaces)?;
+        if changed_spaces.is_empty() && previous_rows.as_ref() == Some(&next_rows) {
+            let spaces = self.docs.list_spaces()?;
+            let mut same_vectors = before.vectors.len() == spaces.len();
+            for space in spaces {
+                if before.vectors.get(&space.id) != Some(&self.docs.version_vector(&space.id)?) {
+                    same_vectors = false;
+                    break;
+                }
+            }
+            if same_vectors {
+                return Ok(Vec::new());
+            }
+        }
+        let references_moved = self.quests.move_stored_quest_references()?;
         let next_rows = Self::local_rows(&self.spaces)?;
         let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
         let local_spaces_changed = previous_rows
@@ -1164,7 +1182,7 @@ impl SpaceSyncService {
                 .any(|(id, _)| !next_rows.0.iter().any(|(next, _)| next == id))
         });
         let changed_quests = before.publish(&after, &self.bus, space_removed);
-        if local_spaces_changed {
+        if local_spaces_changed || references_moved {
             self.bus.publish(Event::SpaceDataChanged);
         }
         for (id, space) in &after.spaces {
@@ -1278,6 +1296,7 @@ impl SpaceSyncService {
         let order_before: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         let before = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
         let result = write();
+        let references_moved = self.quests.move_stored_quest_references()?;
         let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
         self.publish_changes(&before, &after, space_deleted);
         for (id, value) in &after.spaces {
@@ -1293,7 +1312,10 @@ impl SpaceSyncService {
         }
         let order_after: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         self.record_local_spaces(&order_before, &order_after);
-        if order_before != order_after || before.spaces.keys().ne(after.spaces.keys()) {
+        if references_moved
+            || order_before != order_after
+            || before.spaces.keys().ne(after.spaces.keys())
+        {
             self.bus.publish(Event::SpaceDataChanged);
         }
         if before.vectors != after.vectors {
@@ -1301,27 +1323,6 @@ impl SpaceSyncService {
             self.wake();
         }
         result
-    }
-
-    /// Record the reminder rules that the app has scheduled.
-    /// Call this with the comparison lock and the rules read before scheduling.
-    /// A later CLI write must stay visible to the next comparison.
-    pub(crate) fn record_local_reminders(
-        &self,
-        quest_id: &str,
-        reminders: &[crate::models::Reminder],
-    ) -> Result<(), String> {
-        let mut rows = self.cli_rows.lock().map_err(|error| error.to_string())?;
-        let mut before = self.cli_before.lock().map_err(|error| error.to_string())?;
-        if let Some((_, stored)) = rows.as_mut() {
-            stored.insert(quest_id.to_string(), reminders.to_vec());
-        }
-        if let Some(before) = before.as_mut() {
-            before
-                .reminders
-                .insert(quest_id.to_string(), reminders.to_vec());
-        }
-        Ok(())
     }
 
     pub fn record_local_spaces(
@@ -1345,15 +1346,7 @@ impl SpaceSyncService {
         }
     }
 
-    fn local_rows(
-        spaces: &SpaceRepository,
-    ) -> Result<
-        (
-            Vec<(String, i64)>,
-            BTreeMap<String, Vec<crate::models::Reminder>>,
-        ),
-        String,
-    > {
+    fn local_rows(spaces: &SpaceRepository) -> Result<LocalRows, String> {
         spaces.local_data().read(|db| {
             let mut local_spaces = db
                 .list_spaces()?
@@ -1579,7 +1572,7 @@ impl SpaceSyncService {
             .filter(|(_, _, ended, _)| ended.is_none())
             .filter_map(|(_, at, _, _)| at)
             .max();
-        let other_version = (self.network.has_other_version(&peer_device_id) || self.bluetooth.has_other_version(&peer_device_id)).then(|| {
+        let other_version = (self.channel(ChannelKind::Network).has_other_version(&peer_device_id) || self.channel(ChannelKind::Bluetooth).has_other_version(&peer_device_id)).then(|| {
             use crate::services::update_recovery::{detect_install_channel, InstallChannel};
             match detect_install_channel() {
                 InstallChannel::AppImage => "Update Fini on both devices. Download and replace the AppImage, then open Fini again.",
@@ -1760,10 +1753,19 @@ mod tests {
                 channels.clone(),
                 bus.clone(),
             );
-            let service = SpaceSyncService::new(
-                identity, docs, quests, reminders, spaces, mappings, devices, channels, bus,
-                network, bluetooth,
-            )
+            let service = SpaceSyncService::new(SpaceSyncInput {
+                identity,
+                docs,
+                quests,
+                reminders,
+                spaces,
+                mappings,
+                devices,
+                channels,
+                bus,
+                network,
+                bluetooth,
+            })
             .unwrap();
             Self {
                 service,
@@ -1881,6 +1883,7 @@ mod tests {
             updated_at: "2026-04-11T20:00:00Z".to_string(),
             is_checklist: false,
             deleted_at: None,
+            moved_to: None,
         };
         remote.service.docs.write_quest("1", &quest).unwrap();
         let initial = f.service.docs.version_vector("1").unwrap();

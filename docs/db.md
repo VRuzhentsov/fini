@@ -97,7 +97,7 @@ CLI import or peer import. Use `QuestCreated` for a new identity,
 Use `QuestUpdated` for another changed selected state. Use `QuestPurged` only
 when a purge leaves no copy. An unchanged selected state gives no quest event.
 Local space removal gives `QuestDeleted` when the identity leaves this device.
-The selection rule is in [`data.md`](architecture/data.md#copies-and-local-space-deletion).
+The selection rule is in [`data.md`](architecture/data.md#moves-copies-and-local-space-deletion).
 
 `ReminderService::schedule_reminders` schedules every eligible reminder row
 after create, update or restore, including imports. Delete and purge cancel

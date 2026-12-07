@@ -112,6 +112,12 @@ outside the CLI; and one inherent `impl` block for each type. Do not disable
 a lint for a crate or a module. Put each `#[allow]` on the smallest item,
 with a `reason = "..."` of one line.
 
+**Keep argument counts within Clippy's limit.** Pass related inputs as one
+object, or use methods on the object that owns them. Never bypass
+`clippy::too_many_arguments` with `allow`, `expect`, conditional attributes,
+compiler flags, or a higher configured limit. This rule also applies to
+constructors and Tauri commands.
+
 **Obey the ESLint rule sets.** `eslint.config.js` uses the recommended rule
 sets of ESLint, typescript-eslint and eslint-plugin-vue. It turns off only the
 rules that do not agree with the template style of Fini, each with a reason.

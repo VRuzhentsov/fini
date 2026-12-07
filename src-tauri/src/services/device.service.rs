@@ -1027,16 +1027,16 @@ impl DeviceService {
     /// pairing would. The channel that the pairing ran on is set up and on
     /// (ADR-0007): a person who chose Bluetooth does not find Network set up
     /// too.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_paired_device(
-        &self,
-        peer_device_id: &str,
-        display_name: &str,
-        bluetooth_address: Option<String>,
-        via_bluetooth: bool,
-        request_id: Option<String>,
-        endpoint_id: Option<String>,
-    ) -> Result<Device, String> {
+    pub fn update_paired_device(&self, input: UpdatePairedDeviceInput) -> Result<Device, String> {
+        let UpdatePairedDeviceInput {
+            peer_device_id,
+            display_name,
+            bluetooth_address,
+            via_bluetooth,
+            request_id,
+            endpoint_id,
+        } = input;
+        let peer_device_id = peer_device_id.as_str();
         #[cfg(not(feature = "devtools"))]
         let endpoint_id: Option<String> = {
             drop(endpoint_id);
@@ -1047,7 +1047,7 @@ impl DeviceService {
             .or(endpoint_id);
         let device = self
             .devices
-            .update(peer_device_id, display_name, endpoint_id.as_deref())?;
+            .update(peer_device_id, &display_name, endpoint_id.as_deref())?;
         let address = bluetooth_address
             .as_deref()
             .and_then(normalize_bluetooth_address);
@@ -1493,6 +1493,16 @@ pub struct PairCompletionUpdate {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UpdatePairedDeviceInput {
+    pub peer_device_id: String,
+    pub display_name: String,
+    pub bluetooth_address: Option<String>,
+    pub via_bluetooth: bool,
+    pub request_id: Option<String>,
+    pub endpoint_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct DevicePairRequestInput {
     pub request_id: String,
     pub to_device_id: String,
@@ -1686,14 +1696,14 @@ mod pair_tests {
     ) {
         fixture
             .service
-            .update_paired_device(
-                peer_device_id,
-                "Peer",
-                address.map(str::to_string),
+            .update_paired_device(UpdatePairedDeviceInput {
+                peer_device_id: peer_device_id.to_string(),
+                display_name: "Peer".to_string(),
+                bluetooth_address: address.map(str::to_string),
                 via_bluetooth,
-                None,
-                None,
-            )
+                request_id: None,
+                endpoint_id: None,
+            })
             .unwrap();
     }
 

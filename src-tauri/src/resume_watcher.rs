@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tauri::AppHandle;
 
-use crate::repositories::{QuestRepository, ReminderRepository, SpaceDocDataSource};
+use crate::repositories::{QuestRepository, ReminderRepository};
 use crate::services::db::DbPool;
 use crate::services::reminder::ReminderService;
 
@@ -12,16 +12,13 @@ pub fn start(
     pool: DbPool,
     quests: Arc<QuestRepository>,
     reminders: Arc<ReminderRepository>,
-    docs: Arc<dyn SpaceDocDataSource>,
     service: Arc<ReminderService>,
 ) {
     #[cfg(target_os = "linux")]
     {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) =
-                receive_sleep_events(app, pool, quests, reminders, docs, service).await
-            {
+            if let Err(error) = receive_sleep_events(app, pool, quests, reminders, service).await {
                 log::warn!("[resume] could not receive system sleep events: {error}");
             }
         });
@@ -29,7 +26,7 @@ pub fn start(
     // Other desktop systems use timers and startup scheduling. Android uses
     // AlarmManager and does not need a process-wide system-resume listener.
     #[cfg(not(target_os = "linux"))]
-    let _ = (app, pool, quests, reminders, docs, service);
+    let _ = (app, pool, quests, reminders, service);
 }
 
 #[cfg(target_os = "linux")]
@@ -38,7 +35,6 @@ async fn receive_sleep_events(
     pool: DbPool,
     quests: Arc<QuestRepository>,
     reminders: Arc<ReminderRepository>,
-    docs: Arc<dyn SpaceDocDataSource>,
     service: Arc<ReminderService>,
 ) -> Result<(), zbus::Error> {
     use futures_util::StreamExt;
@@ -60,14 +56,7 @@ async fn receive_sleep_events(
             .unwrap_or(true);
         if !is_sleeping {
             tokio::task::block_in_place(|| {
-                crate::services::reconciler::start(
-                    &app,
-                    &pool,
-                    &quests,
-                    &reminders,
-                    docs.as_ref(),
-                    &service,
-                );
+                crate::services::reconciler::start(&app, &pool, &quests, &reminders, &service);
             });
         }
     }

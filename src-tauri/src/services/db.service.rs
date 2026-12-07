@@ -13,6 +13,7 @@ pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 #[path = "db/space-docs-import.rs"]
 pub mod space_docs_import;
 pub use space_docs_import::Migrations;
+use space_docs_import::SpaceDocsImport;
 #[cfg(target_os = "android")]
 pub const APP_DATA_DIR_NAME: &str = "com.fini.app";
 #[cfg(not(target_os = "android"))]
@@ -91,6 +92,66 @@ impl DbPool {
             .map_err(|err| format!("failed to make the database pool: {err}"))
     }
 
+    fn foreign_key_violations(
+        conn: &mut SqliteConnection,
+    ) -> Result<BTreeSet<(String, String, String)>, String> {
+        let rows = Self::foreign_key_rows(conn,
+            "SELECT json_group_array(json_array(\"table\", rowid, parent, fkid)) FROM pragma_foreign_key_check")?;
+        let rows: Vec<(String, Option<i64>, String, i64)> =
+            serde_json::from_str(&rows).map_err(|err| err.to_string())?;
+        let mut violations = BTreeSet::new();
+        for (table, rowid, parent, fkid) in rows {
+            let table_name = table.replace('\'', "''");
+            let relation = Self::foreign_key_rows(conn, &format!(
+                "SELECT json_group_array(json_array(\"from\", \"to\")) FROM \
+                 (SELECT \"from\", \"to\" FROM pragma_foreign_key_list('{table_name}') WHERE id = {fkid} ORDER BY seq)"
+            ))?;
+            let columns: Vec<(String, Option<String>)> =
+                serde_json::from_str(&relation).map_err(|err| err.to_string())?;
+            let keys = Self::foreign_key_rows(
+                conn,
+                &format!(
+                    "SELECT json_group_array(name) FROM \
+                 (SELECT name FROM pragma_table_info('{table_name}') WHERE pk > 0 ORDER BY pk)"
+                ),
+            )?;
+            let keys: Vec<String> = serde_json::from_str(&keys).map_err(|err| err.to_string())?;
+            if keys.is_empty() || columns.is_empty() || rowid.is_none() {
+                return Err(format!(
+                    "cannot identify foreign key violation in table {table}"
+                ));
+            }
+            // Compare the relation, primary key, and child values, not SQLite row numbers.
+            // A table rebuild can change rowid and the foreign key index.
+            let values = keys
+                .iter()
+                .chain(columns.iter().map(|(column, _)| column))
+                .map(|column| format!("quote(\"{}\")", column.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let key = Self::foreign_key_rows(
+                conn,
+                &format!(
+                    "SELECT json_array({values}) FROM \"{}\" WHERE rowid = {}",
+                    table.replace('"', "\"\""),
+                    rowid.ok_or("missing foreign key rowid")?
+                ),
+            )?;
+            let relation =
+                serde_json::to_string(&(parent, columns, keys)).map_err(|err| err.to_string())?;
+            violations.insert((table, relation, key));
+        }
+        Ok(violations)
+    }
+
+    fn foreign_key_rows(conn: &mut SqliteConnection, query: &str) -> Result<String, String> {
+        diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+            "({query})"
+        )))
+        .get_result::<String>(conn)
+        .map_err(|err| err.to_string())
+    }
+
     pub fn get(&self) -> Result<DbConnection, String> {
         self.0
             .get()
@@ -166,22 +227,6 @@ impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for Pragmas {
 
 pub fn utc_now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
-/// Same instant as `utc_now`, but to millisecond precision. Needed
-/// specifically for sync-event ordering (`sync_outbox.updated_at`, compared
-/// by `sync::merge::incoming_wins`): two events that are genuinely
-/// sequential -- e.g. a quest created on one device, then edited there or
-/// on a peer moments later -- can otherwise land in the same whole second,
-/// tying on `utc_now()`'s second-only precision and falling through to the
-/// origin-device-id tie-break, which has nothing to do with which edit is
-/// actually newer. Confirmed via the multi-device e2e projects: a
-/// create-then-immediate-edit sequence intermittently landed in the same
-/// second, and the objectively later edit silently lost the tie.
-pub fn sync_timestamp() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
 }
 
 pub fn db_default_path() -> PathBuf {
@@ -286,41 +331,171 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
     // "succeeded" by silently applying nothing, would now fail outright.
     set_pragmas(&mut conn)?;
     // Historical table rebuilds require foreign keys off before BEGIN.
-    // Validate all keys before commit and restore enforcement afterwards.
+    // Reject new violations during migration, not unrelated historical rows.
     diesel::sql_query("PRAGMA foreign_keys = OFF")
         .execute(&mut conn)
         .map_err(|err| err.to_string())?;
     let mut failure = None;
+    let mut files = None;
+    let mut published = false;
+    let mut record = None;
+    let mut fresh_record = false;
+    let data_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let root = data_dir.join("spaces");
     let migration_result = conn
         .immediate_transaction::<(), diesel::result::Error, _>(|conn| {
-            // Check the versions only after obtaining startup write access.
-            // A waiting app or CLI must not reset already migrated space docs.
-            let result = ensure_database_schema_is_supported(conn).and_then(|()| {
-                conn.run_pending_migrations(Migrations::new(path))
-                    .map(|_| ())
-                    .map_err(|err| format!("failed to run database migrations: {err}"))
-                    .and_then(|()| {
-                        let violations =
-                            diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                                "(SELECT COUNT(*) FROM pragma_foreign_key_check)",
-                            ))
-                            .get_result::<i64>(conn)
-                            .map_err(|err| err.to_string())?;
-                        if violations == 0 {
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "database migration has {violations} foreign key violations"
-                            ))
+            let result = (|| -> Result<(), String> {
+                // A waiting opener checks versions only after it gets write access.
+                ensure_database_schema_is_supported(conn)?;
+                let pending = conn
+                    .pending_migrations(Migrations::new(path))
+                    .map_err(|err| err.to_string())?;
+                record = SpaceDocsImport::ownership_record(path)?;
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let before = DbPool::foreign_key_violations(conn)?;
+                let imports_docs = pending
+                    .iter()
+                    .any(|migration| migration.name().version().to_string() == "00000000000032");
+                let migrations = if imports_docs {
+                    let reuse = match std::fs::symlink_metadata(&root) {
+                        Ok(_) => {
+                            let record = record.as_ref().ok_or_else(|| format!(
+                                "cannot migrate database while {} exists without an ownership record; existing space files are unchanged",
+                                root.display()
+                            ))?;
+                            SpaceDocsImport::compare_files(&root, record)?;
+                            true
                         }
-                    })
-            });
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(err) => return Err(err.to_string()),
+                    };
+                    if reuse {
+                        Migrations::new(path).reuse_space_docs()
+                    } else {
+                        files = Some(tempfile::tempdir_in(data_dir).map_err(|err| err.to_string())?);
+                        Migrations::new(
+                            &files
+                                .as_ref()
+                                .ok_or("missing migration folder")?
+                                .path()
+                                .join("fini.db"),
+                        )
+                    }
+                } else {
+                    Migrations::new(path)
+                };
+                conn.run_pending_migrations(migrations)
+                    .map_err(|err| format!("failed to run database migrations: {err}"))?;
+                let after = DbPool::foreign_key_violations(conn)?;
+                let violations = after.difference(&before).count();
+                if violations != 0 {
+                    return Err(format!(
+                        "database migration has {violations} new foreign key violations"
+                    ));
+                }
+                if imports_docs {
+                    // Earlier SQL migrations first supply the version 31 source columns.
+                    let source_hash = SpaceDocsImport::source_hash(conn)?;
+                    if let Some(record) = &record {
+                        if record["source_sha256"].as_str() != Some(source_hash.as_str()) {
+                            return Err("migration source rows differ from the ownership record; existing space files are unchanged".into());
+                        }
+                    }
+                    if SpaceDocsImport::ownership_record(path)? != record {
+                        return Err("migration ownership record changed; existing space files are unchanged".into());
+                    }
+                    if let Some(files) = &files {
+                        let next = SpaceDocsImport::create_record(
+                            path,
+                            &files.path().join("spaces"),
+                            &source_hash,
+                        )?;
+                        // Make ownership durable before publishing any space files.
+                        SpaceDocsImport::write_record(path, &next, record.as_ref())?;
+                        record = Some(next);
+                        fresh_record = true;
+                        match std::fs::symlink_metadata(&root) {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Ok(_) => {
+                                return Err("space folder appeared during migration; existing files are unchanged".into());
+                            }
+                            Err(err) => return Err(err.to_string()),
+                        }
+                        std::fs::rename(files.path().join("spaces"), &root)
+                            .map_err(|err| err.to_string())?;
+                        published = true;
+                        SpaceDocsImport::sync_directory(files.path())?;
+                        SpaceDocsImport::sync_directory(data_dir)?;
+                    } else {
+                        // Recovery never exports or changes the published bytes.
+                        SpaceDocsImport::compare_files(
+                            &root,
+                            record.as_ref().ok_or("missing migration ownership record")?,
+                        )?;
+                    }
+                }
+                Ok(())
+            })();
             result.map_err(|err| {
                 failure = Some(err);
                 diesel::result::Error::RollbackTransaction
             })
         })
         .map_err(|err| failure.unwrap_or_else(|| err.to_string()));
+    if let Err(error) = &migration_result {
+        // Keep published files and their record for the next recovery attempt.
+        // A file writer can change them after the last hash check.
+        if fresh_record && !published {
+            // Take write access again. A waiting opener can have completed recovery.
+            conn.write_transaction(|conn| {
+                let applied = conn.applied_migrations().map_err(|err| err.to_string())?;
+                if applied
+                    .iter()
+                    .any(|version| version.to_string() == "00000000000032")
+                {
+                    return Ok(());
+                }
+                let expected = record
+                    .as_ref()
+                    .ok_or("missing migration ownership record")?;
+                if SpaceDocsImport::ownership_record(path)?.as_ref() != Some(expected) {
+                    return Err(
+                        "migration ownership record changed; failed migration files are preserved"
+                            .into(),
+                    );
+                }
+                SpaceDocsImport::remove_record(path, expected)
+            })
+            .map_err(|err| format!("{error}; failed migration cleanup stopped: {err}"))?;
+        }
+    }
+    if migration_result.is_ok() && record.is_some() {
+        conn.write_transaction(|conn| {
+            let applied = conn.applied_migrations().map_err(|err| err.to_string())?;
+            if !applied
+                .iter()
+                .any(|version| version.to_string() == "00000000000032")
+            {
+                return Err("cannot remove ownership record before migration 32 commits".into());
+            }
+            // A waiting opener can already have removed this stale record.
+            if let Some(current) = SpaceDocsImport::ownership_record(path)? {
+                if Some(&current) != record.as_ref() {
+                    return Err(
+                        "migration ownership record changed; existing space files are unchanged"
+                            .into(),
+                    );
+                }
+                SpaceDocsImport::remove_record(path, &current)?;
+            }
+            Ok(())
+        })?;
+    }
     diesel::sql_query("PRAGMA foreign_keys = ON")
         .execute(&mut conn)
         .map_err(|err| err.to_string())?;

@@ -3,6 +3,8 @@ use crate::models::SpaceMapping;
 use crate::services::db::utc_now;
 use std::sync::Arc;
 
+pub type SpaceMappingRow = (String, Option<String>, Option<String>, String);
+
 #[derive(Clone)]
 pub struct SpaceMappingRepository {
     db: Arc<dyn DbDataSource>,
@@ -32,10 +34,7 @@ impl SpaceMappingRepository {
         })
     }
     /// Space id, last sync, end, and enabled moment.
-    pub fn rows(
-        &self,
-        peer: &str,
-    ) -> Result<Vec<(String, Option<String>, Option<String>, String)>, String> {
+    pub fn rows(&self, peer: &str) -> Result<Vec<SpaceMappingRow>, String> {
         self.db.read(|db| {
             Ok(db
                 .list_mappings()?

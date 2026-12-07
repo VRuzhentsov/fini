@@ -21,17 +21,6 @@ impl SpaceRepository {
                 row.name = space.name.clone();
                 row.created_at = space.created_at.clone();
                 result.push(row);
-            } else {
-                // A missing folder completes a previously interrupted local delete.
-                self.db.write_transaction(|db| {
-                    for mut mapping in db.list_mappings()?.into_iter().filter(|mapping| {
-                        mapping.space_id == row.id && mapping.end_of_sync_at.is_none()
-                    }) {
-                        mapping.end_of_sync_at = Some(utc_now());
-                        db.write(LocalWrite::Mapping(mapping))?;
-                    }
-                    db.write(LocalWrite::DeleteSpace(row.id.clone()))
-                })?;
             }
         }
         Ok(result)

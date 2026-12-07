@@ -10,6 +10,265 @@ Read "Review and test state (2026-12-06)" first. It holds the current
 blockers, major findings, test results and the rules for the next test round.
 The sections after it are earlier BLE and SDK state.
 
+### Publication checkpoint
+
+The owner requested a commit and push of the pending updates so another
+agent can continue. Use the current head of `docs/sync-state-reconciliation`
+for the source. The local checkout is `~/.cache/agents/fini-sync-adr`.
+The device-test builds used the dirty fixes based on `86e5957`; the later
+space-command and list refactors have compilation evidence only.
+
+Keep the fixes and refactors below; do not reset them.
+The frontend build and full lint pass in the Android Podman image.
+Android and Windows debug builds, scoped Android smoke checks, and Network
+sync checks ran against these fixes. Read the results and limits below;
+they do not prove all review findings fixed. Keep PR #210 a draft.
+
+Next agent:
+
+1. Start the requested review with `VRuzhentsov/ble-gatt#46`, frozen head
+   `b4a786dc690bd52a89d9d66b4d52a12ce955d3b9`. Only metadata and source history
+   were fetched in this turn; that review has not started. No SDK source changed.
+2. Review the Fini changes and the validation limits below. Delegate the main
+   implementation work; keep integration review and verification in the parent.
+3. Preserve the three upstream documentation commits when publishing this
+   checkpoint. The newest fetched upstream head was `d9654d1`.
+4. Keep the legacy `device_identity.json` fallback unchanged until the owner
+   authorizes its removal. The read-only review identified it as historical
+   compatibility, not a requirement introduced by this PR.
+
+Owner decisions made after the pause:
+
+- Retire the four tests for removed checklist-ID/outbox behavior and adapt
+  the remaining CLI tests to the approved new behavior.
+- Restore checklist ticks on the collapsed Focus card. A repeating quest's
+  tick changes only its shown day. This is implemented but not runtime-verified.
+- Backend M6: the owner chose a new quest id when moving to another space.
+  Move the day marks and remap reminders and Focus history to that id.
+  Keep the old id's deletion record for sync, but hide it from Recently
+  deleted. Source changes are present; runtime verification is still pending.
+- Backend M8: the owner explicitly excluded this case. Leave the current
+  upgrade merge behavior unchanged. No pre-upgrade sync requirement or
+  timestamp-based first-merge rule is approved. The risk is accepted for
+  this scope, not proved impossible by a device test.
+
+The review corrections keep archive decoding strict, retain raw unreadable
+records, block changes to unreadable quests, recover failed writes only
+from disk, and compare foreign-key violations by logical keys. Frontend
+move replies update ranks only and run in order; equivalent checklist
+content keeps its drafts. These corrections compile as scoped above.
+
+The owner approved automatic recovery after an interrupted migration:
+use a durable ownership record and exact file hashes, and recover only
+unchanged output owned by that database and migration. Existing unrelated
+folders remain untouched. Implementation and crash checks are in progress.
+
+The owner also approved updating and running only `com.fini.app.debug` on
+the Pixel with its existing test data. No removal or release-app change is
+approved for this fix-validation round.
+
+The two frontend check containers were removed after the user resumed.
+`fini-pr210-linux-checks` is a temporary container from the permitted Android
+image, with Linux UI development libraries installed for the exact CI-feature
+compile check. Remove it after validation. No volume was created.
+
+Before the strict Clippy cleanup, the dirty tree passed `cargo check --manifest-path src-tauri/Cargo.toml
+--locked --offline --no-default-features --features cli-plane,ui-plane,desktop-updater
+--tests` in that container. This covers CLI test compilation, not test execution
+or linking. The first pass found the new `Quest.moved_to` field missing in one
+sync test constructor; the compile-only addition fixes it. The unused helpers
+behind its dead-code warnings were then removed. The existing missing desktop
+Sherpa library warning remains. A strict Clippy run found more blockers;
+their scoped cleanup is in progress. This is not a green CI result.
+
+Migration recovery source was reviewed and integrated. Its ownership record
+holds the canonical DB path, migration, SQL-source hash and exact tree hashes.
+It rejects a changed or unrelated tree. A failed SQL commit retains published
+files and the record for recovery; it does not delete a tree that a file writer
+could have changed after the final hash check. Cargo updated only Fini's direct
+reference to the already-locked `sha2 0.10.9`. Crash checks are still pending.
+Directory flush is Unix-only, and publication uses checked `fs::rename`, not
+an atomic no-replace operation. These limits remain explicit.
+
+M6 now has source changes for new ids, retained move records, device-row
+remapping, move chains, and peer/startup retry when the destination is absent.
+State selection uses the same move-record precedence as the repository.
+Captured old notification rows are cancelled before events schedule the new
+identity. Frontend identity replacement and raw backup-count correction are
+present. `npm run build` and full `npm run lint` both pass in the permitted
+Android Podman image after the frontend changes. This includes the file-size
+and Rust structure gates. The CLI tests have the compile-only adaptations
+for boxed quest commands. Parameter-object refactoring is in progress for
+argument-count violations; all such lint suppressions are prohibited.
+Android smoke checks ran on the updated APK. Windows and Android Network
+pairing, Personal-space sync and independent restart readback also passed,
+as recorded below. Other device regression checks remain pending.
+
+Android fix-validation smoke (actual dirty source, not the earlier APK):
+
+The owner requested no more screenshots. Continue with the documented
+one-action devtools bridge or component-based Playwright flows and DOM/state
+assertions (`docs/testing.md`, "Drive the running apps").
+
+- Built with `ui-plane,devtools` in `localhost/fini-android-build:latest`.
+  Package is `com.fini.app.debug`; version name is
+  `0.3.21+dev.86e5957.fixes`. APK SHA-256:
+  `8b710e7e4ccc066a0bf3ab189b42388999ae279d6fa4dc6d719fc5444bc7ab40`.
+  Its certificate matches the installed debug app. Updated in place and
+  launched `com.fini.app.debug/com.fini.app.MainActivity` successfully.
+- Backed up the stopped debug database, WAL, SHM, docs and logs to
+  `~/.cache/agents/fini-android-test-2/work/fixes-debug-before.tar` first.
+  The baseline UI read has 623 projected rows and 620 unique quest ids.
+  A blank first frame was followed by the populated Focus/list view; the
+  Activity's 537 ms timing is not a measured UI-ready time.
+- USB disconnected during the round. After the owner enabled wireless
+  debugging, connected to `10.0.0.16:44253` and restored port 9223 forwarding.
+  A background-webview bridge timeout occurred while another app was in
+  front; bringing Fini forward restored bridge replies.
+- FE M1: the unsaved `Fixes Android focus DRAFT` title stayed focused and
+  unchanged across an unrelated quest update. Stored title stayed unchanged.
+  Restored the draft to its original value before blur.
+- Collapsed Focus checklist controls render: two checkboxes on the retained
+  repeating fixture. Ticking and scope cancellation are not yet verified.
+- M6: moving a new test quest Alpha to Beta returned a new id, kept the
+  active editor on that id, resolved the old frontend id to it, hid the old
+  source from normal and Recently deleted reads, and kept reminder ids while
+  remapping their quest references. Focus-history SQL and day marks still
+  need separate readback. An earlier reminder setup attempt without a due
+  date failed; retained that failure separately from the successful run.
+- Deliberate data changes: created `Fixes Android focus` and
+  `Fixes Android unrelated`; renamed the latter with ` updated`; set the
+  former's due date and moved it Alpha to Beta. Own test reminders were made.
+- Debug crash buffer was empty at the first capture. Production APK paths
+  and hashes match the pre-update capture. This does not prove private
+  production app-data equality; those data were not read.
+- Evidence is under `~/.cache/agents/fini-android-test-2/evidence/`, with
+  `fixes-android-*`, `fixes-release-before.txt`, `fixes-release-after.txt`,
+  and `fixes-source.patch`. No Android uninstall or production launch ran.
+
+### Android and Windows Network validation (2026-12-06)
+
+The owner requested immediate Android and Windows testing, without screenshots.
+The Pixel used `com.fini.app.debug` over USB. Windows used only
+`~/.cache/agents/fini-winbuild/e2e/fini-app.exe`, with the database, app data
+and WebView2 profile under `~/.cache/agents/fini-win-test/fixes-86e5957/`.
+Windows binary SHA-256:
+`8ca9cf178e5203493159bad950a402c39fc2dac0eb95b5838b8f17b055c3ec5d`.
+
+Used the existing Playwright specs and physical TCP providers. No test or
+automation script was added. The runner used the existing dependency volume
+through its Windows UNC path. A tree comparison showed that its e2e files
+and `src/utils/` matched the checkout, except for the unused BLE helper.
+Both apps ran the current fixes, not the runner volume's app binaries.
+
+Command: `node node_modules/@playwright/test/cli.js test
+specs/e2e/multi-device/tests/personal-space-sync.spec.ts
+specs/e2e/multi-device/tests/zz-personal-space-live-quest-sync.spec.ts
+--config specs/e2e/playwright.config.ts --project=multi-device
+--grep 'device can request Personal|already mapped Personal|live Personal quest|second live Personal quest'
+--reporter=list,json --trace off`.
+The physical target setting was
+`FINI_E2E_TEST_DEVICES=desktop=windows@tcp:9224,phone=android@tcp:9223`.
+Run folders, JSON reports and Playwright output were directed to the isolated
+`evidence/` folder, outside the source checkout.
+
+- Initial runs passed both selected Personal-space tests and both live UI
+  tests. The flow paired through Add Device and approved Personal-space sync.
+  A Windows-created quest reached Android; an Android edit reached Windows.
+  UI-created quests reached the peer's Focus/list without another approval.
+- Before the cold restart, two Windows processes at the approved test path
+  were found and closed. Verified that no Windows Fini process or Android
+  debug process remained. The final run used one Windows process.
+- Started Android while Windows stayed stopped. Its three new test records
+  matched the complete pre-stop API records byte for byte. Stopped Android,
+  started Windows alone, and obtained the same match there. This proves
+  local restart persistence without recovering the records from the peer.
+- Started Android again and reran the four selected tests against the one
+  Windows process. Result: **4 passed (24.8 s)**, exit 0; JSON reports zero
+  skipped, unexpected or flaky results. Pairing and mappings survived restart.
+- Final API snapshots contain six deliberate test quests. Complete records
+  match between devices, including ids, titles, ranks and timestamps.
+- Evidence: `~/.cache/agents/fini-win-test/fixes-86e5957/evidence/` holds
+  `restart-sync-current.json`, `restart-sync-results/`,
+  `phone-sync-before-restart.json`, `phone-sync-after-restart.json`,
+  `windows-sync-before-restart.json`, `windows-sync-after-restart.json`,
+  `phone-sync-final.json`, `windows-sync-final.json` and the tested source patch.
+- Closed the Windows test app, saved its log, restored the original global
+  `Fini.log`, and verified the backup and restored SHA-256 both equal
+  `ddbe97428e62223547319e00da1489bd8faaf9023ffd5613724597c26b528ab7`.
+  Removed the round's Windows build container; no round container remains.
+  No new volume was created or inherited volume removed. Android debug stays
+  open; no uninstall, release-app launch or device-security change ran.
+- Production Android APK hashes still match the pre-update capture. This
+  does not prove private production app-data equality. The crash buffer
+  includes older system entries; the time-filtered current-round capture is
+  separate. No screenshots were taken.
+
+Limits: this proves the selected Network/Personal-space flows only. Bluetooth,
+cross-device new-id moves, day-mark and Focus-history remapping, migration
+crash recovery, performance and the other review regressions are not covered
+by these four tests. The crate-wide `warnings = "deny"` change was removed
+at the owner's request; keep that change out of this PR.
+
+### Code cleanup after the Network run
+
+The owner then approved the space-command cleanup and a refactor of
+`QuestRepository::list`. Delegated implementation removed the redundant
+`update_space` wrapper and unused injected dependencies. The list refactor
+moved occurrence loading and day projection into `QuestRepository::read_list_rows`
+and uses `HashMap::entry` for the existing per-space occurrence cache.
+Filtering, projection, ordering, paging rejection and the prior fixes were
+preserved in review. These changes are not in the binaries tested above.
+
+Parent verification passed `rustfmt --check --edition 2021` on both changed
+files and `git diff --check`. In `localhost/fini-winbuild:local`,
+`cargo xwin check --manifest-path src-tauri/Cargo.toml
+--target x86_64-pc-windows-msvc --locked --offline --no-default-features
+--features cli-plane,ui-plane,desktop-updater,devtools --tests` passed.
+This compiles test code; it does not run the tests or verify app behavior.
+The existing missing Sherpa library warning remains.
+
+The first offline check lacked the Git dependency cache; a locked online
+retry fetched it. That retry then stopped because the injected Playwright
+capability had no matching `devtools` feature. The final command above
+included that feature and passed. No source fix or suppression was used
+for either setup failure. No commit or push was made.
+The temporary container `fini-pr210-refactor-check` was stopped after checking.
+Removal was initially blocked by unattended approval policy. It was then
+removed during the owner's publication request; no round container remains.
+
+### Earlier review notes
+
+Scope correction from the owner: Fini has no supported space-merge use case.
+Do not expand M6 into space merging, hidden source spaces or retained source
+mapping designs. M6 covers moving quests between spaces and their references.
+The existing mapping helper is not a new work item or a blocker for this scope.
+
+- Backend worker edits: invalid record/folder handling (M1), migration
+  folder preservation and cleanup (M3), foreign-key checks (M4), checklist
+  delimiter space, and vector update handling (M9).
+- Frontend worker edits: M1-M4 in `src/stores/quest.ts`, `QuestEditor.vue`,
+  and `FocusView/ActiveQuestPanel.vue`; communication docs also changed.
+- CI worker edits: `scripts/ci-gate.mts` and
+  `src-tauri/src/services/cli/tests.rs`. The CLI test diff is large; inspect
+  it for preserved test intent before validation. A stop was requested for
+  the last running worker. The other two workers had already ended.
+- Parent edits: remove destructive cleanup from read paths (M2); narrow
+  reminder SQL reads, group state reads, compare values directly, and skip
+  unchanged comparison passes (M5); clear old destination day marks on
+  moves (M7); skip empty outgoing updates (M9); run periodic file comparison
+  on mobile too (M10). These changes need review and real checks.
+- Backend M6's new-id move behavior remains to be implemented. Backend M8
+  is excluded by the owner. Backup count mismatch, deferred docs/e2e work, and hand-off
+  removal before merge still need assessment.
+
+Continue by inspecting the full working diff and worker changes. Check the
+12 GB free-disk gate before builds. Use only the permitted Podman images.
+Preserve the production Windows and Android data. Keep PR #210 a draft.
+The Android debug app still holds the migrated 620-quest test fixture and
+is stopped. The completed Android round below tested the old code, not
+these unverified fixes.
+
 Test state: all known defects re-confirmed on `721e79b`, round 3 (Windows).
 No defect is fixed on this head. Android round 2 now ran on the Pixel 6 Pro:
 migration ran once, all 620 quest ids and 5 spaces were kept, 132 alarms
@@ -673,17 +932,17 @@ fini import --inspect: "quests": 50
 backup_import result:  {"imported":true,"spaces":31,"quests":49,"quest_occurrences":4}
 ```
 
-### Open owner decisions
+### Owner decisions
 
-- **Backend M6:** which deleted copy restore uses. Proposal: the latest
-  `deleted_at`, then `space_id`. This changes the A34 order.
-- **Backend M8:** the cutover rule. Options: require sync of all devices on
-  the old version before the upgrade (release notes, ADR, app text), or on
-  the first merge of a space rewrite each differing quest from the row with
-  the newer `updated_at`.
-- **Frontend M5:** Focus collapsed ticks. Options: restore index-based ticks
-  (D8) with a day-scoped description write, or record the removal in the plan
-  ledger.
+- **Backend M6:** approved: a move to another space creates a new quest id
+  and remaps its dependencies. The old id remains a deletion record for
+  sync and is hidden from Recently deleted. Replace the old same-id move
+  behavior; do not implement the earlier newest-deleted-copy proposal.
+- **Backend M8:** excluded by the owner. Leave upgrade merge behavior
+  unchanged; the unsynced-upgrade case is not an acceptance requirement.
+- **Frontend M5:** approved: restore collapsed Focus checklist ticks with a
+  day-scoped description write for repeating quests. Source and frontend
+  build/lint checks are done; runtime validation remains.
 
 ### Next round test rules
 

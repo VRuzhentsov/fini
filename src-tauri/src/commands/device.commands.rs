@@ -11,7 +11,7 @@ use crate::services::channel_service::DiscoveredDevice;
 use crate::services::device_service::{
     ChannelStatus, DeviceConnectionDebugStatus, DevicePairRequestAckInput,
     DevicePairRequestBluetoothInput, DevicePairRequestInput, DeviceService, IncomingPairRequest,
-    PairCodeUpdate, PairCompletionUpdate,
+    PairCodeUpdate, PairCompletionUpdate, UpdatePairedDeviceInput,
 };
 use crate::services::space_sync_service::SpaceSyncService;
 
@@ -156,24 +156,11 @@ pub fn device_paired_devices(devices: Devices) -> Result<Vec<Device>, String> {
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub fn device_update_paired_device(
     devices: Devices,
-    peer_device_id: String,
-    display_name: String,
-    bluetooth_address: Option<String>,
-    via_bluetooth: bool,
-    request_id: Option<String>,
-    endpoint_id: Option<String>,
+    input: UpdatePairedDeviceInput,
 ) -> Result<Device, String> {
-    devices.update_paired_device(
-        &peer_device_id,
-        &display_name,
-        bluetooth_address,
-        via_bluetooth,
-        request_id,
-        endpoint_id,
-    )
+    devices.update_paired_device(input)
 }
 
 #[tauri::command]

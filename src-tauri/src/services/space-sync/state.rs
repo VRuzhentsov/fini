@@ -22,19 +22,29 @@ impl SpaceState {
         let mut spaces = docs.list_spaces()?;
         spaces.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
         for space in spaces {
-            let occurrences = docs.list_occurrences(&space.id)?;
+            let mut occurrences = BTreeMap::<String, Vec<QuestOccurrence>>::new();
+            for day in docs.list_occurrences(&space.id)? {
+                occurrences
+                    .entry(day.quest_id.clone())
+                    .or_default()
+                    .push(day);
+            }
             for quest in docs.list_quests(&space.id)? {
                 let selected = state.quests.get(&quest.id);
                 if selected.is_some_and(|(selected, _)| {
-                    selected.deleted_at.is_none() || quest.deleted_at.is_some()
+                    (
+                        selected.moved_to.is_none(),
+                        selected.deleted_at.is_some(),
+                        selected.space_id.as_bytes(),
+                    ) <= (
+                        quest.moved_to.is_none(),
+                        quest.deleted_at.is_some(),
+                        quest.space_id.as_bytes(),
+                    )
                 }) {
                     continue;
                 }
-                let mut days: Vec<_> = occurrences
-                    .iter()
-                    .filter(|day| day.quest_id == quest.id)
-                    .cloned()
-                    .collect();
+                let mut days = occurrences.remove(&quest.id).unwrap_or_default();
                 days.sort_by(|a, b| a.period_key.cmp(&b.period_key));
                 state.quests.insert(quest.id.clone(), (quest, days));
             }
@@ -43,8 +53,12 @@ impl SpaceState {
                 .insert(space.id.clone(), docs.version_vector(&space.id)?);
             state.spaces.insert(space.id.clone(), space);
         }
-        for id in state.quests.keys() {
-            state.reminders.insert(id.clone(), reminders.list(id)?);
+        for reminder in reminders.all()? {
+            state
+                .reminders
+                .entry(reminder.quest_id.clone())
+                .or_default()
+                .push(reminder);
         }
         Ok(state)
     }
@@ -56,14 +70,26 @@ impl SpaceState {
             .chain(after.quests.keys())
             .cloned()
             .collect();
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        // Cancel old timers before scheduling a moved reminder with the same id.
+        ids.sort_by_key(|id| {
+            after
+                .quests
+                .get(id)
+                .is_some_and(|(quest, _)| quest.deleted_at.is_none() && quest.moved_to.is_none())
+        });
         let mut changed = BTreeSet::new();
         for quest_id in ids {
             let before = self.quests.get(&quest_id);
             let next = after.quests.get(&quest_id);
-            if serde_json::to_value(before).ok() == serde_json::to_value(next).ok() {
+            if before == next && self.reminders.get(&quest_id) == after.reminders.get(&quest_id) {
                 continue;
             }
             let event = match (before, next) {
+                (_, Some((quest, _))) if quest.moved_to.is_some() => Event::QuestDeleted {
+                    quest_id: quest_id.clone(),
+                    reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
+                },
                 (None, Some(_)) => Event::QuestCreated {
                     quest_id: quest_id.clone(),
                 },

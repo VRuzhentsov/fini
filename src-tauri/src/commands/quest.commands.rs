@@ -1274,6 +1274,7 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             is_checklist: false,
             deleted_at: None,
+            moved_to: None,
         }
     }
 }

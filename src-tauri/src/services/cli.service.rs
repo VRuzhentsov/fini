@@ -43,7 +43,7 @@ enum Command {
     },
     Quest {
         #[command(subcommand)]
-        command: QuestCommand,
+        command: Box<QuestCommand>,
     },
     Space {
         #[command(subcommand)]
@@ -563,7 +563,7 @@ fn execute(cli: Cli) -> CliResult<i32> {
         None => receive_focus(&ctx, FocusCommand::Get)?,
         Some(Command::Update(_)) => unreachable!("update runs before database startup"),
         Some(Command::Focus { command }) => receive_focus(&ctx, command)?,
-        Some(Command::Quest { command }) => receive_quest(&ctx, command)?,
+        Some(Command::Quest { command }) => receive_quest(&ctx, *command)?,
         Some(Command::Space { command }) => receive_space(&ctx, command)?,
         Some(Command::Backup { command }) => receive_backup(&ctx, command)?,
         Some(Command::Export(args)) => receive_export(&ctx, args, "export")?,
@@ -798,27 +798,27 @@ fn update_quest(ctx: &CliContext, args: QuestUpdateArgs) -> CliResult<Value> {
         .map_err(CliError::from_string)?;
     // These are separate durable edits, not one SQLite transaction over a space doc.
     // Update reminders before any later operation that can fail.
-    update_reminders(ctx, &args.id)?;
+    update_reminders(ctx, &change.quest.id)?;
     if args.trigger_reminder_focus {
         ctx.quests
-            .record_focus_history(&args.id, &change.quest.space_id, "reminder", None)
+            .record_focus_history(&change.quest.id, &change.quest.space_id, "reminder", None)
             .map_err(CliError::from_string)?;
     } else if args.set_focus
         || args.status.as_deref() == Some("active")
         || change.restore_should_focus
     {
         ctx.quests
-            .record_focus_history(&args.id, &change.quest.space_id, "manual", None)
+            .record_focus_history(&change.quest.id, &change.quest.space_id, "manual", None)
             .map_err(CliError::from_string)?;
     }
     let mut quest = change.quest;
     if let Some(placement) = &placement {
         ctx.quests
-            .move_quest(&args.id, placement)
+            .move_quest(&quest.id, placement)
             .map_err(CliError::from_string)?;
         quest.order_rank = ctx
             .quests
-            .get(&args.id)
+            .get(&quest.id)
             .map_err(CliError::from_string)?
             .order_rank;
     }

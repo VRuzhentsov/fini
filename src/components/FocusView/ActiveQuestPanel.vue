@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { CheckCircleIcon } from "@heroicons/vue/24/outline";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../../stores/quest";
 import { EditScope } from "../../utils/quest";
@@ -8,7 +8,8 @@ import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
 import { useContextMenu } from "../../composables/useContextMenu";
 import { hasMissedDays, useQuestMenu } from "../../composables/useQuestMenu";
 import { useReminderNotifications } from "../../composables/useReminderNotifications";
-import { checklistCounts } from "../../utils/checklist";
+import { ChecklistMode, checklistCounts, parseChecklist, serializeChecklist, type ChecklistItem } from "../../utils/checklist";
+import ChecklistEditor from "../ChecklistEditor.vue";
 import QuestEditor from "../QuestEditor.vue";
 import QuestMetadataButton from "../QuestMetadataButton.vue";
 import ReminderMenu from "../QuestsView/ReminderMenu.vue";
@@ -44,8 +45,25 @@ const renderFlags = computed(() => ({
     hasMissedDays(props.quest) && (props.quest.due ?? "") < localDateStr(new Date()),
 }));
 const checklistProgress = computed(() => checklistCounts(props.quest.description).join("/"));
+const checklistItems = computed(() => parseChecklist(props.quest.description));
 
 const pendingScopeAction = ref<{ quest: Quest; patch: UpdateQuestInput } | null>(null);
+const editor = ref<InstanceType<typeof QuestEditor> | null>(null);
+
+watch(() => store.questKey(props.quest), () => {
+  pendingScopeAction.value = null;
+  reminderOpen.value = false;
+});
+
+function closeScope() {
+  pendingScopeAction.value = null;
+  editor.value?.restoreDescription();
+}
+
+function closeEditor() {
+  closeScope();
+  expanded.value = false;
+}
 
 async function updateQuest(patch: UpdateQuestInput) {
   const quest = props.quest;
@@ -54,6 +72,16 @@ async function updateQuest(patch: UpdateQuestInput) {
     return;
   }
   await store.updateQuest(quest.id, { ...patch, period_key: isRepeating(quest) ? quest.due ?? undefined : undefined });
+}
+
+async function updateChecklist(items: ChecklistItem[], checked: boolean) {
+  if (!checked) return;
+  const recurring = isRepeating(props.quest);
+  if (recurring && !props.quest.due) return;
+  await updateQuest({
+    description: serializeChecklist(items, props.quest.description) || null,
+    scope: recurring ? EditScope.Day : undefined,
+  });
 }
 
 async function onScopeChosen(scope: EditScope) {
@@ -178,6 +206,7 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
 <template>
   <QuestEditor
     v-if="renderFlags.editor"
+    ref="editor"
     :quest="quest"
     :space-name="spaceName()"
     is-focus
@@ -188,7 +217,7 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
     @complete="completeQuest"
     @update-status="store.updateQuest(quest.id, { status: 'active' })"
     @set-focus="store.setFocus(quest.id)"
-    @collapse="expanded = false"
+    @collapse="closeEditor"
     @open-reminder="reminderOpen = true"
     @more="onContextMenu"
   />
@@ -224,6 +253,7 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
 
     <div v-if="renderFlags.checklist" class="active-quest-checklist" @click.stop>
       <span class="badge badge-sm">{{ checklistProgress }}</span>
+      <ChecklistEditor :items="checklistItems" :mode="ChecklistMode.Compact" @change="updateChecklist" />
     </div>
 
     <div class="active-quest-actions" :class="{ 'with-through-today': renderFlags.completeOpenDaysButton }">
@@ -274,7 +304,7 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
   <RecurrenceScopeSheet
     v-if="renderFlags.scope"
     :quest-title="pendingScopeAction?.quest.title ?? ''"
-    @close="pendingScopeAction = null"
+    @close="closeScope"
     @choose="onScopeChosen"
   />
 </template>

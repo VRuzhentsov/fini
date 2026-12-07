@@ -76,7 +76,7 @@ use services::reminder::{
 #[cfg(feature = "ui-plane")]
 use services::settings::{self, ThemeMode};
 #[cfg(feature = "ui-plane")]
-use services::space_sync_service::{SpaceSyncService, UPDATES_COMPARE_INTERVAL};
+use services::space_sync_service::{SpaceSyncInput, SpaceSyncService, UPDATES_COMPARE_INTERVAL};
 #[cfg(feature = "ui-plane")]
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(all(
@@ -462,21 +462,14 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
-    reconciler::start(
-        app_handle,
-        &pool,
-        &quests,
-        &reminders,
-        docs.as_ref(),
-        &reminder_service,
-    );
+    quests.move_stored_quest_references()?;
+    reconciler::start(app_handle, &pool, &quests, &reminders, &reminder_service);
 
     resume_watcher::start(
         app_handle,
-        pool.clone(),
+        pool,
         quests.clone(),
         reminders.clone(),
-        docs.clone(),
         reminder_service.clone(),
     );
 
@@ -498,19 +491,19 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         channels.clone(),
         bus.clone(),
     );
-    let space_sync = SpaceSyncService::new(
-        identity.clone(),
-        docs.clone(),
-        quests.clone(),
-        reminders.clone(),
-        spaces.clone(),
+    let space_sync = SpaceSyncService::new(SpaceSyncInput {
+        identity: identity.clone(),
+        docs: docs.clone(),
+        quests: quests.clone(),
+        reminders,
+        spaces: spaces.clone(),
         mappings,
-        paired_devices.clone(),
-        channels.clone(),
-        bus.clone(),
-        network.clone(),
-        bluetooth.clone(),
-    )?;
+        devices: paired_devices.clone(),
+        channels: channels.clone(),
+        bus: bus.clone(),
+        network: network.clone(),
+        bluetooth: bluetooth.clone(),
+    })?;
     let devices = DeviceService::new(
         identity,
         paired_devices,
@@ -550,7 +543,6 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
     for space in docs.list_spaces()? {
         spaces.export_snapshot_file(&space.id)?;
     }
-    #[cfg(not(mobile))]
     {
         let sync = space_sync.clone();
         let app = app_handle.clone();

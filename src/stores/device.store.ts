@@ -252,11 +252,13 @@ export const useDeviceStore = defineStore("device", () => {
     viaBluetooth = false,
   ) {
     await invoke<PairedDevice>("device_update_paired_device", {
-      peerDeviceId: deviceId,
-      displayName,
-      bluetoothAddress,
-      viaBluetooth,
-      requestId,
+      input: {
+        peer_device_id: deviceId,
+        display_name: displayName,
+        bluetooth_address: bluetoothAddress,
+        via_bluetooth: viaBluetooth,
+        request_id: requestId,
+      },
     });
     await loadPairedDevices();
   }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { type Energy, type Priority, type Quest, type UpdateQuestInput } from "../stores/quest";
+import { useQuestStore, type Energy, type Priority, type Quest, type UpdateQuestInput } from "../stores/quest";
 import { SPACE_COLOR_CLASS } from "../stores/space";
 import { ChecklistMode, parseChecklist, serializeChecklist, type ChecklistItem } from "../utils/checklist";
 import { EditScope } from "../utils/quest";
@@ -37,17 +37,31 @@ const emit = defineEmits<{
   more: [event: MouseEvent];
 }>();
 
+const store = useQuestStore();
 const historyOpen = ref(false);
 const title = ref(props.quest.title);
 const description = ref(props.quest.description ?? "");
+const checklistGeneration = ref(0);
 
 watch(
-  () => props.quest,
-  (quest) => {
-    title.value = quest.title;
-    description.value = quest.description ?? "";
+  () => [store.questKey(props.quest), props.quest.status, props.quest.title, props.quest.description ?? ""] as const,
+  ([key, status, nextTitle, nextDescription], [oldKey, oldStatus, oldTitle, oldDescription]) => {
+    const changedQuest = key !== oldKey || status !== oldStatus;
+    if (changedQuest || title.value === oldTitle) title.value = nextTitle;
+    if (changedQuest || description.value === oldDescription) description.value = nextDescription;
+    if (changedQuest) {
+      historyOpen.value = false;
+      checklistGeneration.value++;
+    }
   },
 );
+
+function restoreDescription() {
+  description.value = props.quest.description ?? "";
+  checklistGeneration.value++;
+}
+
+defineExpose({ restoreDescription });
 
 function updateTitle() {
   const value = title.value.trim();
@@ -55,11 +69,13 @@ function updateTitle() {
     title.value = props.quest.title;
     return;
   }
+  title.value = value;
   if (value !== props.quest.title) emit("update", { title: value });
 }
 
 function updateDescription() {
   const value = description.value.trim() || null;
+  description.value = value ?? "";
   if (value !== props.quest.description) emit("update", { description: value });
 }
 
@@ -73,7 +89,12 @@ function spaceCss(): string {
   return SPACE_COLOR_CLASS[props.quest.space_id] ?? "";
 }
 
-const checklistItems = computed(() => parseChecklist(props.quest.description));
+const checklistItems = computed<ChecklistItem[]>((previous) => {
+  const items = parseChecklist(props.quest.description);
+  const unchanged = previous !== undefined && previous.length === items.length &&
+    items.every((item, index) => item.text === previous[index].text && item.checked === previous[index].checked);
+  return unchanged ? previous : items;
+});
 const checklistDone = computed(() => checklistItems.value.filter((it) => it.checked).length);
 const checklistTotal = computed(() => checklistItems.value.length);
 const checklistProgressPct = computed(() =>
@@ -177,6 +198,7 @@ const renderFlags = computed(() => ({
 
       <div class="quest-editor-checklist-items">
         <ChecklistEditor
+          :key="checklistGeneration"
           :items="checklistItems"
           :mode="renderFlags.checklistEditable ? ChecklistMode.Active : ChecklistMode.Readonly"
           @change="updateChecklist"

@@ -6,8 +6,8 @@ These specs are the implementation contract for the main `fini` repo.
 
 ## Features
 
-- `space/` - local space model and space management behavior
-- `backup/` - portable zip import/export for quests and spaces
+- [Spaces](../docs/architecture/data.md#spaces) - local space model and space management behavior
+- [Backups](../docs/architecture/data.md#backups) - portable zip import/export for quests and spaces
 
 ## Convention
 
@@ -26,8 +26,8 @@ Keep docs in the `fini` repo when they are load-bearing for implementation and s
 
 ## Current Map
 
-- `specs/space/README.md`
-- `specs/backup/README.md`
+- [Spaces](../docs/architecture/data.md#spaces)
+- [Backups](../docs/architecture/data.md#backups)
 
 Pairing, channels and space sync are in `docs/architecture/communication.md`.
 Specs move into `docs/` when they change (see the `fini-documentation` skill).

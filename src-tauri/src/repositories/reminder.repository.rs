@@ -17,10 +17,9 @@ impl ReminderRepository {
     pub fn get(&self, id: &str) -> Result<Reminder, String> {
         let row = self
             .db
-            .read(|db| Ok(db.list_reminders()?.into_iter().find(|row| row.id == id)))?
+            .read(|db| db.find_reminder(id))?
             .ok_or_else(|| format!("reminder {id} not found"))?;
         if self.docs.get_quest(&row.quest_id)?.is_none() {
-            self.delete_quest_reminders(&row.quest_id)?;
             return Err(format!("quest {} not found", row.quest_id));
         }
         Ok(row)
@@ -36,7 +35,7 @@ impl ReminderRepository {
         }
         self.db.write_transaction(|db| {
             if let Some(row) = db
-                .list_reminders()?
+                .quest_reminders(quest_id)?
                 .into_iter()
                 .find(|row| row.quest_id == quest_id)
             {
@@ -63,11 +62,7 @@ impl ReminderRepository {
     ) -> Result<Reminder, String> {
         self.get(id)?;
         self.db.write_transaction(|db| {
-            let mut row = db
-                .list_reminders()?
-                .into_iter()
-                .find(|row| row.id == id)
-                .ok_or("reminder not found")?;
+            let mut row = db.find_reminder(id)?.ok_or("reminder not found")?;
             row.scheduled_notification_id = notification_id.map(str::to_string);
             db.write(LocalWrite::Reminder(row.clone()))?;
             Ok(row)
@@ -80,23 +75,20 @@ impl ReminderRepository {
         })
     }
 
-    /// Deleted stored keys retain their local rows; only absent identities are cleaned up.
+    /// Reads retain device rows: another process can have newer document data.
     pub fn list(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
         if self.docs.get_quest(quest_id)?.is_none() {
-            self.delete_quest_reminders(quest_id)?;
             return Ok(Vec::new());
         }
         self.stored_reminders(quest_id)
     }
 
     pub(crate) fn stored_reminders(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
-        self.db.read(|db| {
-            Ok(db
-                .list_reminders()?
-                .into_iter()
-                .filter(|row| row.quest_id == quest_id)
-                .collect())
-        })
+        self.db.read(|db| db.quest_reminders(quest_id))
+    }
+
+    pub(crate) fn all(&self) -> Result<Vec<Reminder>, String> {
+        self.db.read(|db| db.list_reminders())
     }
 
     pub fn create(&self, input: CreateReminderInput) -> Result<Reminder, String> {
@@ -120,11 +112,7 @@ impl ReminderRepository {
     pub fn update(&self, id: &str, input: UpdateReminderInput) -> Result<Reminder, String> {
         self.get(id)?;
         self.db.write_transaction(|db| {
-            let mut row = db
-                .list_reminders()?
-                .into_iter()
-                .find(|row| row.id == id)
-                .ok_or("reminder not found")?;
+            let mut row = db.find_reminder(id)?.ok_or("reminder not found")?;
             if let Some(kind) = input.kind {
                 row.kind = kind;
             }

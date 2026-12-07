@@ -956,29 +956,25 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
 - `set_focus` `:719` and `record_focus_history` keep `focus_history` in
   SQLite (D13).
 - Move between spaces (D2): the move of quests between spaces (old
-  `move_quests_between_spaces`) creates the quest and copies all its day
-  marks to the destination durably before soft-deleting the source copy.
-  The quest id does not change, so
-  its reminder and `focus_history` rows stay; no old key fired on a move
-  (today the move only sets `quests.space_id`).
-  Ordinary id-based reads prefer the live destination to the deleted
-  source. Purging that source copy or deleting its space must not delete
-  device rows while any copy of that id remains. A doc import compares
-  the id's effective state across the loaded spaces for events; an old
-  source tombstone cannot cancel a live destination's reminders or remove
-  its UI rows. Multiple live copies after simultaneous moves, source
-  restoration or a stop between writes use A34's automatic selection:
+  `move_quests_between_spaces`) creates a new quest id in the destination
+  and copies its day marks with that new id. This owner decision replaces
+  the earlier same-id move in A34. Remap reminders and `focus_history` to
+  the destination identity in one local SQL transaction. Cancel source
+  notification timers and schedule eligible destination reminders.
+  Keep a source deletion record that refers to the new id for sync. Hide
+  it from Recently deleted and reject its restore as a separate quest.
+  Purging that source record or deleting its space keeps the destination
+  and its remapped device rows. Compare both identities for domain events.
+  There is no cross-space transaction; an interrupted move keeps durable
+  document writes and must not silently remove retained local rows.
+  For other stored copies of one quest id, retain A34's selection:
   prefer a live copy; among copies with the same live/deleted state, choose
-  the bytewise-smallest `space_id`. This ordering is an agent technical
-  choice under the owner's delegation, not the owner's exact wording or
-  a guarantee that the later move wins. Keep unselected values.
+  the bytewise-smallest `space_id`. Keep unselected values.
   Select one copy per quest id across all loaded spaces before applying
   space, deleted, status, text or quest-id filters. Read day marks and
   field history from that selected copy. Do not select by map iteration
   order or assume Loro merges independent docs into one quest.
-  An interrupted move may leave two live copies. Apply this read rule
-  without an automatic repair write. There is no cross-space transaction
-  and no guarantee that an interrupted operation's destination is selected.
+  Apply this read rule without an automatic repair write.
 - Removed (D8, R4): `sync_upsert_quest` `:1165`, `sync_upsert_occurrence`
   `:1182`, `emit_missing_sync_events` `:1189`, `sync_merge_occurrence_checklist`
   `:1226`, `sync_merge_quest_checklist` `:1268`, the checklist item methods
@@ -989,12 +985,11 @@ others. The methods: `load_all` `:32`, `load_for_spaces` `:39`, `get` `:73`,
 stays as the local list of spaces and their `item_order` (user decision: the
 order is local). The name is in the space doc `meta` (D14). No new table.
 - `list` `:19`: rows and order from the table, names from `meta`.
-- A retained local row with an absent space folder is the interrupted
-  delete described in step 5, not a new empty doc. During that space read,
-  finish stopping its mappings and removing its local row in one SQLite
-  transaction; remaining quest-owned rows use the existing lazy cleanup.
-  Return no space for it. Other I/O errors are errors, not deletion. There
-  is no new scan or repair task.
+- A retained local row with an absent space folder is not enough evidence
+  for a read to delete the row or stop its mappings. Another process may
+  have newer data than the loaded cache. Return no space for an unavailable
+  document; keep its local data. Explicit space deletion owns removal.
+  Other I/O errors remain errors. There is no new scan or repair task.
 - `create` `:27`: the row and `meta`.
 - `update` `:35`: `name` to `meta`, `item_order` to the row.
 - After a changed name is durable, its command publishes

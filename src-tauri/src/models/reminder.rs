@@ -10,7 +10,7 @@ pub const REMINDER_RELATIVE: &str = "relative";
 /// A reminder at a moment of its own (`due_at_utc`).
 pub const REMINDER_ABSOLUTE: &str = "absolute";
 
-#[derive(Queryable, Selectable, Serialize, Deserialize, Clone, Debug)]
+#[derive(Queryable, Selectable, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[diesel(table_name = reminders)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub struct Reminder {

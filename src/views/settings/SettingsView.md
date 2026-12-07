@@ -17,7 +17,7 @@ Pairing has no route of its own. It is [[DeviceSetupDialog]] on this page — a 
 ## Sections
 
 ### Spaces
-Manage named contexts that quests can belong to. See `specs/space/README.md`.
+Manage named contexts that quests can belong to. See [Spaces](../../../docs/architecture/data.md#spaces).
 
 - List all spaces with inline edit and delete (built-ins `1/2/3` cannot be deleted)
 - Add new space by name
@@ -51,7 +51,7 @@ Desktop automatic update behavior.
 
 ### Backup
 
-Portable backup import/export. See `specs/backup/README.md`.
+Portable backup import/export. See [Backups](../../../docs/architecture/data.md#backups).
 
 - Rendered inline on `/settings` using [[SettingsListGroup]] and [[SettingsListItem]]
 - `Export backup` opens a selected-space checklist dialog with no spaces checked by default

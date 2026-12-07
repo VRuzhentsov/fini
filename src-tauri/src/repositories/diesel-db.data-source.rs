@@ -68,6 +68,22 @@ impl DbSession for DieselSession<'_> {
             .load(self.conn)
             .map_err(|e| e.to_string())
     }
+    fn quest_reminders(&mut self, quest_id: &str) -> Result<Vec<Reminder>, String> {
+        reminders::table
+            .filter(reminders::quest_id.eq(quest_id))
+            .select(Reminder::as_select())
+            .order(reminders::id.asc())
+            .load(self.conn)
+            .map_err(|e| e.to_string())
+    }
+    fn find_reminder(&mut self, id: &str) -> Result<Option<Reminder>, String> {
+        reminders::table
+            .find(id)
+            .select(Reminder::as_select())
+            .first(self.conn)
+            .optional()
+            .map_err(|e| e.to_string())
+    }
     fn list_focus_history(&mut self) -> Result<Vec<FocusHistoryEntry>, String> {
         focus_history::table
             .select(FocusHistoryEntry::as_select())
@@ -191,6 +207,22 @@ impl DbSession for DieselSession<'_> {
                 .execute(self.conn),
             LocalWrite::DeleteFocusHistory(id) => {
                 diesel::delete(focus_history::table.filter(focus_history::quest_id.eq(id)))
+                    .execute(self.conn)
+            }
+            LocalWrite::MoveQuest {
+                source_id,
+                quest_id,
+                space_id,
+            } => {
+                diesel::update(reminders::table.filter(reminders::quest_id.eq(&source_id)))
+                    .set(reminders::quest_id.eq(&quest_id))
+                    .execute(self.conn)
+                    .map_err(|error| error.to_string())?;
+                diesel::update(focus_history::table.filter(focus_history::quest_id.eq(&source_id)))
+                    .set((
+                        focus_history::quest_id.eq(&quest_id),
+                        focus_history::space_id.eq(&space_id),
+                    ))
                     .execute(self.conn)
             }
             LocalWrite::Device(row) => diesel::insert_into(paired_devices::table)

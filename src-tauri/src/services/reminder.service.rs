@@ -48,7 +48,7 @@ impl ReminderService {
                 if self
                     .docs
                     .get_quest(quest_id)?
-                    .is_some_and(|quest| quest.deleted_at.is_some())
+                    .is_none_or(|quest| quest.deleted_at.is_some())
                 {
                     return Ok(());
                 }
@@ -75,7 +75,6 @@ impl ReminderService {
     /// Read moments through a live quest, never through an orphan row.
     pub fn list(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
         let Some(stored) = self.docs.get_quest(quest_id)? else {
-            self.delete_quest_reminders(quest_id)?;
             return Ok(Vec::new());
         };
         if stored.deleted_at.is_some() {
@@ -229,7 +228,6 @@ impl ReminderService {
             return Ok(None);
         }
         let Some(stored) = self.docs.get_quest(&current.quest_id)? else {
-            self.delete_quest_reminders(&current.quest_id)?;
             return Ok(None);
         };
         if stored.deleted_at.is_some() {
@@ -322,7 +320,7 @@ impl ReminderService {
             if self
                 .docs
                 .get_quest(quest_id)?
-                .is_some_and(|quest| quest.deleted_at.is_some())
+                .is_none_or(|quest| quest.deleted_at.is_some())
             {
                 return Ok(());
             }
@@ -342,6 +340,93 @@ impl ReminderService {
         Ok(())
     }
 
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn schedule_reminder(
+        &self,
+        app: &AppHandle,
+        row: &Reminder,
+        snoozed: bool,
+    ) -> Result<(), String> {
+        let Some(stored) = self.docs.get_quest(&row.quest_id)? else {
+            return self.cancel_quest_notifications(app, &row.quest_id);
+        };
+        if stored.deleted_at.is_some() {
+            return self.cancel_quest_notifications(app, &stored.id);
+        }
+        let (stored, space) = self.quests.get_quest_space(&row.quest_id)?;
+        if stored.status != "active"
+            || (stored.due.is_none() && !self.quests.is_repeating(&stored.id)?)
+        {
+            return self.delete_reminders(app, &stored.id);
+        }
+        // A snooze owns this reminder's timer and must not also fire the base alarm.
+        if snoozed {
+            return Ok(());
+        }
+        let reminder = self.reminders.get(&row.id)?;
+        let now = chrono::Utc::now();
+        if let Some(quest) = self.quests.missed_reminder_occurrence(&stored, |day| {
+            reminder.moment(day).is_some_and(|at| at <= now)
+        })? {
+            if let Some((quest, space)) = self.notification_target(app, &reminder, &quest)? {
+                if !self.has_focus_history(&quest, &reminder)? {
+                    if let Some(at) = reminder.moment(&quest) {
+                        let at = at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        self.quests.record_focus_history(
+                            &quest.id,
+                            &quest.space_id,
+                            "reminder",
+                            Some(&at),
+                        )?;
+                        notification::show_reminder(app, &reminder, &quest, &space);
+                    }
+                }
+            }
+        }
+
+        // Re-arm existing future rows too, not only rows created by the bridge.
+        let target = if self.quests.is_repeating(&stored.id)? {
+            self.armed_day(&stored.id)?
+        } else {
+            Some(stored)
+        };
+        if target.is_none() {
+            return self.delete_reminders(app, &reminder.quest_id);
+        }
+        notification::cancel_timer(app, &reminder.id);
+        if let Some(id) = &reminder.scheduled_notification_id {
+            notification::cancel_reminder(app, id);
+        }
+        let notification_id = target.as_ref().and_then(|quest| {
+            reminder
+                .moment(quest)
+                .filter(|at| *at > chrono::Utc::now())
+                .and_then(|_| notification::schedule_reminder(app, &reminder, quest, &space))
+        });
+        self.reminders
+            .set_scheduled_notification_id(&reminder.id, notification_id.as_deref())?;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn has_focus_history(&self, quest: &Quest, reminder: &Reminder) -> Result<bool, String> {
+        use crate::schema::focus_history;
+        use diesel::prelude::*;
+
+        let Some(at) = reminder.moment(quest) else {
+            return Ok(false);
+        };
+        let at = at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        diesel::select(diesel::dsl::exists(
+            focus_history::table
+                .filter(focus_history::quest_id.eq(&quest.id))
+                .filter(focus_history::trigger.eq("reminder"))
+                .filter(focus_history::created_at.eq(at)),
+        ))
+        .get_result(&mut *self.pool.connection())
+        .map_err(|error| error.to_string())
+    }
+
     /// Schedule the next day for the delivered row. Other alarms and snoozes keep their timers.
     #[cfg(any(feature = "ui-plane", test))]
     pub(crate) fn schedule_next_reminder(
@@ -358,7 +443,7 @@ impl ReminderService {
             return Ok(());
         }
         let Some(stored) = self.docs.get_quest(&reminder.quest_id)? else {
-            return self.delete_reminders(app, &reminder.quest_id);
+            return self.cancel_quest_notifications(app, &reminder.quest_id);
         };
         if stored.deleted_at.is_some() || stored.status != "active" {
             return Ok(());

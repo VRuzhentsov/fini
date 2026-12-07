@@ -9,6 +9,11 @@ pub enum LocalWrite {
     DeleteQuestReminders(String),
     FocusHistory(FocusHistoryEntry),
     DeleteFocusHistory(String),
+    MoveQuest {
+        source_id: String,
+        quest_id: String,
+        space_id: String,
+    },
     Device(Device),
     DeleteDevice(String),
     Channel(Channel),
@@ -23,6 +28,16 @@ pub enum LocalWrite {
 pub trait DbSession {
     fn list_spaces(&mut self) -> Result<Vec<Space>, String>;
     fn list_reminders(&mut self) -> Result<Vec<Reminder>, String>;
+    fn quest_reminders(&mut self, quest_id: &str) -> Result<Vec<Reminder>, String> {
+        Ok(self
+            .list_reminders()?
+            .into_iter()
+            .filter(|row| row.quest_id == quest_id)
+            .collect())
+    }
+    fn find_reminder(&mut self, id: &str) -> Result<Option<Reminder>, String> {
+        Ok(self.list_reminders()?.into_iter().find(|row| row.id == id))
+    }
     fn list_focus_history(&mut self) -> Result<Vec<FocusHistoryEntry>, String>;
     fn list_devices(&mut self) -> Result<Vec<Device>, String>;
     fn list_channels(&mut self) -> Result<Vec<Channel>, String>;

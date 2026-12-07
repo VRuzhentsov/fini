@@ -1,6 +1,6 @@
 use super::*;
-use crate::services::db::temp_db_path;
 use clap::CommandFactory;
+use diesel::prelude::*;
 use std::path::Path;
 
 fn assert_not_raw_json(text: &str) {
@@ -29,6 +29,27 @@ fn seed_unknown_schema_migration_db(db_path: &Path) {
 }
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn with_cli_env(test: impl FnOnce()) {
+    let guard = ENV_LOCK.lock().expect("lock env");
+    let saved = [
+        "FINI_DB_PATH",
+        "FINI_DISABLE_AUTO_UPDATE",
+        "FINI_INSTALL_CHANNEL",
+    ]
+    .map(|name| (name, std::env::var_os(name)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+    drop(guard);
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
 
 #[test]
 fn quest_metadata_parser_accepts_named_values_uses_create_defaults_and_rejects_invalid_values() {
@@ -59,33 +80,32 @@ fn quest_metadata_parser_accepts_named_values_uses_create_defaults_and_rejects_i
     ])
     .expect("parse named update metadata");
 
-    match create_default.command {
-        Some(Command::Quest {
-            command: QuestCommand::Create(args),
-        }) => {
-            assert_eq!(args.energy, "medium");
-            assert_eq!(args.priority, "medium");
-        }
-        _ => panic!("expected quest create defaults"),
-    }
-    match create_named.command {
-        Some(Command::Quest {
-            command: QuestCommand::Create(args),
-        }) => {
-            assert_eq!(args.energy, "large");
-            assert_eq!(args.priority, "high");
-        }
-        _ => panic!("expected named quest create"),
-    }
-    match update_named.command {
-        Some(Command::Quest {
-            command: QuestCommand::Update(args),
-        }) => {
-            assert_eq!(args.energy.as_deref(), Some("small"));
-            assert_eq!(args.priority.as_deref(), Some("low"));
-        }
-        _ => panic!("expected named quest update"),
-    }
+    let Some(Command::Quest { command }) = create_default.command else {
+        panic!("expected quest create defaults");
+    };
+    let QuestCommand::Create(args) = *command else {
+        panic!("expected quest create defaults");
+    };
+    assert_eq!(args.energy, "medium");
+    assert_eq!(args.priority, "medium");
+
+    let Some(Command::Quest { command }) = create_named.command else {
+        panic!("expected named quest create");
+    };
+    let QuestCommand::Create(args) = *command else {
+        panic!("expected named quest create");
+    };
+    assert_eq!(args.energy, "large");
+    assert_eq!(args.priority, "high");
+
+    let Some(Command::Quest { command }) = update_named.command else {
+        panic!("expected named quest update");
+    };
+    let QuestCommand::Update(args) = *command else {
+        panic!("expected named quest update");
+    };
+    assert_eq!(args.energy.as_deref(), Some("small"));
+    assert_eq!(args.priority.as_deref(), Some("low"));
 
     for command in [
         vec![
@@ -119,57 +139,60 @@ fn quest_metadata_parser_accepts_named_values_uses_create_defaults_and_rejects_i
 
 #[test]
 fn quest_metadata_handler_serializes_named_values_for_create_and_update() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-quest-metadata-handler");
-    std::env::set_var("FINI_DB_PATH", &db_path);
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    let ctx = CliContext::new()
-        .unwrap_or_else(|error| panic!("initialize isolated CLI database: {}", error.message));
-    let create = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "create",
-        "--title",
-        "Ship release",
-        "--energy",
-        "large",
-        "--priority",
-        "high",
-    ])
-    .expect("parse metadata create");
-    let create_command = match create.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest create command"),
-    };
-    let created = handle_quest(&ctx, create_command)
-        .unwrap_or_else(|error| panic!("create quest with metadata: {}", error.message));
-    assert_eq!(created["energy"], "large");
-    assert_eq!(created["priority"], "high");
-    let id = created["id"].as_str().expect("created id").to_string();
+        let ctx = CliContext::new()
+            .unwrap_or_else(|error| panic!("initialize isolated CLI database: {}", error.message));
+        let create = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "create",
+            "--title",
+            "Ship release",
+            "--energy",
+            "large",
+            "--priority",
+            "high",
+        ])
+        .expect("parse metadata create");
+        let create_command = match create.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest create command"),
+        };
+        let created = receive_quest(&ctx, create_command)
+            .unwrap_or_else(|error| panic!("create quest with metadata: {}", error.message));
+        assert_eq!(created["energy"], "large");
+        assert_eq!(created["priority"], "high");
+        let id = created["id"].as_str().expect("created id").to_string();
 
-    let update = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "update",
-        "--id",
-        &id,
-        "--energy",
-        "small",
-        "--priority",
-        "low",
-    ])
-    .expect("parse metadata update");
-    let update_command = match update.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest update command"),
-    };
-    let updated = handle_quest(&ctx, update_command)
-        .unwrap_or_else(|error| panic!("update quest metadata: {}", error.message));
-    assert_eq!(updated["energy"], "small");
-    assert_eq!(updated["priority"], "low");
+        let update = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "update",
+            "--id",
+            &id,
+            "--energy",
+            "small",
+            "--priority",
+            "low",
+        ])
+        .expect("parse metadata update");
+        let update_command = match update.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest update command"),
+        };
+        let updated = receive_quest(&ctx, update_command)
+            .unwrap_or_else(|error| panic!("update quest metadata: {}", error.message));
+        assert_eq!(updated["energy"], "small");
+        assert_eq!(updated["priority"], "low");
 
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
+        drop(ctx);
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(db_path);
+    });
 }
 
 #[test]
@@ -259,430 +282,178 @@ fn repeat_alias_normalizes_presets_to_canonical_repeat_rules() {
 }
 
 #[test]
-fn create_repeat_null_creates_a_non_repeating_quest_without_a_series() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-create-repeat-null");
-    std::env::set_var("FINI_DB_PATH", &db_path);
+fn create_repeat_null_creates_a_non_repeating_quest_without_day_marks() {
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    let ctx = CliContext::new()
-        .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
-    let cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "create",
-        "--title",
-        "One-time task",
-        "--repeat",
-        "null",
-    ])
-    .expect("parse quest create --repeat null");
-    let command = match cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest create command"),
-    };
+        let ctx = CliContext::new()
+            .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
+        let cli = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "create",
+            "--title",
+            "One-time task",
+            "--repeat",
+            "null",
+        ])
+        .expect("parse quest create --repeat null");
+        let command = match cli.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest create command"),
+        };
 
-    let created = handle_quest(&ctx, command)
-        .unwrap_or_else(|err| panic!("create non-repeating quest: {}", err.message));
-    assert_eq!(created["repeat_rule"], Value::Null);
+        let created = receive_quest(&ctx, command)
+            .unwrap_or_else(|err| panic!("create non-repeating quest: {}", err.message));
+        assert_eq!(created["repeat_rule"], Value::Null);
 
-    let mut conn = ctx
-        .open_db()
-        .unwrap_or_else(|err| panic!("open isolated CLI database: {}", err.message));
-    let marks: i64 = crate::schema::quest_occurrences::table
-        .count()
-        .get_result(&mut conn)
-        .expect("count occurrence marks");
-    assert_eq!(
-        marks, 0,
-        "--repeat null makes a one-time quest, with no day rows"
-    );
+        let marks = ctx
+            .quests
+            .all_occurrences()
+            .expect("count occurrence marks");
+        assert_eq!(
+            marks.len(),
+            0,
+            "--repeat null makes a one-time quest, with no day rows"
+        );
 
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
+        drop(ctx);
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(db_path);
+    });
 }
 
 #[test]
-fn quest_create_normalizes_raw_cli_checklist_before_saving() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-create-normalizes-raw-checklist-text");
-    std::env::set_var("FINI_DB_PATH", &db_path);
+fn quest_create_stores_raw_cli_checklist_and_updates_its_check() {
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    let ctx = CliContext::new()
-        .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
-    let create_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "create",
-        "--title",
-        "Pack bag",
-        "--checklist=- [ ] headphones",
-    ])
-    .expect("parse checklist create");
-    let create_command = match create_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest create command"),
-    };
-    let created = handle_quest(&ctx, create_command)
-        .unwrap_or_else(|err| panic!("create checklist quest: {}", err.message));
-    let quest_id = created["id"]
-        .as_str()
-        .expect("created quest id")
-        .to_string();
-
-    let mut conn = ctx
-        .open_db()
-        .unwrap_or_else(|err| panic!("open isolated CLI database: {}", err.message));
-    let stored_quest = QuestRepository::new(&mut conn)
-        .get(&quest_id)
-        .expect("load created checklist quest");
-    let stored_checklist = stored_quest
-        .description
-        .as_deref()
-        .expect("created checklist text");
-    let items = crate::models::checklist::parse(stored_checklist);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].text, "headphones");
-    assert!(
-        stored_checklist.contains("<!--k=") && stored_checklist.ends_with("-->"),
-        "stored checklist text must persist hidden item ids, got: {stored_checklist}"
-    );
-
-    let listed_item_id = items[0].id.clone();
-    let check_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "checklist-check",
-        "--quest-id",
-        &quest_id,
-        "--item-id",
-        &listed_item_id,
-    ])
-    .expect("parse checklist check");
-    let check_command = match check_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected checklist-check command"),
-    };
-    let checked = handle_quest(&ctx, check_command)
-        .unwrap_or_else(|err| panic!("check listed checklist item: {}", err.message));
-    let checked_items = crate::models::checklist::parse(
-        checked["description"]
+        let ctx = CliContext::new()
+            .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
+        let create_cli = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "create",
+            "--title",
+            "Pack bag",
+            "--checklist=- [ ] headphones",
+        ])
+        .expect("parse checklist create");
+        let create_command = match create_cli.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest create command"),
+        };
+        let created = receive_quest(&ctx, create_command)
+            .unwrap_or_else(|err| panic!("create checklist quest: {}", err.message));
+        let quest_id = created["id"]
             .as_str()
-            .expect("checked checklist text"),
-    );
-    assert_eq!(checked_items[0].id, listed_item_id);
-    assert!(checked_items[0].checked);
+            .expect("created quest id")
+            .to_string();
 
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
-}
-
-#[test]
-fn checklist_set_template_normalizes_raw_cli_input_before_saving() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-checklist-set-template-normalizes-raw-input");
-    std::env::set_var("FINI_DB_PATH", &db_path);
-
-    let ctx = CliContext::new()
-        .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
-    let create_cli = Cli::try_parse_from([
-        "fini", "quest", "create", "--title", "Pack bag", "--repeat", "daily", "--item", "old item",
-    ])
-    .expect("parse recurring checklist create");
-    let create_command = match create_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest create command"),
-    };
-    let created = handle_quest(&ctx, create_command)
-        .unwrap_or_else(|err| panic!("create recurring checklist: {}", err.message));
-    let quest_id = created["id"]
-        .as_str()
-        .expect("created quest id")
-        .to_string();
-
-    let set_template_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "checklist-set-template",
-        "--quest-id",
-        &quest_id,
-        "--checklist=- [ ] headphones",
-        "--scope",
-        "future",
-    ])
-    .expect("parse checklist-set-template");
-    let set_template_command = match set_template_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected checklist-set-template command"),
-    };
-    handle_quest(&ctx, set_template_command)
-        .unwrap_or_else(|err| panic!("set checklist template: {}", err.message));
-
-    let mut conn = ctx
-        .open_db()
-        .unwrap_or_else(|err| panic!("open isolated CLI database: {}", err.message));
-    // "future" edits the quest itself, the template of every day (ADR-0012).
-    let stored_quest = QuestRepository::new(&mut conn)
-        .get(&quest_id)
-        .expect("load updated quest");
-
-    {
+        let stored_quest = ctx
+            .quests
+            .get(&quest_id)
+            .expect("load created checklist quest");
         let stored_checklist = stored_quest
             .description
             .as_deref()
-            .expect("quest checklist md");
+            .expect("created checklist text");
         let items = crate::models::checklist::parse(stored_checklist);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "headphones");
-        assert!(
-            stored_checklist.contains("<!--k=") && stored_checklist.ends_with("-->"),
-            "stored checklist text must persist hidden item ids, got: {stored_checklist}"
+        assert_eq!(stored_checklist, "- [ ] headphones");
+        let check_cli = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "update",
+            "--id",
+            &quest_id,
+            "--description=- [x] headphones",
+        ])
+        .expect("parse checklist description update");
+        let check_command = match check_cli.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest update command"),
+        };
+        let checked = receive_quest(&ctx, check_command)
+            .unwrap_or_else(|err| panic!("check listed checklist item: {}", err.message));
+        let checked_items = crate::models::checklist::parse(
+            checked["description"]
+                .as_str()
+                .expect("checked checklist text"),
         );
-    }
+        assert_eq!(checked_items[0].text, "headphones");
+        assert!(checked_items[0].checked);
 
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
+        drop(ctx);
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(db_path);
+    });
 }
 
 #[test]
-fn normalize_future_template_preserves_ids_for_matching_text() {
-    let series_template = crate::models::checklist::serialize(&[
-        crate::models::checklist::ChecklistItem {
-            id: "a1".into(),
-            text: "headphones".into(),
-            checked: true,
-        },
-        crate::models::checklist::ChecklistItem {
-            id: "a2".into(),
-            text: "key fob".into(),
-            checked: false,
-        },
-    ]);
+fn quest_update_stores_raw_cli_checklist_in_the_quest_template() {
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    // Raw, undocumented-id input: "headphones" unchanged, "key fob" dropped, "lunch" added.
-    let raw = "- [ ] headphones\n- [ ] lunch";
-    let normalized = normalize_future_template(raw, Some(&series_template));
-    let items = crate::models::checklist::parse(&normalized);
+        let ctx = CliContext::new()
+            .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
+        let create_cli = Cli::try_parse_from([
+            "fini", "quest", "create", "--title", "Pack bag", "--repeat", "daily", "--item",
+            "old item",
+        ])
+        .expect("parse recurring checklist create");
+        let create_command = match create_cli.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest create command"),
+        };
+        let created = receive_quest(&ctx, create_command)
+            .unwrap_or_else(|err| panic!("create recurring checklist: {}", err.message));
+        let quest_id = created["id"]
+            .as_str()
+            .expect("created quest id")
+            .to_string();
 
-    assert_eq!(
-        items.iter().find(|it| it.text == "headphones").unwrap().id,
-        "a1",
-        "unchanged text must keep the series template's item id, or reconcile_future_scope \
-             can't tell it apart from a brand-new item and resets its check"
-    );
-    assert_ne!(
-        items.iter().find(|it| it.text == "lunch").unwrap().id,
-        "a1",
-        "a genuinely new line must not collide with an existing id"
-    );
-    assert_ne!(items.iter().find(|it| it.text == "lunch").unwrap().id, "a2",);
-}
+        let set_template_cli = Cli::try_parse_from([
+            "fini",
+            "quest",
+            "update",
+            "--id",
+            &quest_id,
+            "--description=- [ ] headphones",
+        ])
+        .expect("parse quest template update");
+        let set_template_command = match set_template_cli.command {
+            Some(Command::Quest { command }) => *command,
+            _ => panic!("expected quest update command"),
+        };
+        receive_quest(&ctx, set_template_command)
+            .unwrap_or_else(|err| panic!("set checklist template: {}", err.message));
 
-#[test]
-fn normalize_future_template_matches_the_series_template_not_this_occurrence_only_edits() {
-    // The occurrence renamed "headphones" to "wireless headphones" via a "this occurrence"
-    // scoped edit — that never touched the series template, which still says "headphones".
-    let series_template =
-        crate::models::checklist::serialize(&[crate::models::checklist::ChecklistItem {
-            id: "a1".into(),
-            text: "headphones".into(),
-            checked: true,
-        }]);
-    let occurrence_only_rename =
-        crate::models::checklist::serialize(&[crate::models::checklist::ChecklistItem {
-            id: "a1".into(),
-            text: "wireless headphones".into(),
-            checked: true,
-        }]);
+        // The CLI edits the quest template.
+        let stored_quest = ctx.quests.get(&quest_id).expect("load updated quest");
 
-    // Raw future-template input retypes the *template's* original text.
-    let raw = "- [ ] headphones";
-    let normalized = normalize_future_template(raw, Some(&series_template));
-    let items = crate::models::checklist::parse(&normalized);
-    assert_eq!(
-        items[0].id, "a1",
-        "must match against the series template's own item, not the occurrence's \
-             this-occurrence-only rename, or the template's real item gets a fresh id and \
-             reconcile_future_scope drops it instead of updating it"
-    );
+        {
+            let stored_checklist = stored_quest
+                .description
+                .as_deref()
+                .expect("quest checklist md");
+            let items = crate::models::checklist::parse(stored_checklist);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].text, "headphones");
+            assert_eq!(stored_checklist, "- [ ] headphones");
+        }
 
-    // Matching against the (stale) occurrence text instead would have missed entirely.
-    let normalized_against_occurrence =
-        normalize_future_template(raw, Some(&occurrence_only_rename));
-    let items_against_occurrence = crate::models::checklist::parse(&normalized_against_occurrence);
-    assert_ne!(
-        items_against_occurrence[0].id, "a1",
-        "sanity check: matching against the renamed occurrence text does NOT find the id — \
-             confirms the series template must be the match source, not the occurrence"
-    );
-}
-
-#[test]
-fn normalize_future_template_assigns_duplicate_text_lines_distinct_existing_ids() {
-    let series_template = crate::models::checklist::serialize(&[
-        crate::models::checklist::ChecklistItem {
-            id: "a1".into(),
-            text: "milk".into(),
-            checked: false,
-        },
-        crate::models::checklist::ChecklistItem {
-            id: "a2".into(),
-            text: "milk".into(),
-            checked: true,
-        },
-    ]);
-
-    let raw = "- [ ] milk\n- [ ] milk";
-    let normalized = normalize_future_template(raw, Some(&series_template));
-    let items = crate::models::checklist::parse(&normalized);
-
-    assert_eq!(items.len(), 2);
-    let ids: std::collections::HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        std::collections::HashSet::from(["a1", "a2"]),
-        "each duplicate-text line must be paired with a distinct existing id, not share one \
-             — a shared id breaks remove-by-id and per-item sync identity for both rows"
-    );
-}
-
-#[test]
-fn cli_checklist_activity_sync_dedupes_per_space() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-checklist-toggle-dedupes-activity-sync");
-    std::env::set_var("FINI_DB_PATH", &db_path);
-
-    let ctx = CliContext::new()
-        .unwrap_or_else(|err| panic!("initialize isolated CLI database: {}", err.message));
-    let create_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "create",
-        "--title",
-        "Pack bag",
-        "--item",
-        "water bottle",
-    ])
-    .expect("parse checklist create");
-    let create_command = match create_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest create command"),
-    };
-    let created = handle_quest(&ctx, create_command)
-        .unwrap_or_else(|err| panic!("create checklist quest: {}", err.message));
-    let quest_id = created["id"]
-        .as_str()
-        .expect("created quest id")
-        .to_string();
-
-    let add_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "checklist-add",
-        "--quest-id",
-        &quest_id,
-        "--text",
-        "headphones",
-    ])
-    .expect("parse checklist add");
-    let add_command = match add_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected checklist-add command"),
-    };
-    let added = handle_quest(&ctx, add_command)
-        .unwrap_or_else(|err| panic!("add checklist item: {}", err.message));
-    let added_description = added["description"]
-        .as_str()
-        .expect("updated checklist text");
-    let added_item_id = crate::models::checklist::parse(added_description)
-        .into_iter()
-        .find(|item| item.text == "headphones")
-        .expect("added checklist item")
-        .id;
-
-    let check_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "checklist-check",
-        "--quest-id",
-        &quest_id,
-        "--item-id",
-        &added_item_id,
-    ])
-    .expect("parse checklist check");
-    let check_command = match check_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected checklist-check command"),
-    };
-    handle_quest(&ctx, check_command)
-        .unwrap_or_else(|err| panic!("check checklist item: {}", err.message));
-
-    let mut conn = ctx
-        .open_db()
-        .unwrap_or_else(|err| panic!("open isolated CLI database: {}", err.message));
-    let activity_events: Vec<String> = crate::schema::sync_outbox::table
-        .filter(crate::schema::sync_outbox::entity_type.eq("checklist_activity"))
-        .filter(crate::schema::sync_outbox::op_type.eq("upsert"))
-        .select(crate::schema::sync_outbox::entity_id)
-        .load(&mut conn)
-        .expect("load checklist activity sync events");
-
-    assert_eq!(
-        activity_events.len(),
-        1,
-        "later CLI checklist toggles must not re-emit old checklist_activity rows"
-    );
-
-    let space_cli = Cli::try_parse_from(["fini", "space", "create", "--name", "Work"])
-        .expect("parse space create");
-    let space_command = match space_cli.command {
-        Some(Command::Space { command }) => command,
-        _ => panic!("expected space create command"),
-    };
-    let created_space = handle_space(&ctx, space_command)
-        .unwrap_or_else(|err| panic!("create destination space: {}", err.message));
-    let destination_space_id = created_space["id"]
-        .as_str()
-        .expect("created space id")
-        .to_string();
-
-    let update_cli = Cli::try_parse_from([
-        "fini",
-        "quest",
-        "update",
-        "--id",
-        &quest_id,
-        "--space-id",
-        &destination_space_id,
-    ])
-    .expect("parse checklist space move");
-    let update_command = match update_cli.command {
-        Some(Command::Quest { command }) => command,
-        _ => panic!("expected quest update command"),
-    };
-    handle_quest(&ctx, update_command)
-        .unwrap_or_else(|err| panic!("move checklist quest: {}", err.message));
-
-    let activity_events_by_space: Vec<(String, String)> = crate::schema::sync_outbox::table
-        .filter(crate::schema::sync_outbox::entity_type.eq("checklist_activity"))
-        .filter(crate::schema::sync_outbox::op_type.eq("upsert"))
-        .select((
-            crate::schema::sync_outbox::entity_id,
-            crate::schema::sync_outbox::space_id,
-        ))
-        .load(&mut conn)
-        .expect("load checklist activity sync event spaces");
-
-    assert_eq!(
-        activity_events_by_space,
-        vec![
-            (activity_events[0].clone(), "1".to_string()),
-            (activity_events[0].clone(), destination_space_id),
-        ],
-        "moving a checklist via the CLI must re-emit prior activity under the destination space"
-    );
-
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
+        drop(ctx);
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(db_path);
+    });
 }
 
 #[test]
@@ -697,12 +468,13 @@ fn repeat_alias_conflicts_with_legacy_repeat_rule_and_preserves_update_null_clea
         r#"{"preset":"weekly"}"#,
     ])
     .expect("legacy --repeat-rule remains accepted");
-    let legacy_rule = match legacy.command {
-        Some(Command::Quest {
-            command: QuestCommand::Create(args),
-        }) => args.repeat_rule,
-        _ => panic!("expected quest create command"),
+    let Some(Command::Quest { command }) = legacy.command else {
+        panic!("expected quest create command");
     };
+    let QuestCommand::Create(args) = *command else {
+        panic!("expected quest create command");
+    };
+    let legacy_rule = args.repeat_rule;
     assert_eq!(legacy_rule.as_deref(), Some(r#"{"preset":"weekly"}"#));
 
     let conflict = Cli::try_parse_from([
@@ -754,75 +526,89 @@ fn export_parser_preserves_repeated_space_ids() {
 
 #[test]
 fn top_level_import_inspect_emits_manifest_json_without_mutating_target_db() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let source_db_path = temp_db_path("cli-import-inspect-source");
-    let target_db_path = temp_db_path("cli-import-inspect-target");
-    let backup_path = source_db_path.with_extension("zip");
-    let mut source = crate::services::db::open_db_at_path(&source_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("inspect-space"),
-            crate::schema::spaces::name.eq("Inspectable space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut source)
-        .expect("seed source database");
-    backup::export_backup(&mut source, &backup_path, &["inspect-space".to_string()])
-        .expect("create backup archive");
-    drop(source);
+    with_cli_env(|| {
+        let source_dir = tempfile::tempdir().expect("create source data folder");
+        let target_dir = tempfile::tempdir().expect("create target data folder");
+        let source_db_path = source_dir.path().join("fini.db");
+        let target_db_path = target_dir.path().join("fini.db");
+        let backup_path = source_db_path.with_extension("zip");
+        let source = CliContext::from_pool(
+            DbPool::open(&source_db_path).expect("open source database"),
+            source_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create source context: {}", err.message));
+        source
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "inspect-space".to_string(),
+                name: "Inspectable space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed source database");
+        backup::export_backup(&source.spaces, &backup_path, &["inspect-space".to_string()])
+            .expect("create backup archive");
+        drop(source);
 
-    let mut target = crate::services::db::open_db_at_path(&target_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("target-space"),
-            crate::schema::spaces::name.eq("Untouched target space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut target)
-        .expect("seed target database");
-    drop(target);
-    let target_before =
-        std::fs::read(&target_db_path).expect("read target database before inspect");
+        let target = CliContext::from_pool(
+            DbPool::open(&target_db_path).expect("open target database"),
+            target_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create target context: {}", err.message));
+        target
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "target-space".to_string(),
+                name: "Untouched target space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed target database");
+        drop(target);
+        let target_before =
+            std::fs::read(&target_db_path).expect("read target database before inspect");
 
-    std::env::set_var("FINI_DB_PATH", &target_db_path);
-    let inspection = handle_import(&BackupInspectArgs {
-        path: backup_path.to_string_lossy().into_owned(),
-        inspect: true,
-        verify: false,
-        dry_run: false,
-        map_space: vec![],
-    })
-    .unwrap_or_else(|err| panic!("inspect backup without a local database: {}", err.message));
-    let execute_result = execute(Cli {
-        json: true,
-        command: Some(Command::Import(BackupInspectArgs {
+        std::env::set_var("FINI_DB_PATH", &target_db_path);
+        let inspection = receive_import(&BackupInspectArgs {
             path: backup_path.to_string_lossy().into_owned(),
             inspect: true,
             verify: false,
             dry_run: false,
             map_space: vec![],
-        })),
+        })
+        .unwrap_or_else(|err| panic!("inspect backup without a local database: {}", err.message));
+        let execute_result = execute(Cli {
+            json: true,
+            command: Some(Command::Import(BackupInspectArgs {
+                path: backup_path.to_string_lossy().into_owned(),
+                inspect: true,
+                verify: false,
+                dry_run: false,
+                map_space: vec![],
+            })),
+        });
+        std::env::remove_var("FINI_DB_PATH");
+
+        assert_eq!(
+            execute_result.unwrap_or_else(|err| panic!("execute import inspect: {}", err.message)),
+            EXIT_SUCCESS
+        );
+        let output = serde_json::to_string(&inspection).expect("serialize inspection as JSON");
+        let parsed: Value = serde_json::from_str(&output).expect("inspection output is valid JSON");
+        assert_eq!(parsed["valid"], true);
+        assert_eq!(parsed["manifest"]["counts"]["spaces"], 1);
+        assert_eq!(parsed["manifest"]["spaces"][0]["id"], "inspect-space");
+        let target_after =
+            std::fs::read(&target_db_path).expect("read target database after inspect");
+        assert_eq!(
+            target_after, target_before,
+            "inspection must not mutate the target database"
+        );
+
+        let _ = std::fs::remove_file(backup_path);
+        let _ = std::fs::remove_file(source_db_path);
+        let _ = std::fs::remove_file(target_db_path);
     });
-    std::env::remove_var("FINI_DB_PATH");
-
-    assert_eq!(
-        execute_result.unwrap_or_else(|err| panic!("execute import inspect: {}", err.message)),
-        EXIT_SUCCESS
-    );
-    let output = serde_json::to_string(&inspection).expect("serialize inspection as JSON");
-    let parsed: Value = serde_json::from_str(&output).expect("inspection output is valid JSON");
-    assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["manifest"]["counts"]["spaces"], 1);
-    assert_eq!(parsed["manifest"]["spaces"][0]["id"], "inspect-space");
-    let target_after = std::fs::read(&target_db_path).expect("read target database after inspect");
-    assert_eq!(
-        target_after, target_before,
-        "inspection must not mutate the target database"
-    );
-
-    let _ = std::fs::remove_file(backup_path);
-    let _ = std::fs::remove_file(source_db_path);
-    let _ = std::fs::remove_file(target_db_path);
 }
 
 #[test]
@@ -875,185 +661,216 @@ fn top_level_import_verify_rejects_duplicate_backup_space_mappings() {
 
 #[test]
 fn top_level_import_verify_reports_missing_custom_space_mapping_without_mutating_target_db() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let source_db_path = temp_db_path("cli-import-verify-source");
-    let target_db_path = temp_db_path("cli-import-verify-target");
-    let backup_path = source_db_path.with_extension("zip");
-    let mut source = crate::services::db::open_db_at_path(&source_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("custom-verify-space"),
-            crate::schema::spaces::name.eq("Custom verify space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut source)
-        .expect("seed source database");
-    backup::export_backup(
-        &mut source,
-        &backup_path,
-        &["custom-verify-space".to_string()],
-    )
-    .expect("create backup archive");
-    drop(source);
+    with_cli_env(|| {
+        let source_dir = tempfile::tempdir().expect("create source data folder");
+        let target_dir = tempfile::tempdir().expect("create target data folder");
+        let source_db_path = source_dir.path().join("fini.db");
+        let target_db_path = target_dir.path().join("fini.db");
+        let backup_path = source_db_path.with_extension("zip");
+        let source = CliContext::from_pool(
+            DbPool::open(&source_db_path).expect("open source database"),
+            source_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create source context: {}", err.message));
+        source
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "custom-verify-space".to_string(),
+                name: "Custom verify space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed source database");
+        backup::export_backup(
+            &source.spaces,
+            &backup_path,
+            &["custom-verify-space".to_string()],
+        )
+        .expect("create backup archive");
+        drop(source);
 
-    let mut target = crate::services::db::open_db_at_path(&target_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("target-space"),
-            crate::schema::spaces::name.eq("Untouched target space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut target)
-        .expect("seed target database");
-    drop(target);
-    let target_before = std::fs::read(&target_db_path).expect("read target database before verify");
+        let target = CliContext::from_pool(
+            DbPool::open(&target_db_path).expect("open target database"),
+            target_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create target context: {}", err.message));
+        target
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "target-space".to_string(),
+                name: "Untouched target space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed target database");
+        drop(target);
+        let target_before =
+            std::fs::read(&target_db_path).expect("read target database before verify");
 
-    std::env::set_var("FINI_DB_PATH", &target_db_path);
-    let verification = handle_import(&BackupInspectArgs {
-        path: backup_path.to_string_lossy().into_owned(),
-        inspect: false,
-        verify: true,
-        dry_run: false,
-        map_space: vec![],
-    })
-    .unwrap_or_else(|err| panic!("verify backup: {}", err.message));
-    std::env::remove_var("FINI_DB_PATH");
+        std::env::set_var("FINI_DB_PATH", &target_db_path);
+        let verification = receive_import(&BackupInspectArgs {
+            path: backup_path.to_string_lossy().into_owned(),
+            inspect: false,
+            verify: true,
+            dry_run: false,
+            map_space: vec![],
+        })
+        .unwrap_or_else(|err| panic!("verify backup: {}", err.message));
+        std::env::remove_var("FINI_DB_PATH");
 
-    assert_eq!(
-        verification["manifest"]["spaces"][0]["id"],
-        "custom-verify-space"
-    );
-    assert_eq!(
-        verification["required_space_mappings"][0]["backup_space_id"],
-        "custom-verify-space"
-    );
-    assert_eq!(verification["conflicts"], json!([]));
-    let target_after = std::fs::read(&target_db_path).expect("read target database after verify");
-    assert_eq!(
-        target_after, target_before,
-        "verification must not mutate the target database"
-    );
+        assert_eq!(
+            verification["manifest"]["spaces"][0]["id"],
+            "custom-verify-space"
+        );
+        assert_eq!(
+            verification["required_space_mappings"][0]["backup_space_id"],
+            "custom-verify-space"
+        );
+        assert_eq!(verification["conflicts"], json!([]));
+        let target_after =
+            std::fs::read(&target_db_path).expect("read target database after verify");
+        assert_eq!(
+            target_after, target_before,
+            "verification must not mutate the target database"
+        );
 
-    let _ = std::fs::remove_file(backup_path);
-    let _ = std::fs::remove_file(source_db_path);
-    let _ = std::fs::remove_file(target_db_path);
+        let _ = std::fs::remove_file(backup_path);
+        let _ = std::fs::remove_file(source_db_path);
+        let _ = std::fs::remove_file(target_db_path);
+    });
 }
 
 #[test]
 fn top_level_import_dry_run_emits_a_non_mutating_ready_plan() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let source_db_path = temp_db_path("cli-import-dry-run-source");
-    let target_db_path = temp_db_path("cli-import-dry-run-target");
-    let backup_path = source_db_path.with_extension("zip");
-    let mut source = crate::services::db::open_db_at_path(&source_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("dry-run-space"),
-            crate::schema::spaces::name.eq("Dry run space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut source)
-        .expect("seed source database");
-    backup::export_backup(&mut source, &backup_path, &["dry-run-space".to_string()])
-        .expect("create backup archive");
-    drop(source);
+    with_cli_env(|| {
+        let source_dir = tempfile::tempdir().expect("create source data folder");
+        let target_dir = tempfile::tempdir().expect("create target data folder");
+        let source_db_path = source_dir.path().join("fini.db");
+        let target_db_path = target_dir.path().join("fini.db");
+        let backup_path = source_db_path.with_extension("zip");
+        let source = CliContext::from_pool(
+            DbPool::open(&source_db_path).expect("open source database"),
+            source_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create source context: {}", err.message));
+        source
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "dry-run-space".to_string(),
+                name: "Dry run space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed source database");
+        backup::export_backup(&source.spaces, &backup_path, &["dry-run-space".to_string()])
+            .expect("create backup archive");
+        drop(source);
 
-    let target = crate::services::db::open_db_at_path(&target_db_path);
-    drop(target);
-    let target_before =
-        std::fs::read(&target_db_path).expect("read target database before dry run");
+        let target = crate::services::db::open_db_at_path(&target_db_path);
+        drop(target);
+        let target_before =
+            std::fs::read(&target_db_path).expect("read target database before dry run");
 
-    std::env::set_var("FINI_DB_PATH", &target_db_path);
-    let plan = handle_import(&BackupInspectArgs {
-        path: backup_path.to_string_lossy().into_owned(),
-        inspect: false,
-        verify: false,
-        dry_run: true,
-        map_space: vec!["dry-run-space=create_new".to_string()],
-    })
-    .unwrap_or_else(|err| panic!("dry run backup: {}", err.message));
-    std::env::remove_var("FINI_DB_PATH");
-
-    assert_eq!(plan["dry_run"], true);
-    assert_eq!(plan["ready_to_apply"], true);
-    assert_eq!(plan["no_apply_or_recovery_action_occurred"], true);
-    assert_eq!(plan["manifest"]["spaces"][0]["id"], "dry-run-space");
-    assert_eq!(plan["required_space_mappings"], json!([]));
-    assert_eq!(plan["conflicts"], json!([]));
-
-    std::env::set_var("FINI_DB_PATH", &target_db_path);
-    let exit_code = execute(Cli {
-        json: true,
-        command: Some(Command::Import(BackupInspectArgs {
+        std::env::set_var("FINI_DB_PATH", &target_db_path);
+        let plan = receive_import(&BackupInspectArgs {
             path: backup_path.to_string_lossy().into_owned(),
             inspect: false,
             verify: false,
             dry_run: true,
             map_space: vec!["dry-run-space=create_new".to_string()],
-        })),
-    })
-    .unwrap_or_else(|err| panic!("execute dry run: {}", err.message));
-    std::env::remove_var("FINI_DB_PATH");
-    assert_eq!(exit_code, EXIT_SUCCESS);
-    assert_eq!(
-        std::fs::read(&target_db_path).expect("read target database after dry run"),
-        target_before,
-        "dry run must not mutate the target database"
-    );
+        })
+        .unwrap_or_else(|err| panic!("dry run backup: {}", err.message));
+        std::env::remove_var("FINI_DB_PATH");
 
-    let _ = std::fs::remove_file(backup_path);
-    let _ = std::fs::remove_file(source_db_path);
-    let _ = std::fs::remove_file(target_db_path);
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["ready_to_apply"], true);
+        assert_eq!(plan["no_apply_or_recovery_action_occurred"], true);
+        assert_eq!(plan["manifest"]["spaces"][0]["id"], "dry-run-space");
+        assert_eq!(plan["required_space_mappings"], json!([]));
+        assert_eq!(plan["conflicts"], json!([]));
+
+        std::env::set_var("FINI_DB_PATH", &target_db_path);
+        let exit_code = execute(Cli {
+            json: true,
+            command: Some(Command::Import(BackupInspectArgs {
+                path: backup_path.to_string_lossy().into_owned(),
+                inspect: false,
+                verify: false,
+                dry_run: true,
+                map_space: vec!["dry-run-space=create_new".to_string()],
+            })),
+        })
+        .unwrap_or_else(|err| panic!("execute dry run: {}", err.message));
+        std::env::remove_var("FINI_DB_PATH");
+        assert_eq!(exit_code, EXIT_SUCCESS);
+        assert_eq!(
+            std::fs::read(&target_db_path).expect("read target database after dry run"),
+            target_before,
+            "dry run must not mutate the target database"
+        );
+
+        let _ = std::fs::remove_file(backup_path);
+        let _ = std::fs::remove_file(source_db_path);
+        let _ = std::fs::remove_file(target_db_path);
+    });
 }
 
 #[test]
 fn top_level_import_dry_run_reports_unresolved_mapping_as_not_ready() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let source_db_path = temp_db_path("cli-import-dry-run-unresolved-source");
-    let target_db_path = temp_db_path("cli-import-dry-run-unresolved-target");
-    let backup_path = source_db_path.with_extension("zip");
-    let mut source = crate::services::db::open_db_at_path(&source_db_path);
-    diesel::insert_into(crate::schema::spaces::table)
-        .values((
-            crate::schema::spaces::id.eq("unmapped-dry-run-space"),
-            crate::schema::spaces::name.eq("Unmapped dry run space"),
-            crate::schema::spaces::item_order.eq(10_i64),
-        ))
-        .execute(&mut source)
-        .expect("seed source database");
-    backup::export_backup(
-        &mut source,
-        &backup_path,
-        &["unmapped-dry-run-space".to_string()],
-    )
-    .expect("create backup archive");
-    drop(source);
-    let target = crate::services::db::open_db_at_path(&target_db_path);
-    drop(target);
+    with_cli_env(|| {
+        let source_dir = tempfile::tempdir().expect("create source data folder");
+        let target_dir = tempfile::tempdir().expect("create target data folder");
+        let source_db_path = source_dir.path().join("fini.db");
+        let target_db_path = target_dir.path().join("fini.db");
+        let backup_path = source_db_path.with_extension("zip");
+        let source = CliContext::from_pool(
+            DbPool::open(&source_db_path).expect("open source database"),
+            source_dir.path().to_path_buf(),
+        )
+        .unwrap_or_else(|err| panic!("create source context: {}", err.message));
+        source
+            .spaces
+            .create_space(&crate::models::Space {
+                id: "unmapped-dry-run-space".to_string(),
+                name: "Unmapped dry run space".to_string(),
+                item_order: 10,
+                created_at: crate::services::db::utc_now(),
+            })
+            .expect("seed source database");
+        backup::export_backup(
+            &source.spaces,
+            &backup_path,
+            &["unmapped-dry-run-space".to_string()],
+        )
+        .expect("create backup archive");
+        drop(source);
+        let target = crate::services::db::open_db_at_path(&target_db_path);
+        drop(target);
 
-    std::env::set_var("FINI_DB_PATH", &target_db_path);
-    let plan = handle_import(&BackupInspectArgs {
-        path: backup_path.to_string_lossy().into_owned(),
-        inspect: false,
-        verify: false,
-        dry_run: true,
-        map_space: vec![],
-    })
-    .unwrap_or_else(|err| panic!("dry run backup: {}", err.message));
-    std::env::remove_var("FINI_DB_PATH");
+        std::env::set_var("FINI_DB_PATH", &target_db_path);
+        let plan = receive_import(&BackupInspectArgs {
+            path: backup_path.to_string_lossy().into_owned(),
+            inspect: false,
+            verify: false,
+            dry_run: true,
+            map_space: vec![],
+        })
+        .unwrap_or_else(|err| panic!("dry run backup: {}", err.message));
+        std::env::remove_var("FINI_DB_PATH");
 
-    assert_eq!(plan["dry_run"], true);
-    assert_eq!(plan["ready_to_apply"], false);
-    assert_eq!(plan["no_apply_or_recovery_action_occurred"], true);
-    assert_eq!(
-        plan["required_space_mappings"][0]["backup_space_id"],
-        "unmapped-dry-run-space"
-    );
-    assert_eq!(plan["conflicts"], json!([]));
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["ready_to_apply"], false);
+        assert_eq!(plan["no_apply_or_recovery_action_occurred"], true);
+        assert_eq!(
+            plan["required_space_mappings"][0]["backup_space_id"],
+            "unmapped-dry-run-space"
+        );
+        assert_eq!(plan["conflicts"], json!([]));
 
-    let _ = std::fs::remove_file(backup_path);
-    let _ = std::fs::remove_file(source_db_path);
-    let _ = std::fs::remove_file(target_db_path);
+        let _ = std::fs::remove_file(backup_path);
+        let _ = std::fs::remove_file(source_db_path);
+        let _ = std::fs::remove_file(target_db_path);
+    });
 }
 
 #[test]
@@ -1063,7 +880,7 @@ fn top_level_import_requires_read_only_mode_and_rejects_incompatible_or_unsuppor
     let err = execute(path_only).expect_err("path-only import must be rejected");
     assert_eq!(
         err.message,
-        "import requires --inspect, --verify, or --dry-run; mutation modes are not available yet"
+        "import requires --inspect, --verify, or --dry-run; use backup import to write data"
     );
 
     let incompatible = Cli::try_parse_from([
@@ -1125,64 +942,69 @@ fn top_level_import_requires_read_only_mode_and_rejects_incompatible_or_unsuppor
 
 #[test]
 fn top_level_export_rejects_missing_scope() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-export-requires-scope");
-    std::env::set_var("FINI_DB_PATH", &db_path);
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    let result = execute(Cli {
-        json: true,
-        command: Some(Command::Export(BackupExportArgs {
-            path: db_path.with_extension("zip").to_string_lossy().into_owned(),
-            space_id: vec![],
-            all_spaces: false,
-        })),
+        let result = execute(Cli {
+            json: true,
+            command: Some(Command::Export(BackupExportArgs {
+                path: db_path.with_extension("zip").to_string_lossy().into_owned(),
+                space_id: vec![],
+                all_spaces: false,
+            })),
+        });
+
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(&db_path);
+
+        let err = result.expect_err("export without a scope must fail");
+        assert_eq!(err.code, EXIT_RUNTIME);
+        assert_eq!(err.message, "export requires --space-id or --all-spaces");
     });
-
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(&db_path);
-
-    let err = result.expect_err("export without a scope must fail");
-    assert_eq!(err.code, EXIT_RUNTIME);
-    assert_eq!(err.message, "export requires --space-id or --all-spaces");
 }
 
 #[test]
 fn top_level_export_accepts_all_spaces_and_writes_json_result() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-export-all-spaces");
-    let export_path = db_path.with_extension("zip");
-    std::env::set_var("FINI_DB_PATH", &db_path);
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        let export_path = db_path.with_extension("zip");
+        std::env::set_var("FINI_DB_PATH", &db_path);
 
-    let ctx = match CliContext::new() {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("initialize isolated CLI database: {}", err.message),
-    };
-    handle_space(
-        &ctx,
-        SpaceCommand::Create(SpaceCreateArgs {
-            name: "Exported space".to_string(),
-        }),
-    )
-    .unwrap_or_else(|err| panic!("seed isolated database with a space: {}", err.message));
+        let ctx = match CliContext::new() {
+            Ok(ctx) => ctx,
+            Err(err) => panic!("initialize isolated CLI database: {}", err.message),
+        };
+        receive_space(
+            &ctx,
+            SpaceCommand::Create(SpaceCreateArgs {
+                name: "Exported space".to_string(),
+            }),
+        )
+        .unwrap_or_else(|err| panic!("seed isolated database with a space: {}", err.message));
+        drop(ctx);
 
-    let result = execute(Cli {
-        json: true,
-        command: Some(Command::Export(BackupExportArgs {
-            path: export_path.to_string_lossy().into_owned(),
-            space_id: vec![],
-            all_spaces: true,
-        })),
+        let result = execute(Cli {
+            json: true,
+            command: Some(Command::Export(BackupExportArgs {
+                path: export_path.to_string_lossy().into_owned(),
+                space_id: vec![],
+                all_spaces: true,
+            })),
+        });
+
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(&db_path);
+
+        assert_eq!(
+            result.unwrap_or_else(|err| panic!("export all spaces: {}", err.message)),
+            EXIT_SUCCESS
+        );
+        assert!(export_path.exists(), "export should write a backup archive");
+        let _ = std::fs::remove_file(export_path);
     });
-
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(&db_path);
-
-    assert_eq!(
-        result.unwrap_or_else(|err| panic!("export all spaces: {}", err.message)),
-        EXIT_SUCCESS
-    );
-    assert!(export_path.exists(), "export should write a backup archive");
-    let _ = std::fs::remove_file(export_path);
 }
 
 #[test]
@@ -1190,7 +1012,7 @@ fn cli_help_describes_json_as_structured_opt_in() {
     let help = Cli::command().render_help().to_string();
 
     assert!(help.contains("--json"));
-    assert!(help.contains("Opt into structured JSON output for automation"));
+    assert!(help.contains("Use structured JSON output"));
 }
 
 #[test]
@@ -1265,63 +1087,67 @@ fn json_output_path_still_serializes_structured_json() {
 
 #[test]
 fn cli_auto_update_is_disabled_for_debug_test_builds() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    std::env::remove_var("FINI_DISABLE_AUTO_UPDATE");
+    with_cli_env(|| {
+        std::env::remove_var("FINI_DISABLE_AUTO_UPDATE");
 
-    assert!(!should_run_auto_update());
+        assert!(!should_run_auto_update());
+    });
 }
 
 #[test]
 fn cli_auto_update_respects_disable_env() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    std::env::set_var("FINI_DISABLE_AUTO_UPDATE", "1");
+    with_cli_env(|| {
+        std::env::set_var("FINI_DISABLE_AUTO_UPDATE", "1");
 
-    assert!(!should_run_auto_update());
+        assert!(!should_run_auto_update());
 
-    std::env::remove_var("FINI_DISABLE_AUTO_UPDATE");
+        std::env::remove_var("FINI_DISABLE_AUTO_UPDATE");
+    });
 }
 
 #[test]
 fn cli_execute_rejects_unknown_schema_migration_before_device_state_creation() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-db-open-rejects-unknown-schema-migration");
-    seed_unknown_schema_migration_db(&db_path);
-    std::env::set_var("FINI_DB_PATH", &db_path);
-    std::env::set_var("FINI_INSTALL_CHANNEL", "appimage");
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        seed_unknown_schema_migration_db(&db_path);
+        std::env::set_var("FINI_DB_PATH", &db_path);
+        std::env::set_var("FINI_INSTALL_CHANNEL", "appimage");
 
-    let result = execute(Cli {
-        json: true,
-        command: Some(Command::Space {
-            command: SpaceCommand::List,
-        }),
+        let result = execute(Cli {
+            json: true,
+            command: Some(Command::Space {
+                command: SpaceCommand::List,
+            }),
+        });
+        std::env::remove_var("FINI_DB_PATH");
+        std::env::remove_var("FINI_INSTALL_CHANNEL");
+
+        let err = match result {
+            Ok(_) => panic!("CLI execute must reject database with unknown migration"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.code, EXIT_RUNTIME);
+        assert!(
+            err.message
+                .contains("database schema is not supported by this Fini binary"),
+            "error should explain unsupported schema, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Update required (AppImage)"),
+            "error should include next step, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("latest Fini AppImage"),
+            "error should include AppImage guidance, got: {}",
+            err.message
+        );
+
+        let _ = std::fs::remove_file(db_path);
     });
-    std::env::remove_var("FINI_DB_PATH");
-    std::env::remove_var("FINI_INSTALL_CHANNEL");
-
-    let err = match result {
-        Ok(_) => panic!("CLI execute must reject database with unknown migration"),
-        Err(err) => err,
-    };
-
-    assert_eq!(err.code, EXIT_RUNTIME);
-    assert!(
-        err.message
-            .contains("database schema is not supported by this Fini binary"),
-        "error should explain unsupported schema, got: {}",
-        err.message
-    );
-    assert!(
-        err.message.contains("Update required (AppImage)"),
-        "error should include next step, got: {}",
-        err.message
-    );
-    assert!(
-        err.message.contains("latest Fini AppImage"),
-        "error should include AppImage guidance, got: {}",
-        err.message
-    );
-
-    let _ = std::fs::remove_file(db_path);
 }
 
 /// One `fini quest ...` command, from its arguments after `fini quest`.
@@ -1329,98 +1155,100 @@ fn run_quest_command(ctx: &CliContext, args: &[&str]) -> CliResult<Value> {
     let cli = Cli::try_parse_from(["fini", "quest"].iter().chain(args))
         .unwrap_or_else(|error| panic!("parse quest command {args:?}: {error}"));
     match cli.command {
-        Some(Command::Quest { command }) => handle_quest(ctx, command),
+        Some(Command::Quest { command }) => receive_quest(ctx, *command),
         _ => panic!("expected a quest command"),
     }
 }
 
-/// `fini quest update` writes its field change and its move in one
-/// transaction: a move that cannot be done leaves the fields as they were,
-/// and a completion of a repeating quest does not close its day.
+/// `fini quest update` checks the move before it writes fields.
+/// An invalid move leaves the title and the repeating day unchanged.
 #[test]
 fn a_failed_move_leaves_no_field_change() {
-    let _guard = ENV_LOCK.lock().expect("lock env");
-    let db_path = temp_db_path("cli-failed-move-no-field-change");
-    std::env::set_var("FINI_DB_PATH", &db_path);
-    let ctx = CliContext::new()
-        .unwrap_or_else(|error| panic!("initialize isolated CLI database: {}", error.message));
-    let today = chrono::Local::now()
-        .date_naive()
-        .format("%Y-%m-%d")
-        .to_string();
+    with_cli_env(|| {
+        let data_dir = tempfile::tempdir().expect("create test data folder");
+        let db_path = data_dir.path().join("fini.db");
+        std::env::set_var("FINI_DB_PATH", &db_path);
+        let ctx = CliContext::new()
+            .unwrap_or_else(|error| panic!("initialize isolated CLI database: {}", error.message));
+        let today = chrono::Local::now()
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
 
-    let one_time = run_quest_command(&ctx, &["create", "--title", "one time"])
-        .unwrap_or_else(|error| panic!("create a quest: {}", error.message));
-    let one_time_id = one_time["id"].as_str().expect("an id").to_string();
-    let daily = run_quest_command(
-        &ctx,
-        &[
-            "create", "--title", "daily", "--repeat", "daily", "--due", &today,
-        ],
-    )
-    .unwrap_or_else(|error| panic!("create a repeating quest: {}", error.message));
-    let daily_id = daily["id"].as_str().expect("an id").to_string();
+        let one_time = run_quest_command(&ctx, &["create", "--title", "one time"])
+            .unwrap_or_else(|error| panic!("create a quest: {}", error.message));
+        let one_time_id = one_time["id"].as_str().expect("an id").to_string();
+        let daily = run_quest_command(
+            &ctx,
+            &[
+                "create", "--title", "daily", "--repeat", "daily", "--due", &today,
+            ],
+        )
+        .unwrap_or_else(|error| panic!("create a repeating quest: {}", error.message));
+        let daily_id = daily["id"].as_str().expect("an id").to_string();
 
-    let missing = run_quest_command(
-        &ctx,
-        &[
-            "update",
-            "--id",
-            &one_time_id,
-            "--title",
-            "changed",
-            "--before",
-            "missing",
-        ],
-    );
-    assert!(missing.is_err(), "a move before a missing quest fails");
-    let itself = run_quest_command(
-        &ctx,
-        &[
-            "update",
-            "--id",
-            &daily_id,
-            "--status",
-            "completed",
-            "--after",
-            &daily_id,
-        ],
-    );
-    assert!(itself.is_err(), "a move next to the quest itself fails");
+        let missing = run_quest_command(
+            &ctx,
+            &[
+                "update",
+                "--id",
+                &one_time_id,
+                "--title",
+                "changed",
+                "--before",
+                "missing",
+            ],
+        );
+        assert!(missing.is_err(), "a move before a missing quest fails");
+        let itself = run_quest_command(
+            &ctx,
+            &[
+                "update",
+                "--id",
+                &daily_id,
+                "--status",
+                "completed",
+                "--after",
+                &daily_id,
+            ],
+        );
+        assert!(itself.is_err(), "a move next to the quest itself fails");
 
-    let one_time = run_quest_command(&ctx, &["get", "--id", &one_time_id])
-        .unwrap_or_else(|error| panic!("get the quest: {}", error.message));
-    assert_eq!(one_time["title"], "one time", "the title did not change");
-    let daily = run_quest_command(&ctx, &["get", "--id", &daily_id])
-        .unwrap_or_else(|error| panic!("get the repeating quest: {}", error.message));
-    assert_eq!(daily["status"], "active", "the day was not completed");
-    assert_eq!(
-        daily["due"],
-        today.as_str(),
-        "the oldest open day is still today"
-    );
+        let one_time = run_quest_command(&ctx, &["get", "--id", &one_time_id])
+            .unwrap_or_else(|error| panic!("get the quest: {}", error.message));
+        assert_eq!(one_time["title"], "one time", "the title did not change");
+        let daily = run_quest_command(&ctx, &["get", "--id", &daily_id])
+            .unwrap_or_else(|error| panic!("get the repeating quest: {}", error.message));
+        assert_eq!(daily["status"], "active", "the day was not completed");
+        assert_eq!(
+            daily["due"],
+            today.as_str(),
+            "the oldest open day is still today"
+        );
 
-    let moved = run_quest_command(
-        &ctx,
-        &[
-            "update",
-            "--id",
-            &daily_id,
-            "--title",
-            "daily moved",
-            "--top",
-        ],
-    )
-    .unwrap_or_else(|error| panic!("change and move the quest: {}", error.message));
-    assert_eq!(moved["title"], "daily moved");
-    let listed = run_quest_command(&ctx, &["list"])
-        .unwrap_or_else(|error| panic!("list the quests: {}", error.message));
-    assert_eq!(
-        listed["quests"][0]["id"],
-        daily_id.as_str(),
-        "the moved quest is first"
-    );
+        let moved = run_quest_command(
+            &ctx,
+            &[
+                "update",
+                "--id",
+                &daily_id,
+                "--title",
+                "daily moved",
+                "--top",
+            ],
+        )
+        .unwrap_or_else(|error| panic!("change and move the quest: {}", error.message));
+        assert_eq!(moved["title"], "daily moved");
+        let listed = run_quest_command(&ctx, &["list"])
+            .unwrap_or_else(|error| panic!("list the quests: {}", error.message));
+        assert_eq!(
+            listed["quests"][0]["id"],
+            daily_id.as_str(),
+            "the moved quest is first"
+        );
 
-    std::env::remove_var("FINI_DB_PATH");
-    let _ = std::fs::remove_file(db_path);
+        drop(ctx);
+        std::env::remove_var("FINI_DB_PATH");
+        let _ = std::fs::remove_file(db_path);
+    });
 }
