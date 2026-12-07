@@ -13,7 +13,8 @@ a code example only when a rule is ambiguous without one.
 
 **Use object-oriented programming (OOP) as the default.** Put domain behavior
 on its owning object: Rust structs or enums with `impl`, or TypeScript classes.
-Put parsing and conversion on the value type or its codec, even when pure.
+Put domain parsing and conversion on the value type or its codec, even when
+pure. Keep storage conversion in the repository layer.
 Use existing owners before adding types. Check each free helper against the
 limited exceptions in `architecture/code-design.md` during code review.
 
@@ -102,7 +103,7 @@ checks each file, also for the types that have a lifetime.
 the `SpaceDocDataSource` and/or `DbDataSource` ports that it needs, with its
 own constructor. `LoroSpaceDocDataSource` and `DieselDbDataSource` are the
 adapters. Use the composition rules in [`db.md`](db.md#the-parts), not a shared
-`Repository` trait. Tooling cleanup is deferred; existing lint wiring stays.
+`Repository` trait.
 
 **Obey the added clippy lints.** `src-tauri/Cargo.toml`, `[lints.clippy]`,
 adds lints to the default clippy set: no `dbg!`, `todo!` or `unimplemented!`;

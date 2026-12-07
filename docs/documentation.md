@@ -35,7 +35,7 @@ All documents are in `docs/`:
 | Decision records | `docs/adr/` — written only together with the project owner, while a plan is discussed |
 | What a word means | `docs/glossary.md` |
 | How Fini writes: STE, the check of each word, how names are formed | `docs/naming.md` |
-| Plans of past work | `docs/plans/` |
+| Temporary task plans, handoffs and work-in-progress patches | Local task storage outside the reviewed change; see "Before Ready for Review" |
 | Rules for plans, design sources and decisions | [`planning.md`](planning.md) |
 
 A README or a companion spec next to the code is an older form. When you
@@ -56,6 +56,23 @@ design rule or an external contract.
 Keep differences between the target design and implementation explicit.
 Record unfinished work and verification results in plans, handoffs or pull
 requests. A gap in the code does not change the target design.
+
+## Before Ready for Review
+
+Keep the final PR diff limited to the change and its lasting documentation.
+Complete these steps before marking the PR Ready for Review, and repeat
+them for later updates to a PR that is already ready:
+
+1. Put approved design decisions in the document that owns each topic.
+2. Record verification results and remaining gaps in the PR description.
+   Keep raw evidence, task plans, handoffs and temporary patches in local
+   task storage outside the repository.
+3. Remove task plans, handoffs and temporary patches from the final PR file
+   diff. Keep previously merged historical documents outside this cleanup
+   unless their removal is part of the requested change.
+4. Update links to point to lasting documents or source, not removed task
+   artifacts. Check that the code, target design, public contracts, PR title
+   and PR description agree. Separate missing verification from a pass.
 
 ## How to write
 
@@ -113,11 +130,11 @@ When writing or editing any repo-local skill, `AGENTS.md`/`CLAUDE.md`, spec, or 
 
 ## Working-version evidence
 
-For the Loro working version, record real app and CLI results in the pull
-request. Give the devices, commands, observed behavior and remaining defects.
-Use the [implementation plan](plans/2026-12-01-loro-sync-implementation.md#2-steps-of-the-pull-request)
-for the PC, phone and CLI acceptance flows. A compile result alone does not
-prove app behavior. State missing evidence instead of reporting a pass.
+For a working version, record real app and CLI results in the pull request.
+Give the source revision, devices, commands, observed behavior and remaining
+defects. Check the user flows against the target design. A compile result
+alone does not prove app behavior. State missing evidence instead of reporting
+a pass.
 
 Keep automated test work, CI, Snyk and tooling cleanup outside this stage.
 Leave their configuration unchanged. Existing test paths are future references,

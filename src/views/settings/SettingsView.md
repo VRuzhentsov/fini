@@ -29,7 +29,7 @@ Notes:
 
 ### Devices
 
-Device connection entry point. See `docs/architecture/communication.md`.
+Device connection entry point. See [Communication](../../../docs/architecture/communication.md).
 
 - `DeviceList` is visible inline on `/settings`
 - Device rows navigate to [[DeviceView]]
@@ -91,10 +91,10 @@ Progress label format: `Downloading <filename> (<file_index+1>/<file_count>) <pc
 | Dep | Role |
 |---|---|
 | [[useModelDownload]] | Download state, progress, error, start/check |
-| [[space.ts]] | `fetchSpaces`, `createSpace`, `updateSpace`, `deleteSpace` |
+| [[space.ts]] | Space lists and management |
 | [[backup.ts]] | backup export, import preflight, import apply |
-| `device_connection` runtime adapter | Paired devices list, presence state, and pairing actions |
-| `space_sync` runtime adapter | Mapping state, bootstrap sync, and sync status |
+| [Device store](../../stores/device.store.ts) | Paired devices list, presence state, and pairing actions |
+| [SpaceSync store](../../stores/space-sync.store.ts) | Mapping state, document comparison, and sync status |
 
 ## Future sections
 

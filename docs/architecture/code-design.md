@@ -57,8 +57,7 @@ is used through an interface.
 - **Repository:** the object that reads and writes one kind of stored data
   (quests, pairs, channels). Concrete repositories hold the data-source ports
   they need: `SpaceDocDataSource` and `DbDataSource`. Each has its own
-  constructor; there is no shared `Repository` trait. The adapters are
-  `LoroSpaceDocDataSource` and `DieselDbDataSource`. Composition and transactions
+  constructor; there is no shared `Repository` trait. Composition and transactions
   are in [`docs/db.md`](../db.md); data ownership is in
   [`data.md`](data.md#data-ownership).
 - **PubSub (event bus):** a service publishes an event when its state
@@ -67,8 +66,8 @@ is used through an interface.
   its subscribers.
 - **DI (dependency injection):** an object gets its services and
   repositories in its constructor, as interfaces. The app start makes the
-  objects and connects them. Repository data sources use the real adapters;
-  this implementation adds no test adapter.
+  objects and connects them. Callers depend on the interfaces, not on the
+  storage library.
 
 ## One answer for one question
 

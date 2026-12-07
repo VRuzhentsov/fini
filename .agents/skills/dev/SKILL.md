@@ -51,6 +51,7 @@ evidence before you report success.
 1. Check the feature against the requirements on the running apps. Seed and query state through `fini-cli` (`docs/development.md`, "Dev data"); use the UI for visual confirmation only. Use `fini` instead when the dev task maps directly to an end-user action (e.g. "create a quest titled X due Friday in Family"). Drive the apps as `docs/testing.md`, "Drive the running apps" says.
 2. Keep a list of the checks and their results; step 5 turns it into test proposals. Continue only when the feature works as the requirements say.
 3. Gate to leave draft: prove the feature's happy flow end to end on the running apps or real hardware, and put the evidence in the PR description: what was run, on which devices, and the result. For Bluetooth, that means pairing both ways, the session going green, and a quest syncing both ways. Then mark the PR ready for review; that starts CI.
+4. Before that transition, complete "Before Ready for Review" in `docs/documentation.md`.
 
 Verification for each area:
 

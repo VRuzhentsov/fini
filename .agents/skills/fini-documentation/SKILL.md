@@ -21,3 +21,4 @@ rules are in `docs/documentation.md`; the STE rules are in `docs/naming.md`.
    - The text follows "Target design" in `docs/documentation.md`.
    - Every link in the changed documents goes to a file that exists.
    - No document repeats a topic that has its own place.
+   - Before review, follow "Before Ready for Review" in `docs/documentation.md`.

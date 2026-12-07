@@ -2,13 +2,35 @@
 
 ## Status
 
-Accepted. The project owner chose Loro as the sync engine and the only store,
-answered all open questions, and approved the decisions. Written during the
-design discussion of 2026-11-24. It answers the research part of issue #196.
-Nothing in it is implemented yet.
+Accepted, with the later design decisions below. This record captures the
+engine choice made during the design discussion of 2026-11-24. It answers
+the research part of issue #196.
 
 Paths are relative to the repository root. A line number points at the code
 of the main branch on the day this record was written.
+
+## Later design decisions
+
+The original options and decisions below retain the reasoning from that
+discussion. Later approved decisions refine the design:
+
+- Loro owns shared spaces and quests. SQLite remains the store for
+  device-local data; the original removal of all SQLite in D1 is superseded.
+- Each document writer gets a random Loro peer id at each process start.
+  The CLI writes durable update files; the app imports them and owns peer
+  sync and compaction. The stored app/CLI ids and CLI file lock in D10 and
+  D11 are superseded.
+- A move creates a new quest id in the destination and remaps local
+  references. The source remains a deletion record for sync.
+- The editor-only restriction in D8 is superseded for checklist ticks on
+  the collapsed Focus card. A repeating quest's tick changes its shown day.
+- Interrupted migration recovery uses durable ownership and exact file
+  hashes. It preserves unrelated files and changed output.
+
+The lasting contracts are in the [data architecture](../architecture/data.md)
+and [communication architecture](../architecture/communication.md). Read
+these documents for the target design; use this record for the engine choice
+and its reasons. Verification results belong in the PR, not this record.
 
 ## Context
 

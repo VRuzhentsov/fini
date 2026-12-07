@@ -183,10 +183,7 @@ in [`docs/architecture/communication.md`](architecture/communication.md).
 Give each file directly in `services/` the suffix `.service.rs`
 (`reminder.service.rs`), and each file directly in `repositories/` the suffix
 `.repository.rs` or `.data-source.rs`; `mod.rs` and the files in the folder of one service
-(`services/cli/tests.rs`) keep their names. `npm run lint:rust` checks it.
-
-The existing custom check does not yet accept the new data-source suffix.
-Its cleanup is deferred; keep its wiring unchanged during the working-version stage.
+(`services/cli/tests.rs`) keep their names.
 
 Give a module the name of the concept that it owns, not the name of the trait
 that it exports.

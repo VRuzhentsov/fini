@@ -5,26 +5,19 @@ they differ, the code is wrong.
 
 ## The parts
 
-The Loro implementation uses repository composition. These are its architecture
-rules, not evidence that the running app has passed verification.
-Data ownership and per-document files are in
+Repositories use data-source ports to separate shared documents from device
+data. Data ownership and per-document files are in
 [`architecture/data.md`](architecture/data.md).
 
 ```text
-app setup (lib.rs) or CliContext::new
-  DbPool                         open SQLite and run migrations first
-  data sources
-    DbDataSource                 port for device SQL data
-      DieselDbDataSource         adapter; holds DbPool, not a connection
-    SpaceDocDataSource           port for synced space documents
-      LoroSpaceDocDataSource      adapter; holds loaded docs, files and cache
-  concrete repositories          hold the ports that they need
-    QuestRepository              both ports
-    SpaceRepository              both ports
-    ReminderRepository           device SQL data
-    DeviceRepository             device SQL data
-    ChannelRepository            device SQL data
-    SpaceMappingRepository       device SQL data
+app or CLI start
+  services and commands
+    repositories                 hold the ports that they need
+      DbDataSource               port for device SQL data
+        DieselDbDataSource       adapter
+          DbPool                 pooled SQLite connections
+      SpaceDocDataSource         port for synced space documents
+        LoroSpaceDocDataSource    adapter; documents, files and cache
 ```
 
 - **Pool** (`DbPool`, `services/db.service.rs`): the process's pool of SQLite
@@ -34,24 +27,20 @@ app setup (lib.rs) or CliContext::new
   limited to the repository layer. `DieselDbDataSource` owns pool access and
   SQLite transactions. `LoroSpaceDocDataSource` alone knows the Loro documents
   and files. It gives repositories cached models, bytes and plain Rust values.
-- **Repository** (`repositories/*.repository.rs`): a concrete struct with its
-  own constructor and `Arc<dyn DbDataSource>` and/or
-  `Arc<dyn SpaceDocDataSource>` fields. Make each repository once in app setup
+- **Repository** (`repositories/*.repository.rs`): an object with its own
+  constructor and the data-source ports that it needs.
+  Make each repository once in app setup
   or `CliContext::new`. Give repositories to services by constructor injection,
   to commands as Tauri managed state and to the CLI in `CliContext`.
-  There is no shared `Repository` trait and no test adapter.
+  Repositories have no shared constructor trait.
 - **Connection**: `DieselDbDataSource` takes one pooled connection for one call
   and gives it back at the end. Repositories keep the port, not a connection.
   One SQLite transaction uses one connection for all its device-row writes.
 
-Storage conversion stays in the repository layer. In `LoroSpaceDocDataSource`,
-`read_quest`, `write_quest`, `read_occurrence` and `write_occurrence` convert
-fields through Loro's typed API, without a serde round trip. Models, services,
-commands and the frontend see no Loro type. See
+Storage conversion stays in the repository layer. The adapters own conversion
+between stored values and domain models. Models, services, commands and the
+frontend see no Loro type or SQL connection. See
 [`code-design.md`](architecture/code-design.md#objects-own-their-state-and-their-behavior).
-
-Existing custom lint wiring still describes the old repository trait and file
-suffix rules. Its cleanup is deferred; it does not define this architecture.
 
 ## Rules
 
@@ -60,8 +49,8 @@ suffix rules. Its cleanup is deferred; it does not define this architecture.
 2. `DieselDbDataSource` takes one connection for one call and gives it back
    at the end. Keep the pool in the adapter, not a connection. Hold no
    connection across an `.await`.
-3. Do the SQL of a kind of data in its repository. A command or a service
-   calls repository methods; it does not write SQL.
+3. Keep SQL in the `DieselDbDataSource` adapter. Repositories express data
+   operations through the port. Commands and services call repositories.
 4. Device-row writes that must be saved together use one transaction on one
    connection through `DbDataSource`. A concrete repository coordinates an
    operation that uses both ports. Follow
@@ -75,9 +64,9 @@ suffix rules. Its cleanup is deferred; it does not define this architecture.
    `SQLITE_BUSY_SNAPSHOT`); `busy_timeout` does not help it. An immediate
    transaction takes the write lock at its start, so another writer waits
    for it. The tests in `db.service.rs` (`write_lock_tests`) show both.
-6. Follow [Data ownership](architecture/data.md#data-ownership), not a
-   transactional outbox. Synced changes are durable Loro updates. Mapping ends
-   are sent at the next session start without a queue.
+6. Save shared changes as durable Loro updates. Follow
+   [Data ownership](architecture/data.md#data-ownership) for write order and
+   cleanup. SpaceSync compares document state instead of keeping an outbox.
 7. Publish events after durable writes, on `EventBus` (ADR-0010 D8).
    Repositories publish nothing. Commands and import callers publish domain
    facts; subscribers read the current state through repositories.

@@ -2,6 +2,11 @@
 
 Rules for a plan of work in Fini.
 
+A plan is temporary task material. Before Ready for Review, follow the
+[documentation cleanup rules](documentation.md#before-ready-for-review).
+Keep approved design in its lasting document and verification evidence in
+the PR description.
+
 ## Write
 - Keep each plan and each doc short. Write one fact one time.
 - Use plain words and the names in `naming.md` and `glossary.md`.

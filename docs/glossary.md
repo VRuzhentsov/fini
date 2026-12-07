@@ -233,9 +233,9 @@ session      ...carrying an authenticated conversation      (live, identified)
 
 ### PeerFrame
 
-**One message two devices send each other:** `PairStart`, `SpaceVersionVector`,
-`SpaceUpdates`, `SpaceMappingUpdate`. The application protocol, identical over every
-channel — one copy of it, which is the whole reason `DataLink` exists.
+**One application-protocol message that two devices send each other.** Its
+meaning is the same over every channel. See the
+[communication architecture](architecture/communication.md).
 
 ### Messages that find and pair devices
 
@@ -313,14 +313,15 @@ what looks like garbage.
 
 ### Framing
 
-**Where one blob ends** on a raw byte pipe: a 4-byte length prefix, or BLE's
-fragments. Unrelated to `PeerFrame` despite the shared spelling, and the
-distance between them is not academic — one ~400-byte `SyncEvent`, a single
-`PeerFrame`, once landed on BLE as 238 fragments taking 20+ seconds.
+**Where one payload ends** on a raw byte pipe: a length prefix or BLE's
+fragments. Framing preserves message boundaries; `PeerFrame` defines what a
+message means.
 
 ## Sync words
 
-The words of [ADR-0014](adr/0014-sync-by-state-reconciliation.md).
+The terms used in [Data](architecture/data.md) and
+[Communication](architecture/communication.md). The engine decision is in
+[ADR-0014](adr/0014-sync-by-state-reconciliation.md).
 
 ### Space doc
 
@@ -344,9 +345,10 @@ find what the other is missing.
 
 ### Update file
 
-An append-only file with one writer's edits to a space doc.
+An immutable file with one writer's edits to a space doc. Later edits go in
+new files.
 
-*Elsewhere:* the append-only file (AOF) of Redis; a SQLite WAL file.
+*Elsewhere:* a saved Loro update; unlike a SQLite WAL file, it is not appended to.
 
 ### Snapshot
 
@@ -399,7 +401,7 @@ Unrelated to everything above: the app-update track (stable/beta).
 ### Occurrence
 
 One date of a repeating quest, computed from the quest's `repeat_rule`
-(ADR-0012). It has no row of its own until a person acts on it. Its key is
+(ADR-0012). It has no stored mark until a person acts on it. Its key is
 (`quest_id`, `period_key`); `period_key` is its date, `YYYY-MM-DD`.
 
 ### Occurrence mark
@@ -417,7 +419,7 @@ the list.
 
 ### Rank key
 
-The text that stores the rank of one quest (`quests.order_rank`). Keys
+The text that stores the rank of one quest (its `order_rank` field). Keys
 compare byte by byte, and there is always a key between two different keys.
 
 ### Rebalance

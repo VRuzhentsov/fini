@@ -23,86 +23,60 @@ but have no fixed limit.
 
 ## The parts
 
-The architecture of the app is in [ADR-0010](../adr/0010-app-architecture.md).
-Each part uses only the parts above it in this tree. The app start builds
-them in this order (`lib.rs`) and registers each one with `app.manage`.
-Paths are from `src-tauri/src/`.
+The app start connects independent services. Each service owns its state and
+uses repositories for stored data. Services publish facts through `EventBus`
+instead of calling each other to control their work.
 
-```
-app start (composition root)    lib.rs
-├── Identity                    models/device.rs: id, name, iroh key
-├── EventBus                    services/event-bus.service.rs
-├── channels                    services/channel.service.rs: the
-│   │                             ChannelService interface, DataLink
-│   ├── NetworkChannelService   services/network-channel.service.rs:
-│   │                             iroh over IP, iroh mDNS lookup
-│   └── BluetoothChannelService services/bluetooth-channel.service.rs:
-│                                 iroh over ble-gatt-iroh, scanner,
-│                                 advertiser
-├── SpaceSyncService            services/space-sync.service.rs: sessions,
-│                                 sync, takes SYNC_ALPN links
-├── DeviceService               services/device.service.rs: pairing, Add
-│                                 Device, the channel switches, takes
-│                                 fini/peer/1 links
-└── link handlers               set on each channel last
+```text
+Fini app
+├── EventBus                    domain facts shared by subscribers
+├── channels                    discovery and live DataLinks
+│   ├── NetworkChannelService   iroh over IP
+│   └── BluetoothChannelService iroh over ble-gatt-iroh; scanner and advertiser
+├── DeviceService               Add Device, pairing and channel settings
+└── SpaceSyncService            authenticated sessions and mapped-space sync
 ```
 
-The repositories (`repositories/`) read and write the stored data:
-`DeviceRepository`, `ChannelRepository`, `SpaceMappingRepository`,
-`SpaceRepository` and `QuestRepository`. Space documents hold the synced data;
-the [data architecture](data.md) describes their ownership and storage.
-`SpaceSyncService` and `DeviceService` hear each other
-only through the event bus. The UI gets every event as the Tauri event
-`fini-event`; its stores include `device.store.ts`, `space-sync.store.ts`
-and `quest.ts`.
+[Data ownership](data.md) defines what repositories store and what sync can
+share. The [channel interface](../../src-tauri/src/services/channel.service.rs)
+keeps framing and protocol details in one place. The frontend receives public
+events through `fini-event`; stores own the displayed state.
 
 ### Frontend quest state
 
-The quest store subscribes before its first list read. It collects quest ids
-from events. Each batch uses one filtered `quest_list` call for non-deleted quests.
-A batch reads Focus once. Events that arrive during a read form the next batch.
-`SpaceDataChanged` replaces the batch with a full list read.
-Read generations prevent an older answer from replacing a newer filter's data.
-The store reads deleted quests after events only while Recently deleted is open.
+The quest store subscribes before its first read so that changes cannot fall
+between subscription and initialization. It reads stored state after events
+and keeps newer reads safe from older answers. Recently deleted reads deleted
+quests only while that view is open.
 
-A move keeps its displayed position until the store merges the returned rows.
-The store merges all returned rank keys together, including a rebalance.
-An older event read repeats if a move completed during that read.
-Other occurrences keep their own fields when only their rank changes.
+A move replaces the displayed identity without losing its position. Rank
+changes keep other occurrence fields unchanged. An editor owns unsaved text;
+events can update stored fields but cannot replace a local edit.
+Closing the Focus scope choice cancels the proposed description or checklist
+change without discarding unrelated title text.
 
-An unchanged Focus answer keeps the same object. `QuestEditor` owns local text
-until the person submits it or changes the quest or occurrence.
-Changed stored fields reach an editor field only while it has no local edit.
-Closing the Focus scope sheet restores the displayed description and checklist
-from the quest, without changing local title text.
-
-The screens: `SettingsView.vue` (devices, pair requests),
-`DeviceSetupDialog.vue` (Add Device), `DeviceView.vue` (one
-paired device: channel switches, spaces, sync queue, Unlink), and
-`IncomingSpaceResolutionDialog.vue` (a request to sync a space).
+The collapsed Focus card permits checklist ticks. A tick on a repeating quest
+changes only the shown occurrence, not the description of every day.
 
 ## Quest events
 
-`Event` has `QuestCreated`, `QuestUpdated`, `QuestDeleted`, `QuestRestored`
-and `QuestPurged`. Each public event carries `questId` and its kebab-case
-`type` through `fini-event`. No quest event carries a display list or tells
-the frontend what to show. The frontend decides its response.
-`QuestDeleted` also captures reminders for Rust cancellation only;
-`#[serde(skip)]` keeps them out of the public event.
+Events describe domain facts, not UI instructions. Public quest events identify
+the changed quest; they carry neither a display list nor a command to change
+screens. [`Event`](../../src-tauri/src/models/event.rs) defines the public
+contract. Captured reminders used for cancellation stay inside Rust.
 
-Compare selected domain state and day marks before and after each local write,
-CLI import or peer import. Use `QuestCreated` for a new identity,
-`QuestDeleted` for live to deleted, and `QuestRestored` for deleted to live.
-Use `QuestUpdated` for another changed selected state. Use `QuestPurged` only
-when a purge leaves no copy. An unchanged selected state gives no quest event.
-Local space removal gives `QuestDeleted` when the identity leaves this device.
-The selection rule is in [`data.md`](data.md#moves-copies-and-local-space-deletion).
+App writes, CLI imports and peer imports use the same selected-state contract.
+Events distinguish a new identity, a deletion, a restore and other changes.
+A moved-away source is deleted from the user's view. Purge means no stored copy
+remains; removal of a local space means the identity left this device.
+Unchanged selected state and reminders produce no quest event.
+[Copy selection](data.md#moves-copies-and-local-space-deletion) determines which
+quest and occurrence marks subscribers can read.
 
-`ReminderService::schedule_reminders` schedules every eligible reminder row
-after create, update or restore, including imports. Delete and purge cancel
-notifications by quest id. A space-name change uses `SpaceUpdated { space_id }`.
-The existing `SpaceDataChanged` covers full imports and local membership/order
-changes, not each later quest-only import.
+Reminder processing uses these facts to schedule eligible local reminders and
+cancel obsolete notifications. Move cancellation precedes destination scheduling.
+Space metadata changes and changes that need a full space read have separate
+events. Quest-only imports do not require a full space read.
 
 ## Pairing
 
@@ -136,108 +110,67 @@ system (ADR-0006).
 
 ## Channels
 
-A channel is a pipe. It holds one live connection to each paired device that
-has the channel on. It does not know what goes through the connection.
+A channel owns discovery and connections, not the meaning of the frames it
+carries. Its persisted switch belongs to one pair on one device.
 
-- **Green** is a live iroh connection that TLS proved, with a session on it
-  (`SpaceSyncService::has_session_on`). A device that was only heard is not
-  green.
-- Each channel connects by itself to each paired device that has the channel
-  on and has no session (`ChannelService::keep_serving`). Bluetooth uses one
-  shared `PeerLink` for plain frames and iroh. It accepts incoming attempts
-  independently of outgoing attempts. BLE compares signed `i32` nonces for
-  crossed attempts, not device UUIDs. The nonce is not a signature.
-  The first session after a pairing uses a held `PeerChannel`.
-- `ChannelService::is_on` tells if the channel is on for a device. A
-  Bluetooth connect stops when the channel goes off during it.
-- A connection that hears nothing for 15 s ends: the channel turns grey.
-- A session needs the channel on on the two devices. A device that has the
-  channel off for every pair is not reachable on it: Bluetooth does not
-  advertise (`refresh_advertising`), and Network does not run its mDNS
-  lookup (`NetworkChannelService::set_any_pair_on`), unless Add Device is
-  open. A device that has the channel on for another pair stays reachable,
-  and it rejects the session (code 2).
-- A channel switched off ends its session with a bye (code 0). The other
-  device turns grey at once. It does not wait: it finds the device again in
-  the usual way when that device advertises again, as after a link that
-  was lost out of range.
-- Managed advertising visibility and channel lifetime are separate. Hiding
-  the advertisement must preserve the server and its live channels.
-- `BluetoothChannelService::run_server` watches Add Device and wanted state.
-  It subscribes to these watches and the event bus before reading state.
-  While wanted is true and it has no owner, `AdapterChanged` wakes it after recovery.
-  Shared owner publication sends this event, also when the scanner initializes first.
-  An event bus overrun makes it read owner and adapter state again.
-  Before a `Driver` exists, this path does not watch the system
-  for adapter changes. Recovery needs an existing availability event
-  or a later call to `peer_link()`.
-  `Advertiser::update` sends the flags,
-  fingerprint and full name through `PeerLink::update_advertisement`.
-  The core retains its own service data. Native advertisement and readable
-  metadata writes are separate operations, not one atomic change.
-  A failed write or visibility change reports its error and attempts a hide
-  fence. The next update must complete a hidden update before show.
-  A failed hide is not a completed fence. While an update has failed,
-  `run_server` tries the update again after 1 s, doubles the wait after each
-  failure up to 30 s (`advertising_retry_wait`), and tries again at once on
-  `AdapterChanged` or an event bus overrun. A change of the Add Device or
-  wanted state also tries again at once. A successful update stops the
-  retries.
-- Desktop `RunEvent::Exit` calls `BluetoothChannelService::shutdown`.
-  Shutdown stops new work and lazy initialization. It drains only existing
-  endpoint and held uses, then attempts managed owner close even after a
-  drain error. Each step has a time limit. Repeated calls return the stored
-  result. A timeout or error does not prove native teardown.
-  Add Device exit, a channel switch and Android Activity or page destruction
-  do not close the whole owner.
-- `Scanner::acquire_connect` records connection intent before it waits for the scan lock.
-  The scanner holds that lock while it awaits `Discovery::stop()`.
-  Metadata work already started and its acquired disconnect must finish before the lock is released.
-  A stop error reaches waiting connections before Identify can open a new connection.
-  Only a later successful discovery stop clears the stored error.
-  The scanner checks current connection, pairing, Add Device and wanted state under the lock before discovery starts.
-  A pairing step stops available device identification while Add Device is open; delivery outside Add Device remains available.
-  Incoming first-frame routing holds a pairing step. A plain pairing handler keeps it until the handler returns.
-  A QUIC payload task does not keep that step for its whole lifetime.
-  These rules apply on Android too. SDK stop completion does not prove all native scan or pending connection cleanup.
-- Android lets an app start 5 scans in 30 s, and a scan above that hears
-  nothing without an error. The scanner counts its starts and waits for a
-  free one (`ANDROID_SCAN_STARTS`). The Bluetooth check that runs when a
-  person switches a channel on uses no scan while the limit is used.
+- **Green** means a live TLS-proven iroh connection with a session. Hearing an
+  advertisement or an mDNS record is not enough.
+- Both devices must have the channel on for a session. Each channel reconnects
+  independently. A switch-off ends that channel's session with a bye; loss of
+  the connection returns it to searching.
+- A device advertises or searches when a pair needs that channel, or while Add
+  Device is open. If another pair keeps the channel reachable, sessions from
+  a pair with its switch off are still rejected.
+- Bluetooth shares one managed `PeerLink` between plain pairing frames and
+  iroh. Incoming work remains independent of outgoing connection attempts.
+
+### Bluetooth ownership and lifetime
+
+The managed owner outlives advertisement visibility, a page, and one session.
+Hiding the advertisement preserves the server and live channels. Add Device
+exit, a channel switch and Android Activity destruction do not close the owner.
+
+Advertisement metadata and native visibility are separate writes. An uncertain
+update requires a successful hide and a complete hidden update before show.
+Failures stay errors; a failed hide is not a completed safety boundary.
+The service retries failed updates with a bounded increasing wait. State changes
+and adapter recovery can cause an earlier retry.
+Before a driver exists, there is no system adapter-change watch. Recovery uses
+retries and available state signals, not a guarantee of native change detection.
+
+The scanner owns discovery and its metadata connections. Connection intent must
+stop discovery before connection or pairing work starts. Started metadata work
+and its acquired disconnect finish before the scanner releases the scan lock.
+A stop error reaches waiting connections; only a successful stop clears it.
+Pairing pauses Add Device identification, not all incoming delivery. A session
+does not hold the pairing step for its full lifetime. These rules also apply on
+Android, where scan-start limits require the scanner to wait before scanning
+again. SDK stop completion alone does not prove complete native cleanup.
+
+True app-owner shutdown stops new work and initialization, drains existing
+uses, and attempts managed close even if a drain fails. Each step has a time
+limit. Repeated shutdown returns the stored result. An error or timeout is not
+proof of native teardown. Desktop app exit owns this shutdown; Android Activity
+or page lifetime does not.
+
+The [Bluetooth service](../../src-tauri/src/services/bluetooth-channel.service.rs)
+and its scanner and advertiser own these boundaries. Dependency manifests select
+an immutable SDK release revision, not a release-tag pin. Dependency versions
+belong in those manifests, not in this architecture.
 
 ### States of a channel
 
-One channel of one pair, as one device sees it. The colour is the colour of
-the row on the Device page. Both devices can connect on either channel. On
-Bluetooth, the device with the larger device id answers first: before each
-connect it waits up to 8 s (`ANSWER_FIRST_WAIT`) for the session that the
-peer opens, and connects only when no session came (see "Crossing").
+The Device page shows the persisted switch separately from live state:
 
-```mermaid
-stateDiagram-v2
-    state "Off (empty circle)" as Off
-    state "Searching (grey)" as Searching
-    state "Connecting (grey)" as Connecting
-    state "Green: a session" as Green
-    state "Rejected (grey)" as Rejected
+- **Off:** the channel is off on this device.
+- **Searching or connecting (grey):** the channel is on, but no session exists.
+- **Green:** an authenticated session exists on this channel.
+- **Rejected (grey):** the peer has no matching pair or has its channel off.
+  The channel waits before another outgoing attempt; incoming attempts remain
+  available.
 
-    [*] --> Off
-    Off --> Searching: switched on here
-    Searching --> Connecting: the peer is heard (or it connects to this device)
-    Connecting --> Green: TLS proves the key, the gate accepts
-    Connecting --> Searching: the connect fails (link closed, again after 2 s)
-    Connecting --> Rejected: close code 1 or 2
-    Rejected --> Searching: after REJECTED_WAIT_TIME (30 s)
-    Rejected --> Connecting: the peer switched on, and connects to this device once
-    Green --> Searching: the link is lost, 15 s of silence, or a bye (code 0) from the peer
-    Searching --> Off: switched off here
-    Connecting --> Off: switched off here
-    Rejected --> Off: switched off here
-    Green --> Off: switched off here (bye, code 0, to the peer)
-```
-
-A crossing (code 3) or a session that runs already (code 4) changes
-nothing: the other connection carries the session.
+A lost link, silence timeout or peer bye returns a green channel to searching.
+A crossing or duplicate connection leaves the surviving session unchanged.
 
 ## Who is on the other end
 
@@ -250,15 +183,13 @@ the connection finds the paired device by that key
 | `fini/sync/<version>` (`SYNC_ALPN` in `services/channel.service.rs`) | a sync session; the last part is the protocol version, and the comment of `SYNC_ALPN` says what changed in each version | `SpaceSyncService` |
 | `fini/peer/1` (`PEER_ALPN`) | the frames before a session: pairing, `IdentifyDevice` | `DeviceService` |
 
-Before pairing there is no pinned key. Over Bluetooth, the identify step
-uses a plain link (`BleDataLink`) and gets the key. The pair request then
-uses an iroh connection on that same BLE link (`keep_identify_link`): the
-accepting side gives the link to iroh when the first QUIC packet comes
-(`BleDataLink::recv`). When Add Device identifies a paired device again,
-`DeviceService::identify_paired_device` uses the existing iroh `PEER_ALPN`
-path and pinned key. It checks the returned device ID and key, then holds a
-scoped channel for pairing. It does not close a surviving sync session or
-read plain frames from that session's channel.
+Before pairing there is no pinned key. Bluetooth Identify uses plain frames to
+get the identity; pairing then proves the key through iroh on the held BLE
+link. The first session can acquire that held channel.
+
+Re-identifying an already paired device uses its pinned-key iroh path. It checks
+the returned device id and key. This pairing use stays separate from a surviving
+sync session; it does not read plain frames from that session's channel.
 
 ### Close codes
 
@@ -273,71 +204,54 @@ other side reads it (`DataLink::close_code`).
 | 3 | crossing: the other connection is kept | does nothing |
 | 4 | a session runs already | does nothing |
 
-After code 1 or 2, the next Bluetooth connect waits `REJECTED_WAIT_TIME`
-(Network: `FAILURE_COOLDOWN`).
-
-After a recent code 2 rejection, switch-on starts a connect here
-(`BluetoothChannelService::connect_once_after_switch_on`). The peer can
-still be in its rejection wait, and then it does not connect. So this
-connect does not wait `ANSWER_FIRST_WAIT`, also on the device that answers
-first. App start also starts eligible exchanges.
+After a rejection, outgoing attempts wait before retrying. Switch-on can
+connect without the usual answer-first wait so that the peer's rejection wait
+does not prevent recovery. App start also starts eligible connections.
 
 ### Bluetooth links after a session
 
-- Endpoint hooks track each iroh user. Ending one session releases only
-  that use, rather than every user of its address.
-- `PeerChannel::release` ends one scoped use. The core owns native cleanup
-  for the last use. A pairing holds a real channel until the first session
-  acquires it or the pairing hold expires.
-- A failed pairing exchange drops its own `IrohDataLink`. The stream drain
-  and endpoint hooks release that iroh user. They do not close all links
-  for its key. Real unpair keeps its peer-level close; a channel switch
-  keeps its session close.
-- A canceled outgoing connect drops its future without a peer-wide close.
-  This does not provide an awaited pre-handshake retirement barrier. The
-  application retains its delivery and rejection wait times.
+Each session or pairing exchange owns a scoped use, not every connection to an
+address. Ending or failing one exchange releases only that use. The BLE core
+owns native cleanup after the last use. A pairing hold lasts until the first
+session acquires it or the hold expires.
+
+A channel switch closes its session. Unpair closes the peer's uses. Canceling
+one outgoing connect must preserve an incoming winner and other live users.
+Cancellation does not provide an awaited cleanup boundary before authentication;
+address reuse cannot assume that native retirement has completed.
 
 ### Crossing
 
-The BLE core resolves crossed carrier attempts. The separate Fini session
-rule applies to both channels: each device keeps
-the connection that the device with the smaller id started. A device's own
-connection counts while it is made and for 3 s after its session starts
-(`CROSSING_WINDOW`). On Bluetooth, only the session connect counts, not an
-exchange that searches or waits. A connection from the peer after that time
-means the peer started again: the new session replaces the old one.
+Carrier crossing and session crossing have separate owners. The BLE core
+resolves crossed carrier attempts with signed integer nonces, not device ids or
+cryptographic signatures. Fini resolves crossed sessions on either channel by
+keeping the connection started by the device with the smaller id.
 
-On Bluetooth, two connects that cross ended each other on hardware, so
-only one device connects first (`BluetoothChannelService::answers_first`):
-
-- The device with the smaller device id connects at once.
-- The device with the larger device id answers first. Before each connect
-  of an exchange it waits up to `ANSWER_FIRST_WAIT` (8 s) for a session
-  that the peer opens. The `SessionChanged` event ends the wait at once.
-  When a session came, this device does not connect. When none came (the
-  peer has no work, or does not hear this device), it connects itself.
-- The connect after switch-on (`connect_once_after_switch_on`) and the
-  first session over the link of a pairing do not wait.
+Bluetooth gives that device the first chance to connect. The other device waits
+for an incoming session, then connects if none arrives. Pairing handover and
+switch-on recovery can connect without that wait. Once the crossing time ends,
+a new incoming session replaces the old one as a peer restart.
 
 ## SpaceSync
 
-`SpaceSyncService` sends the changes of mapped spaces.
+`SpaceSyncService` owns authenticated sessions and exchanges document changes
+for mapped spaces. It keeps at most one session per paired device and channel
+kind. A session stays on its channel until it ends; it does not move channels.
+Its task owns the link and serializes frames so writers cannot mix fragments.
 
-- A local change, a frame received, a new session, or an event of a
-  channel (`DeviceHeard`, `ConnectChanged`) wakes it.
-- The keeper runs a tick when woken. On Android, the Bluetooth parts wait
-  for the Activity.
-- A frame goes over the first green channel, the primary first.
-- Durable space documents keep changes for a device with no green channel.
-  SpaceSync compares version vectors when a session starts and during later comparisons.
-  It sends missing document updates through `SpaceVersionVector` and `SpaceUpdates`.
-- A pair or a channel that changes (`PairedDevicesChanged`,
-  `ChannelsChanged`) ends the sessions whose channel is not on any more, and
-  wakes the keeper: a channel that is on now gets its session.
+Traffic uses the first green channel, with the primary first. Changes remain
+in durable space documents when no channel is green. There is no per-peer
+outbox or acknowledgement history.
 
-A session owns its link. The session slot keeps a sender (`SessionCommand`)
-to the session's task, not the link, so that two writers cannot mix the
-fragments of two frames.
+Devices compare version vectors when a session starts, after local edits
+settle, and periodically while connected. They exchange missing document updates
+and can relay edits received from another pair. CLI writes enter this flow
+through the app's local update import; the CLI runs no sync sessions.
+
+Pair or channel changes end sessions whose permission is gone and start eligible
+connections. Discovery facts and session changes wake sync work. Android
+Bluetooth work waits for the Activity; this is not a background-reconnect
+guarantee.
 
 ## Spaces that a pair syncs
 
@@ -357,23 +271,15 @@ A pair syncs only the spaces that the two devices map.
 - The approval is for the pair and the space, not for a channel. A change of
   channel, a reconnect, or a tick does not ask again.
 
-## Not done yet
+## Design limits
 
-- Fini pins ble-gatt to a release tag in `src-tauri/Cargo.toml` (the broker
-  in `ble-mock-broker/Cargo.toml`). Consumer compilation is not runtime proof. Advertisement changes, initialization during shutdown,
-  pairing failure with another user, re-identify during a sync session and
-  real app BLE delivery still need manual proof.
-- `PeerLink` cancels a dropped managed request. The iroh transport starts
-  acquisition from packet demand. Its public hooks expose connection start
-  and authenticated users, not an awaited cancellation handle for each
-  pre-handshake connect. Determine the sole-user retirement boundary before
-  claiming address reuse after cancellation. Preserve an incoming winner or
-  another user while checking this case.
-- Readable name refresh is unavailable for an already-owned inbound channel.
-  Available device selection uses flags and fingerprint. A missing short name has
-  a display fallback; Identify supplies the full name, device ID and key.
-
-- A held Bluetooth link uses high connection priority. It should use low
-  power while idle. This needs a ble-gatt change.
-- Android should reconnect from the background scan that the Bluetooth chip
-  filters. This needs a ble-gatt change.
+- Cancellation before authentication has no awaited native-cleanup boundary,
+  as described in "Bluetooth links after a session". SDK ownership hooks alone
+  do not establish safe address reuse.
+- An already-owned inbound channel cannot refresh its readable name. Selection
+  uses flags and fingerprint; a missing short name has a display fallback.
+  Identify supplies the full name, device id and key.
+- Held Bluetooth links use high connection priority. Low-power idle operation
+  requires SDK support.
+- Android background reconnection through chip-filtered scanning requires SDK
+  support. Activity-dependent work is not that design.
