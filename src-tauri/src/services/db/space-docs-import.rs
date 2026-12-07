@@ -75,6 +75,7 @@ struct SqlMigration {
 impl Migration<Sqlite> for SqlMigration {
     fn run(&self, conn: &mut dyn BoxableConnection<Sqlite>) -> diesel::migration::Result<()> {
         let sql = include_str!("../../../migrations/00000000000028_quest_occurrences/up.sql")
+            .replace("\r\n", "\n")
             .replace("\nBEGIN;\n", "\n")
             .replace("\nCOMMIT;\n", "\n");
         conn.batch_execute(&sql).map_err(Into::into)
