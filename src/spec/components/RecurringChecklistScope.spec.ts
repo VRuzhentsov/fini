@@ -36,6 +36,7 @@ function baseQuest(overrides: Partial<Quest> = {}): Quest {
 }
 function mockQuestStore() {
   const store = {
+    questKey: questRowKey,
     activeQuest: null, updateQuest: jest.fn().mockResolvedValue(undefined), completeOpenDays: jest.fn().mockResolvedValue(undefined),
     setFocus: jest.fn().mockResolvedValue(undefined), deleteQuest: jest.fn().mockResolvedValue(undefined),
   };
@@ -97,7 +98,7 @@ describe("repeating checklist description scope (ADR-0014 D8, D9)", () => {
     expect(store.updateQuest.mock.calls).toEqual([["q1", { description: EDITED, scope: EditScope.Day, period_key: "2026-01-01" }]]);
   });
 
-  it("keeps the original quest and day when Focus changes during a scope choice", async () => {
+  it("cancels the scope choice when Focus changes to another quest", async () => {
     const store = mockQuestStore();
     const other = baseQuest({ id: "q2", due: "2026-01-03", title: "Different quest", description: "- [ ] milk" });
     const wrapper = mount(ActiveQuestPanel, { props: { quest: baseQuest() }, global: { stubs } });
@@ -105,10 +106,12 @@ describe("repeating checklist description scope (ADR-0014 D8, D9)", () => {
     wrapper.findComponent({ name: "QuestEditor" }).vm.$emit("update", { description: EDITED });
     await nextTick();
     expect(store.updateQuest).not.toHaveBeenCalled();
+    const sheet = wrapper.findComponent({ name: "RecurrenceScopeSheet" });
     await wrapper.setProps({ quest: other });
-    wrapper.findComponent({ name: "RecurrenceScopeSheet" }).vm.$emit("choose", EditScope.Day);
+    expect(wrapper.findComponent({ name: "RecurrenceScopeSheet" }).exists()).toBe(false);
+    sheet.vm.$emit("choose", EditScope.Day);
     await nextTick();
-    expect(store.updateQuest.mock.calls).toEqual([["q1", { description: EDITED, scope: EditScope.Day, period_key: "2026-01-01" }]]);
+    expect(store.updateQuest).not.toHaveBeenCalled();
     expect(other.description).toBe("- [ ] milk");
   });
 
@@ -168,32 +171,30 @@ describe("repeating checklist description scope (ADR-0014 D8, D9)", () => {
     expect(store.updateQuest).not.toHaveBeenCalled();
   });
 
-  it("has no enabled item ticks outside the open Focus editor", async () => {
+  it("writes a collapsed Focus tick only on the shown day without opening the editor", async () => {
     const store = mockQuestStore();
     const wrapper = mount(ActiveQuestPanel, { props: { quest: baseQuest() }, global: { stubs: { ...stubs, QuestEditor: false } } });
     expect(wrapper.findComponent({ name: "QuestEditor" }).exists()).toBe(false);
-    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0);
-    expect(wrapper.find(".active-quest-checklist").text()).toBe("1/2");
-    await wrapper.find(".active-quest-checklist").trigger("click");
-    expect(store.updateQuest).not.toHaveBeenCalled();
-    await wrapper.find(".active-quest-title").trigger("click");
-    expect(wrapper.findComponent({ name: "QuestEditor" }).exists()).toBe(true);
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2);
+    expect(wrapper.find(".active-quest-checklist .badge").text()).toBe("1/2");
     await wrapper.find('input[type="checkbox"]').setValue(true);
     expect(store.updateQuest.mock.calls).toEqual([["q1", {
       description: "- [x] headpones\n- [x] key fob", scope: EditScope.Day, period_key: "2026-01-01",
     }]]);
+    expect(wrapper.findComponent({ name: "QuestEditor" }).exists()).toBe(false);
     expect(wrapper.findComponent({ name: "RecurrenceScopeSheet" }).exists()).toBe(false);
   });
 
   it("updates collapsed progress from description data and hides it for prose", async () => {
     const store = mockQuestStore();
     const wrapper = mount(ActiveQuestPanel, { props: { quest: baseQuest({ description: "" }) }, global: { stubs } });
-    expect(wrapper.find(".active-quest-checklist").text()).toBe("0/0");
+    expect(wrapper.find(".active-quest-checklist .badge").text()).toBe("0/0");
     await wrapper.setProps({ quest: baseQuest({ description: "- [x] headphones\n- [x] key fob\n- [ ] lunch" }) });
-    expect(wrapper.find(".active-quest-checklist").text()).toBe("2/3");
-    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
+    expect(wrapper.find(".active-quest-checklist .badge").text()).toBe("2/3");
+    expect(wrapper.findAll('input[type="checkbox"]').map((input) => (input.element as HTMLInputElement).checked)).toEqual([true, true, false]);
     await wrapper.setProps({ quest: baseQuest({ is_checklist: false, description: "Pack before work" }) });
     expect(wrapper.find(".active-quest-checklist").exists()).toBe(false);
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
     expect(store.updateQuest).not.toHaveBeenCalled();
   });
 });

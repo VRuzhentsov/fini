@@ -260,7 +260,7 @@ describe("quest store order", () => {
     expect(activeIds(store)).toEqual(["urgent", "old", "a-new", "b-new", "unreadable"]);
   });
 
-  it("shows a pending move but commits returned ranks only after the event read", async () => {
+  it("shows a pending move and changes only returned ranks before the event read", async () => {
     const store = useQuestStore();
     const a = orderQuest("a", { order_rank: "a0" });
     const b = orderQuest("b", { order_rank: "a1" });
@@ -268,15 +268,20 @@ describe("quest store order", () => {
     store.quests = [a, b, c];
     const before = store.quests;
     let resolveWrite!: (quests: Quest[]) => void;
-    jest.mocked(invoke).mockReturnValueOnce(new Promise<Quest[]>((resolve) => { resolveWrite = resolve; }));
+    const write = new Promise<Quest[]>((resolve) => { resolveWrite = resolve; });
+    let startWrite!: () => void;
+    const started = new Promise<void>((resolve) => { startWrite = resolve; });
+    jest.mocked(invoke).mockImplementationOnce(() => { startWrite(); return write; });
     const pending = store.moveQuest("c", { before: "a" });
+    await started;
     expect(activeIds(store)).toEqual(["c", "a", "b"]);
     expect(store.quests).toBe(before);
-    const written = orderQuest("c", { order_rank: "Zz" });
+    const written = orderQuest("c", { order_rank: "Zz", title: "Changed title", updated_at: "2026-01-02T00:00:00Z" });
     resolveWrite([written]);
     expect(await pending).toEqual([written]);
-    expect(store.quests).toBe(before);
-    expect(store.quests[2].order_rank).toBe("a2");
+    expect(store.quests).not.toBe(before);
+    expect(store.quests[2]).toEqual({ ...c, order_rank: "Zz" });
+    expect(activeIds(store)).toEqual(["c", "a", "b"]);
     expect(jest.mocked(invoke).mock.calls).toEqual([["quest_move", { id: "c", placement: { before: "a" } }]]);
     jest.mocked(invoke).mockResolvedValueOnce([written]).mockResolvedValueOnce(null);
     await publish({ type: FiniEventType.QuestUpdated, questId: "c" });
