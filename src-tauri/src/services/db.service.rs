@@ -358,10 +358,12 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                     .pending_migrations(Migrations::new(path))
                     .map_err(|err| err.to_string())?;
                 record = SpaceDocsImport::ownership_record(path)?;
-                let seed = if fresh {
+                let fresh_seed = record.as_ref().and_then(|record| record.get("fresh_seed"));
+                // Old records keep the historical recovery path, even after SQL rollback.
+                let seed = if fresh && (record.is_none() || fresh_seed.is_some()) {
                     Some(FreshSchema::new(record.as_ref())?)
                 } else {
-                    let fresh_import_pending = record.as_ref().is_some_and(|record| record.get("fresh_seed").is_some())
+                    let fresh_import_pending = fresh_seed.is_some()
                         && pending.iter().any(|migration| migration.name().version().to_string() == FreshSchema::VERSION);
                     if fresh_import_pending {
                         return Err("fresh schema ownership record requires an empty database; existing files are unchanged".into());
