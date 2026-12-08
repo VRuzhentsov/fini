@@ -270,13 +270,12 @@ test('schedule event is recorded when reminder is created', async ({ tauriPage }
     Array.from(document.querySelectorAll('.quest-row-surface'))
       .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
 
-  // Wait for the schedule event rather than read it once: the quest and the
-  // reminder change also publish events that schedule again.
-  let scheduled: NotificationEvent[] = [];
+  // Other reminders can schedule after this one. Find its event by ID and time.
   await expect.poll(async () => {
     const events = await invokeTauri<NotificationEvent[]>(tauriPage, 'e2e_list_notification_events');
-    scheduled = events.filter((e) => e.phase === 'scheduled' && e.quest_id === quest.id);
-    return scheduled[scheduled.length - 1]?.reminder_id ?? null;
-  }, { message: `the reminder of ${title} was not scheduled`, timeout: 30_000 }).toBe(reminder.id);
-  expect(scheduled.length).toBeGreaterThan(0);
+    return events.some((event) => event.phase === 'scheduled'
+      && event.quest_id === quest.id
+      && event.reminder_id === reminder.id
+      && event.due_at_utc === dueAtUtc);
+  }, { message: `the reminder of ${title} was not scheduled`, timeout: 30_000 }).toBe(true);
 });
