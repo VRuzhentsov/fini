@@ -17,6 +17,11 @@ use diesel::sqlite::Sqlite;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroText, LoroValue};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static REJECT_HISTORICAL_MIGRATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 use super::MIGRATIONS;
 use crate::models::{Quest, QuestOccurrence, Space};
 use crate::schema::{quest_occurrences, quests, spaces};
@@ -74,6 +79,10 @@ struct SqlMigration {
 
 impl Migration<Sqlite> for SqlMigration {
     fn run(&self, conn: &mut dyn BoxableConnection<Sqlite>) -> diesel::migration::Result<()> {
+        #[cfg(test)]
+        if REJECT_HISTORICAL_MIGRATIONS.get() {
+            return Err("historical SQL migration 28 ran on a fresh database".into());
+        }
         let sql = include_str!("../../../migrations/00000000000028_quest_occurrences/up.sql")
             .replace("\r\n", "\n")
             .replace("\nBEGIN;\n", "\n")
@@ -112,6 +121,10 @@ impl MigrationMetadata for SpaceDocsImport {}
 
 impl Migration<Sqlite> for SpaceDocsImport {
     fn run(&self, conn: &mut dyn BoxableConnection<Sqlite>) -> diesel::migration::Result<()> {
+        #[cfg(test)]
+        if REJECT_HISTORICAL_MIGRATIONS.get() {
+            return Err("historical SQL import 32 ran on a fresh database".into());
+        }
         if self.reuse_space_docs {
             return Ok(());
         }
@@ -233,7 +246,13 @@ impl SpaceDocsImport {
                 .map_err(|e| format!("invalid migration ownership record: {e}"))?;
         let identity = serde_json::to_value(db_path.canonicalize().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        let valid = record.as_object().is_some_and(|fields| fields.len() == 5)
+        let fresh_seed = record.get("fresh_seed");
+        if let Some(seed) = fresh_seed {
+            super::FreshSchema::from_seed(seed)?;
+        }
+        let valid = record
+            .as_object()
+            .is_some_and(|fields| fields.len() == 5 + usize::from(fresh_seed.is_some()))
             && record["migration"] == 32
             && record["db_path"] == identity
             && record["source_sha256"].as_str().is_some_and(|hash| {

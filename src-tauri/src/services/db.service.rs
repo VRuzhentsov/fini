@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::services::update_recovery::unsupported_schema_guidance;
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
+#[path = "db/fresh-schema.rs"]
+mod fresh_schema;
+use fresh_schema::FreshSchema;
 #[path = "db/space-docs-import.rs"]
 pub mod space_docs_import;
 pub use space_docs_import::Migrations;
@@ -350,10 +353,21 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
             let result = (|| -> Result<(), String> {
                 // A waiting opener checks versions only after it gets write access.
                 ensure_database_schema_is_supported(conn)?;
+                let fresh = FreshSchema::is_fresh(conn)?;
                 let pending = conn
                     .pending_migrations(Migrations::new(path))
                     .map_err(|err| err.to_string())?;
                 record = SpaceDocsImport::ownership_record(path)?;
+                let seed = if fresh {
+                    Some(FreshSchema::new(record.as_ref())?)
+                } else {
+                    let fresh_import_pending = record.as_ref().is_some_and(|record| record.get("fresh_seed").is_some())
+                        && pending.iter().any(|migration| migration.name().version().to_string() == FreshSchema::VERSION);
+                    if fresh_import_pending {
+                        return Err("fresh schema ownership record requires an empty database; existing files are unchanged".into());
+                    }
+                    None
+                };
                 if pending.is_empty() {
                     return Ok(());
                 }
@@ -389,6 +403,12 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                 } else {
                     Migrations::new(path)
                 };
+                if let Some(seed) = &seed {
+                    seed.create_sql(conn)?;
+                    if let Some(files) = &files {
+                        seed.create_docs(files.path())?;
+                    }
+                }
                 conn.run_pending_migrations(migrations)
                     .map_err(|err| format!("failed to run database migrations: {err}"))?;
                 let after = DbPool::foreign_key_violations(conn)?;
@@ -399,8 +419,11 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                     ));
                 }
                 if imports_docs {
-                    // Earlier SQL migrations first supply the version 31 source columns.
-                    let source_hash = SpaceDocsImport::source_hash(conn)?;
+                    // Fresh seeds have no historical SQL source rows.
+                    let source_hash = match &seed {
+                        Some(seed) => seed.source_hash()?,
+                        None => SpaceDocsImport::source_hash(conn)?,
+                    };
                     if let Some(record) = &record {
                         if record["source_sha256"].as_str() != Some(source_hash.as_str()) {
                             return Err("migration source rows differ from the ownership record; existing space files are unchanged".into());
@@ -410,11 +433,14 @@ fn try_open_db_at_path_once(path: &Path) -> Result<SqliteConnection, String> {
                         return Err("migration ownership record changed; existing space files are unchanged".into());
                     }
                     if let Some(files) = &files {
-                        let next = SpaceDocsImport::create_record(
+                        let mut next = SpaceDocsImport::create_record(
                             path,
                             &files.path().join("spaces"),
                             &source_hash,
                         )?;
+                        if let Some(seed) = &seed {
+                            next["fresh_seed"] = serde_json::to_value(seed).map_err(|err| err.to_string())?;
+                        }
                         // Make ownership durable before publishing any space files.
                         SpaceDocsImport::write_record(path, &next, record.as_ref())?;
                         record = Some(next);
