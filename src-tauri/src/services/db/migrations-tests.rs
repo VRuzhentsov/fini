@@ -461,42 +461,51 @@ fn changed_seed_source_is_rejected_without_changing_published_documents() {
 
 #[test]
 fn old_five_field_record_keeps_an_empty_database_on_the_historical_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fini.db");
-    let stage = tempfile::tempdir_in(dir.path()).unwrap();
-    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-    let mut record = None;
-    let result: Result<(), String> = conn.write_transaction(|conn| {
-        conn.run_pending_migrations(crate::services::db::Migrations::new(
-            &stage.path().join("fini.db"),
-        ))
-        .map_err(|error| error.to_string())?;
-        let next = SpaceDocsImport::create_record(
-            &path,
-            &stage.path().join("spaces"),
-            &SpaceDocsImport::source_hash(conn)?,
-        )?;
-        assert_eq!(next.as_object().unwrap().len(), 5);
-        SpaceDocsImport::write_record(&path, &next, None)?;
-        std::fs::rename(stage.path().join("spaces"), dir.path().join("spaces")).unwrap();
-        record = Some(next);
-        Err("test interruption before the old fresh SQL commit".into())
-    });
-    assert_eq!(
-        result.unwrap_err(),
-        "test interruption before the old fresh SQL commit"
-    );
-    assert!(conn.applied_migrations().unwrap().is_empty());
-    drop(conn);
-    let _guard = HistoricalMigrations::reject();
-    let error = try_open_db_at_path(&path).err().unwrap();
-    assert!(error.contains("historical SQL migration 28"), "{error}");
-    let record = record.unwrap();
-    SpaceDocsImport::compare_files(&dir.path().join("spaces"), &record).unwrap();
-    assert_eq!(
-        SpaceDocsImport::ownership_record(&path).unwrap(),
-        Some(record)
-    );
+    for publish in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fini.db");
+        let stage = tempfile::tempdir_in(dir.path()).unwrap();
+        let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        let mut record = None;
+        let result: Result<(), String> = conn.write_transaction(|conn| {
+            conn.run_pending_migrations(crate::services::db::Migrations::new(
+                &stage.path().join("fini.db"),
+            ))
+            .map_err(|error| error.to_string())?;
+            let next = SpaceDocsImport::create_record(
+                &path,
+                &stage.path().join("spaces"),
+                &SpaceDocsImport::source_hash(conn)?,
+            )?;
+            assert_eq!(next.as_object().unwrap().len(), 5);
+            SpaceDocsImport::write_record(&path, &next, None)?;
+            if publish {
+                std::fs::rename(stage.path().join("spaces"), dir.path().join("spaces")).unwrap();
+            }
+            record = Some(next);
+            Err("test interruption before the old fresh SQL commit".into())
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "test interruption before the old fresh SQL commit"
+        );
+        assert!(conn.applied_migrations().unwrap().is_empty());
+        drop(conn);
+        drop(stage);
+        let _guard = HistoricalMigrations::reject();
+        let error = try_open_db_at_path(&path).err().unwrap();
+        assert!(error.contains("historical SQL migration 28"), "{error}");
+        let record = record.unwrap();
+        if publish {
+            SpaceDocsImport::compare_files(&dir.path().join("spaces"), &record).unwrap();
+        } else {
+            assert!(!dir.path().join("spaces").exists());
+        }
+        assert_eq!(
+            SpaceDocsImport::ownership_record(&path).unwrap(),
+            Some(record)
+        );
+    }
 }
 
 #[test]
