@@ -116,6 +116,27 @@ them.
 
 Use direct SQLite schema mutations (`ALTER TABLE ... ADD COLUMN`, `DROP COLUMN`, or `RENAME COLUMN`) whenever SQLite supports the required change. Do not use replacement tables for normal Fini schema work. If a required change cannot be made with direct SQLite mutations, it needs an explicit user decision; do not silently introduce a rebuild or compatibility layer.
 
+### New installations and upgrades
+
+Startup selects the schema path after it gets the SQLite write lock:
+
+- An empty database with no applied migrations loads a fixed SQL schema.
+  Initial shared data is created directly as
+  [space documents](architecture/data.md#cutover), not exported from SQL.
+- A database with applied migrations runs its remaining migrations, even if
+  its data tables are empty.
+- A database with application tables but no migration history is rejected.
+  Startup keeps its data unchanged.
+
+The fixed schema and the upgrade path produce the same tables, constraints,
+indexes and local defaults. The fixed schema includes the tables retained by
+[the cutover contract](architecture/data.md#cutover).
+
+Startup records every migration that the fixed schema covers. Later migrations
+remain pending until they run. Keep the schema fixed at its declared migration
+version; add later changes as ordinary migrations. A schema comparison test
+checks the fixed schema against the final historical SQL structure.
+
 ### Migration contract
 
 1. Define the final schema first: types, nullability, defaults, constraints, indexes, and foreign keys.

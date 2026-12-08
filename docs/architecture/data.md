@@ -175,14 +175,22 @@ space mapping and separate item conflict choices.
 
 ## Cutover
 
+New installations create the built-in spaces directly as Loro documents and
+store their membership and order in SQLite. Initial documents do not come
+from a SQL export. Reopening preserves existing space names and edits;
+it does not repeat the initial writes. The startup paths are defined in
+[New installations and upgrades](../db.md#new-installations-and-upgrades).
+
 The data migration imports historical synced SQLite rows into space documents.
 Device data stays in SQLite. Keep the old synced tables unchanged and unused
 for one release; remove them in a separate next-release change. Historical
 backups use their own reader. A downgrade after cutover is not supported.
 
-Interrupted migration recovery requires a durable ownership record for that
-database and migration. Exact source and output hashes must still agree before
-recovery can reuse the output. Changed source data, changed output or unrelated
+Interrupted installation or migration requires a durable ownership record for
+that database and migration. New installations retain the original space seed
+values in that record, so recovery repeats the same logical initialization.
+Exact source and output hashes must still agree before recovery can reuse the
+output. Changed source data, changed output or unrelated
 folders remain untouched. A failed SQL commit retains the published files and
 ownership record instead of deleting a tree another writer could have changed.
 
