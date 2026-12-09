@@ -5,81 +5,57 @@ they differ, the code is wrong.
 
 ## The parts
 
-```
-app start (lib.rs setup) or CLI start (run_cli)
-  └─ DbPool                one r2d2 pool of SQLite connections, app.manage()
-       │ pool.get()        a command or a service takes one connection
-       ▼
-     connection            used by one thread at a time (Rust &mut)
-       │ XRepository::new(&mut conn)
-       ▼
-     repositories          the SQL of one kind of data, on that connection
-```
+Repositories use data-source ports to separate shared documents from device
+data. Data ownership and per-document files are in
+[`architecture/data.md`](architecture/data.md).
 
-- **Pool** (`DbPool`, `services/db.service.rs`): the connections of the process,
-  ten at most (Diesel's `r2d2`). It is made once, at start, and Tauri keeps it
-  (`app.manage(pool)`). The CLI makes its own pool when it starts. A test
-  makes a pool of one connection.
-- **Connection**: one open handle to `fini.db`. A command, a service call or
-  a background task takes one with `pool.get()` for the time of its work, and
-  the pool takes it back at the end. This is as Laravel gives one connection
-  to each request.
-- **Repository** (`repositories/*.repository.rs`): the only place that has
-  the SQL for one kind of data (ADR-0010 D11). It is made on a connection,
-  `QuestRepository::new(&mut conn)`, and it cannot exist without one. To make
-  one costs nothing: it holds only the connection. Code that needs five
-  repositories makes five on the same connection.
-
-## The Repository trait
-
-Each repository implements the trait `Repository` (`repositories/mod.rs`).
-The trait holds what all repositories do in the same way: `new` makes the
-repository on a connection. To call `new`, a caller has the trait in scope
-(`use crate::repositories::Repository`).
-
-```
-Repository<'a>                trait: fn new(conn: &'a mut SqliteConnection) -> Self
-  ├─ ChannelRepository        channels
-  ├─ DeviceRepository         paired_devices
-  ├─ OutboxRepository         sync_outbox, sync_acks, sync_seen, peer_control_outbox
-  ├─ QuestRepository          quests, quest_occurrences, focus_history, checklist_activity
-  ├─ ReminderRepository       reminders
-  ├─ SpaceMappingRepository   pair_space_mappings
-  └─ SpaceRepository          spaces
+```text
+app or CLI start
+  services and commands
+    repositories                 hold the ports that they need
+      DbDataSource               port for device SQL data
+        DieselDbDataSource       adapter
+          DbPool                 pooled SQLite connections
+      SpaceDocDataSource         port for synced space documents
+        LoroSpaceDocDataSource    adapter; documents, files and cache
 ```
 
-- A repository is one struct that holds `conn`. Its file has its
-  `impl Repository` block and one inherent `impl` block
-  ([`code-style.md`](code-style.md), "Write one inherent `impl` block for
-  each type").
-- The trait has no methods that read, write or delete rows. The methods
-  with the same names (`get`, `create`, `update`, `delete`) do not have the
-  same arguments and results in all repositories, so one generic method
-  does not fit them. Add a method to the trait only when all repositories
-  do it in the same way, and write it one time, as a default method.
-- `npm run lint:rust` fails when a `struct …Repository` has no
-  `impl Repository for` in its file.
+- **Pool** (`DbPool`, `services/db.service.rs`): the process's pool of SQLite
+  connections. App and CLI each make their own pool at start. Migrations finish
+  before data sources and repositories are made.
+- **Data sources** (`repositories/*.data-source.rs`): ports and adapters are
+  limited to the repository layer. `DieselDbDataSource` owns pool access and
+  SQLite transactions. `LoroSpaceDocDataSource` alone knows the Loro documents
+  and files. It gives repositories cached models, bytes and plain Rust values.
+- **Repository** (`repositories/*.repository.rs`): an object with its own
+  constructor and the data-source ports that it needs.
+  Make each repository once in app setup
+  or `CliContext::new`. Give repositories to services by constructor injection,
+  to commands as Tauri managed state and to the CLI in `CliContext`.
+  Repositories have no shared constructor trait.
+- **Connection**: `DieselDbDataSource` takes one pooled connection for one call
+  and gives it back at the end. Repositories keep the port, not a connection.
+  One SQLite transaction uses one connection for all its device-row writes.
+
+Storage conversion stays in the repository layer. The adapters own conversion
+between stored values and domain models. Models, services, commands and the
+frontend see no Loro type or SQL connection. See
+[`code-design.md`](architecture/code-design.md#objects-own-their-state-and-their-behavior).
 
 ## Rules
 
-1. Take a connection from the pool. Do not open the database file anywhere
-   else (`SqliteConnection::establish`, `open_db_at_path`). Only `db.service.rs`
-   opens it.
-2. Take one connection for one piece of work, and give it back at the end.
-   Do not keep a connection in a struct field, and do not hold one across an
-   `.await`.
-3. Do the SQL of a kind of data in its repository. A command or a service
-   calls repository methods; it does not write SQL.
-4. Writes that must be saved together go in one transaction on one
-   connection. Every repository in the transaction is made on that
-   connection:
-
-   ```rust
-   conn.write_transaction(|conn| {
-       let change = QuestRepository::new(conn).update(&id, patch, scope, period_key, Some(&device_id))?;
-       OutboxRepository::new(conn).record_change(&device_id, &previous_space_id, &change)
-   })
-   ```
+1. `DbPool` opens the live database. `DieselDbDataSource` takes its connections
+   from that pool; commands and services reach storage through repositories.
+2. `DieselDbDataSource` takes one connection for one call and gives it back
+   at the end. Keep the pool in the adapter, not a connection. Hold no
+   connection across an `.await`.
+3. Keep SQL in the `DieselDbDataSource` adapter. Repositories express data
+   operations through the port. Commands and services call repositories.
+4. Device-row writes that must be saved together use one transaction on one
+   connection through `DbDataSource`. A concrete repository coordinates an
+   operation that uses both ports. Follow
+   [Data ownership](architecture/data.md#data-ownership) for its write order;
+   Loro and SQLite cannot share a transaction.
 
 5. A transaction that writes begins with `IMMEDIATE`, not as a plain
    `transaction`. `WriteTransaction::write_transaction` (`db.service.rs`) does this
@@ -88,13 +64,14 @@ Repository<'a>                trait: fn new(conn: &'a mut SqliteConnection) -> S
    `SQLITE_BUSY_SNAPSHOT`); `busy_timeout` does not help it. An immediate
    transaction takes the write lock at its start, so another writer waits
    for it. The tests in `db.service.rs` (`write_lock_tests`) show both.
-6. A change to synced data writes its sync outbox rows in the same
-   transaction as the change (transactional outbox). Then a change is never
-   saved without its outbox rows, and the reverse.
-7. Tell other parts about a change after the commit, on the event bus
-   (`EventBus`, ADR-0010 D8). The repository does not call them.
-   Example: a quest command publishes `Event::QuestChanged`;
-   `ReminderService` moves the reminder; `SpaceSyncService` wakes.
+6. Save shared changes as durable Loro updates. Follow
+   [Data ownership](architecture/data.md#data-ownership) for write order and
+   cleanup. SpaceSync compares document state instead of keeping an outbox.
+7. Publish events after durable writes, on `EventBus` (ADR-0010 D8).
+   Repositories publish nothing. Commands and import callers publish domain
+   facts; subscribers read the current state through repositories.
+   The event contract is in
+   [Quest events](architecture/communication.md#quest-events).
 
 ## Each connection is set up the same way
 
@@ -139,6 +116,27 @@ them.
 
 Use direct SQLite schema mutations (`ALTER TABLE ... ADD COLUMN`, `DROP COLUMN`, or `RENAME COLUMN`) whenever SQLite supports the required change. Do not use replacement tables for normal Fini schema work. If a required change cannot be made with direct SQLite mutations, it needs an explicit user decision; do not silently introduce a rebuild or compatibility layer.
 
+### New installations and upgrades
+
+Startup selects the schema path after it gets the SQLite write lock:
+
+- An empty database with no applied migrations loads a fixed SQL schema.
+  Initial shared data is created directly as
+  [space documents](architecture/data.md#cutover), not exported from SQL.
+- A database with applied migrations runs its remaining migrations, even if
+  its data tables are empty.
+- A database with application tables but no migration history is rejected.
+  Startup keeps its data unchanged.
+
+The fixed schema and the upgrade path produce the same tables, constraints,
+indexes and local defaults. The fixed schema includes the tables retained by
+[the cutover contract](architecture/data.md#cutover).
+
+Startup records every migration that the fixed schema covers. Later migrations
+remain pending until they run. Keep the schema fixed at its declared migration
+version; add later changes as ordinary migrations. A schema comparison test
+checks the fixed schema against the final historical SQL structure.
+
 ### Migration contract
 
 1. Define the final schema first: types, nullability, defaults, constraints, indexes, and foreign keys.
@@ -150,6 +148,7 @@ Use direct SQLite schema mutations (`ALTER TABLE ... ADD COLUMN`, `DROP COLUMN`,
 
 - Database migrations change persisted shape and data only; product lifecycle rules belong in services.
 - Diesel persistence for critical models belongs in the repository layer.
+  Follow [A model does not know about storage](architecture/code-design.md#objects-own-their-state-and-their-behavior).
 - Do not create durable database objects solely for migration convenience.
 
 ### Migration tests

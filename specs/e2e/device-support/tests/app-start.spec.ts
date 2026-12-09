@@ -1,5 +1,6 @@
 import { expect, test } from '../../multi-device/test-device.ts';
 import { SUPPORTED_DEVICES } from '../supported-devices.ts';
+import { Deleted, QuestOrder } from '../../../../src/utils/quest.ts';
 
 /**
  * The Fini app starts on each platform of `SUPPORTED_DEVICES`: the window shows
@@ -21,7 +22,9 @@ for (const device of SUPPORTED_DEVICES) {
       platformTest.skip(!testDeviceA.isVirtual(device.platform), `needs a virtual ${device.platform} test device`);
 
       expect(await testDeviceA.page.evaluate<boolean>(`Boolean(document.querySelector('nav.nav'))`)).toBe(true);
-      expect(Array.isArray(await testDeviceA.invoke<unknown[]>('get_quests'))).toBe(true);
+      expect(Array.isArray(await testDeviceA.invoke<unknown[]>('quest_list', {
+        input: { filter: { deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
+      }))).toBe(true);
       await device.appStart?.(testDeviceA);
     });
   });

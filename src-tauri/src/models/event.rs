@@ -1,12 +1,12 @@
-//! What changed in the app (ADR-0010 D8, D12). `EventBus` carries
-//! each one to the services that subscribe and to the UI (D9). An event
-//! tells that one thing changed and carries its new state, so a subscriber
-//! that missed events is correct again after the next one.
+//! Durable domain facts carried to backend subscribers and the UI.
+//! A quest event identifies the quest. Each subscriber reads the data it needs.
+//! Backend notification order separates normal edits from backup events (`None`).
+//! The order is not sent to the UI.
 
 use serde::Serialize;
 
 use crate::models::channel::ChannelKind;
-use crate::models::{Quest, Reminder};
+use crate::models::Reminder;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -37,8 +37,7 @@ pub enum Event {
     SpaceDataChanged,
     /// A paired device asked to sync a space, or ended the sync of one.
     SpaceMappingRequestsChanged,
-    /// Changes went to a paired device, or it acked changes: the sync queue
-    /// and the time of the last sync changed.
+    /// A version comparison, durable edit or channel status changed the sync summary.
     SyncQueueChanged,
     /// A channel heard a paired device: a connection to it can start now.
     #[serde(rename_all = "camelCase")]
@@ -53,15 +52,66 @@ pub enum Event {
         peer_device_id: String,
         kind: ChannelKind,
     },
-    /// A person changed a quest or one of its days on this device, and the
-    /// change is saved. `quest` is the quest as the UI shows it.
-    QuestChanged { quest: Quest },
-    /// A person deleted a quest on this device. The database removed its
-    /// reminders with it; they go with the event, so that their
-    /// notifications can still be cancelled.
+    /// Device reminders were imported, also when the quest data stayed the same.
+    #[serde(rename_all = "camelCase")]
+    RemindersImported { quest_ids: Vec<String> },
+    /// A quest was created on this device, including a CLI import, or by a peer.
+    #[serde(rename_all = "camelCase")]
+    QuestCreated {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
+    /// A quest or its days changed on this device, including a CLI import, or by a peer.
+    #[serde(rename_all = "camelCase")]
+    QuestUpdated {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
+    /// A quest was deleted on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
     QuestDeleted {
         quest_id: String,
+        #[serde(skip)]
         reminders: Vec<Reminder>,
+        #[serde(skip)]
+        notification_order: Option<u64>,
     },
+    /// A quest was restored on this device, including a CLI import, or by a peer.
+    #[serde(rename_all = "camelCase")]
+    QuestRestored {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
+    /// No stored copy of a purged quest remains on this device.
+    #[serde(rename_all = "camelCase")]
+    QuestPurged {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
+    /// The durable metadata of one space changed.
+    #[serde(rename_all = "camelCase")]
+    SpaceUpdated { space_id: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_event_keeps_its_ui_fields() {
+        for notification_order in [Some(1), None] {
+            let event = Event::QuestUpdated {
+                quest_id: "quest".to_string(),
+                notification_order,
+            };
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({"type": "quest-updated", "questId": "quest"}),
+            );
+        }
+    }
 }

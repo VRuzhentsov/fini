@@ -1,35 +1,23 @@
+use std::sync::Arc;
+
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand};
-use diesel::connection::SimpleConnection;
-use diesel::prelude::*;
-use diesel::sqlite::SqliteConnection;
 use serde_json::{json, Value};
 
 use crate::models::{
-    CreateQuestInput, CreateReminderInput, CreateSpaceInput, QuestPlacement, QuestUpdatePatch,
-    UpdateQuestInput, UpdateSpaceInput,
+    CreateQuestInput, CreateReminderInput, CreateSpaceInput, Deleted, EditScope, ListQuestsInput,
+    QuestPlacement, QuestUpdatePatch, UpdateQuestInput, UpdateSpaceInput,
 };
-
-use crate::models::{parse_utc_timestamp, EditScope, Quest};
-use crate::repositories::quest_repository::append_focus_history;
 use crate::repositories::quest_repository::QuestChange;
-use crate::repositories::OutboxRepository;
-use crate::repositories::QuestRepository;
-use crate::repositories::Repository;
-use crate::repositories::SpaceRepository;
+use crate::repositories::{
+    ChannelRepository, DbDataSource, DeviceRepository, DieselDbDataSource, LoroSpaceDocDataSource,
+    QuestRepository, ReminderRepository, SpaceDocDataSource, SpaceMappingRepository,
+    SpaceRepository,
+};
 use crate::services::backup;
-use crate::services::bluetooth_channel_service::BluetoothChannelService;
-use crate::services::channel_service::{ChannelService, LinkHandlers};
 use crate::services::cli_update::{maybe_auto_update, run_update, UpdateOptions};
-use crate::services::db::{db_default_path, DbConnection, DbPool, WriteTransaction};
-use crate::services::device_service::DeviceService;
-use crate::services::device_service::{DevicePairRequestAckInput, DevicePairRequestInput};
-use crate::services::event_bus_service::EventBus;
-use crate::services::network_channel_service::NetworkChannelService;
+use crate::services::db::{db_default_path, DbPool};
 use crate::services::reminder::ReminderService;
 use crate::services::settings::{self, ThemeMode};
-use crate::services::space_sync_service::{SpaceResolutionMode, SpaceSyncService};
-#[cfg(any(feature = "cli-plane", test))]
-use chrono::Utc;
 
 const EXIT_SUCCESS: i32 = 0;
 const EXIT_NOT_FOUND: i32 = 3;
@@ -39,11 +27,7 @@ const EXIT_RUNTIME: i32 = 5;
 #[derive(Parser)]
 #[command(name = "fini", version, about = "Fini CLI")]
 pub struct Cli {
-    #[arg(
-        long,
-        global = true,
-        help = "Opt into structured JSON output for automation"
-    )]
+    #[arg(long, global = true, help = "Use structured JSON output")]
     json: bool,
     #[command(subcommand)]
     command: Option<Command>,
@@ -59,7 +43,7 @@ enum Command {
     },
     Quest {
         #[command(subcommand)]
-        command: QuestCommand,
+        command: Box<QuestCommand>,
     },
     Space {
         #[command(subcommand)]
@@ -71,7 +55,7 @@ enum Command {
     },
     #[command(about = "Export selected spaces to a backup archive")]
     Export(BackupExportArgs),
-    #[command(about = "Inspect a backup archive without changing local data")]
+    #[command(about = "Read a backup archive without changing local data")]
     Import(BackupInspectArgs),
     Reminder {
         #[command(subcommand)]
@@ -95,29 +79,19 @@ enum Command {
 struct UpdateArgs {
     #[arg(
         long,
-        help = "Print the selected release and install paths without changing files"
+        help = "Print the release and install paths without changing files"
     )]
     dry_run: bool,
     #[arg(
         long,
-        help = "Override the Tauri updater endpoint; defaults to FINI_UPDATE_ENDPOINT or Fini's latest CLI manifest"
+        help = "Override FINI_UPDATE_ENDPOINT or the default CLI manifest"
     )]
     endpoint: Option<String>,
-    #[arg(
-        long,
-        help = "Override the Tauri updater public key; defaults to FINI_UPDATE_PUBKEY or the build-time key"
-    )]
+    #[arg(long, help = "Override FINI_UPDATE_PUBKEY or the build-time key")]
     pubkey: Option<String>,
-    #[arg(
-        long,
-        help = "Override the Tauri updater target; defaults to cli-<platform>-<arch>"
-    )]
+    #[arg(long, help = "Override the cli-<platform>-<arch> updater target")]
     target: Option<String>,
-    #[arg(
-        long,
-        hide = true,
-        help = "Override the executable path passed to the Tauri updater"
-    )]
+    #[arg(long, hide = true)]
     executable_path: Option<std::path::PathBuf>,
 }
 
@@ -144,29 +118,17 @@ enum QuestCommand {
     Complete(IdArg),
     Abandon(IdArg),
     Delete(IdArg),
-    History,
-    #[command(about = "List a quest's checklist items (issue #128)")]
-    ChecklistList(QuestIdArg),
-    #[command(about = "Add an unchecked checklist item to this occurrence")]
-    ChecklistAdd(ChecklistAddArgs),
-    #[command(about = "Check a checklist item")]
-    ChecklistCheck(ChecklistItemArgs),
-    #[command(about = "Uncheck a checklist item")]
-    ChecklistUncheck(ChecklistItemArgs),
-    #[command(about = "Rename a checklist item")]
-    ChecklistEdit(ChecklistEditArgs),
-    #[command(about = "Remove a checklist item from this occurrence")]
-    ChecklistRemove(ChecklistItemArgs),
-    #[command(about = "List a quest's checklist audit activity")]
-    ChecklistActivity(QuestIdArg),
+    Restore(IdArg),
+    #[command(about = "Purge quest copies deleted more than 30 days ago")]
+    Purge,
+    #[command(about = "List closed quests, or earlier values of one quest field")]
+    History(QuestHistoryArgs),
     #[command(
-        about = "Replace a quest's checklist. For a repeating quest --scope this edits only its oldest open day; --scope future edits the quest's template, which reaches every open day (ADR-0012)"
+        name = "complete-through-today",
+        alias = "complete-open-days",
+        about = "Complete every open day dated today or before"
     )]
-    ChecklistSetTemplate(ChecklistSetTemplateArgs),
-    #[command(
-        about = "Complete every open occurrence of a repeating quest dated today or before (ADR-0012)"
-    )]
-    CompleteThroughToday(IdArg),
+    CompleteOpenDays(IdArg),
 }
 
 #[derive(Args)]
@@ -175,6 +137,18 @@ struct QuestListArgs {
     status: Option<String>,
     #[arg(long)]
     space_id: Option<String>,
+    #[arg(long, value_parser = ["exclude", "only", "include"], default_value = "exclude")]
+    deleted: String,
+    #[arg(long)]
+    text: Option<String>,
+}
+
+#[derive(Args)]
+struct QuestHistoryArgs {
+    #[arg(long, requires = "field")]
+    id: Option<String>,
+    #[arg(long, requires = "id")]
+    field: Option<String>,
 }
 
 #[derive(Args)]
@@ -198,21 +172,20 @@ struct QuestCreateArgs {
     #[arg(
         long,
         value_parser = ["daily", "weekdays", "weekly", "monthly", "yearly", "null"],
-        conflicts_with = "repeat_rule",
-        help = "Recurring preset, or literal null"
+        conflicts_with = "repeat_rule"
     )]
     repeat: Option<String>,
     #[arg(
         long,
         conflicts_with = "description",
-        help = "Raw task-list text for the initial checklist (e.g. '- [ ] headphones'); stored in the same field as --description, so the two are exclusive. Conflicts with --item"
+        help = "Task-list text for the description"
     )]
     checklist: Option<String>,
     #[arg(
         long = "item",
         action = ArgAction::Append,
         conflicts_with_all = ["checklist", "description"],
-        help = "Add one unchecked checklist item; repeat --item for each item. Conflicts with --description"
+        help = "Add an unchecked task line; repeat for each item"
     )]
     items: Vec<String>,
 }
@@ -242,22 +215,21 @@ struct QuestUpdateArgs {
     #[arg(
         long,
         value_parser = ["daily", "weekdays", "weekly", "monthly", "yearly", "null"],
-        conflicts_with = "repeat_rule",
-        help = "Recurring preset, or literal null to clear; omit to preserve"
+        conflicts_with = "repeat_rule"
     )]
     repeat: Option<String>,
     #[arg(
         long,
         value_name = "ID",
         group = "placement",
-        help = "Move the quest directly before the quest with this id, in the order of `fini quest list`"
+        help = "Move directly before this quest in list order"
     )]
     before: Option<String>,
     #[arg(
         long,
         value_name = "ID",
         group = "placement",
-        help = "Move the quest directly after the quest with this id, in the order of `fini quest list`"
+        help = "Move directly after this quest in list order"
     )]
     after: Option<String>,
     #[arg(long, group = "placement", action = ArgAction::SetTrue, help = "Move the quest to the top of the list")]
@@ -326,33 +298,18 @@ struct BackupImportArgs {
         .multiple(false)
 ))]
 struct BackupInspectArgs {
-    #[arg(long, help = "Backup archive path to inspect or verify")]
+    #[arg(long, help = "Backup archive path")]
     path: String,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = ["verify", "dry_run"],
-        help = "Validate the archive and print its contents as JSON"
-    )]
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["verify", "dry_run"], help = "Validate the archive and list its contents")]
     inspect: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = ["inspect", "dry_run"],
-        help = "Compare the archive with the local database without changing either"
-    )]
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["inspect", "dry_run"], help = "Compare the archive with local data without changing either")]
     verify: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = ["inspect", "verify"],
-        help = "Create a read-only archive import plan without applying or recovering data"
-    )]
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["inspect", "verify"], help = "Create a read-only archive import plan")]
     dry_run: bool,
     #[arg(
         long = "map-space",
         requires = "preflight_mode",
-        help = "Backup space mapping BACKUP_ID=create_new or BACKUP_ID=use_existing:LOCAL_ID; repeat for multiple spaces"
+        help = "BACKUP_ID=create_new or BACKUP_ID=use_existing:LOCAL_ID; repeat for multiple spaces"
     )]
     map_space: Vec<String>,
 }
@@ -379,61 +336,10 @@ struct ReminderCreateArgs {
 #[derive(Subcommand)]
 enum DeviceCommand {
     Identity,
-    AddMode {
-        #[command(subcommand)]
-        command: DeviceAddModeCommand,
-    },
-    Discovery,
-    Presence,
-    Pair {
-        #[command(subcommand)]
-        command: DevicePairCommand,
-    },
     Paired {
         #[command(subcommand)]
         command: DevicePairedCommand,
     },
-    Updates {
-        #[command(subcommand)]
-        command: DeviceUpdatesCommand,
-    },
-    Debug {
-        #[command(subcommand)]
-        command: DeviceDebugCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum DeviceAddModeCommand {
-    Enter,
-    Leave,
-}
-
-#[derive(Subcommand)]
-enum DevicePairCommand {
-    Send(DevicePairSendArgs),
-    Incoming,
-    OutgoingUpdates,
-    OutgoingCompletions,
-    Accept(RequestIdArg),
-    Complete(RequestIdArg),
-    Acknowledge(RequestIdArg),
-}
-
-#[derive(Args)]
-struct DevicePairSendArgs {
-    #[arg(long)]
-    request_id: String,
-    #[arg(long)]
-    to_device_id: String,
-    #[arg(long)]
-    to_addr: String,
-    #[arg(long)]
-    to_ws_port: Option<u16>,
-    /// The peer's iroh key, when its presence beacon has not been heard yet
-    /// (a fresh CLI process has not run discovery long enough).
-    #[arg(long)]
-    to_endpoint_id: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -450,8 +356,7 @@ struct DevicePairedSaveArgs {
     peer_device_id: String,
     #[arg(long)]
     display_name: String,
-    /// The peer's iroh key (hex) to pin for the pair (ADR-0009 D8). Without
-    /// it the pair cannot connect until it is paired through the app.
+    /// The peer's iroh key to pin for the pair.
     #[arg(long)]
     endpoint_id: Option<String>,
 }
@@ -465,24 +370,10 @@ struct DevicePairedLastSeenArgs {
 }
 
 #[derive(Subcommand)]
-enum DeviceUpdatesCommand {
-    ConsumeSpaceMapping,
-}
-
-#[derive(Subcommand)]
-enum DeviceDebugCommand {
-    Status,
-}
-
-#[derive(Subcommand)]
 enum SyncCommand {
     Mappings {
         #[command(subcommand)]
         command: SyncMappingsCommand,
-    },
-    Tick {
-        #[arg(long)]
-        peer_device_id: Option<String>,
     },
     Status {
         #[arg(long)]
@@ -493,43 +384,13 @@ enum SyncCommand {
 #[derive(Subcommand)]
 enum SyncMappingsCommand {
     List(PeerDeviceIdArg),
-    Update(SyncMappingsUpdateArgs),
-    ApplyRemote(SyncMappingsApplyRemoteArgs),
-    ResolveCustom(SyncResolveCustomArgs),
-}
-
-#[derive(Args)]
-struct SyncMappingsUpdateArgs {
-    #[arg(long)]
-    peer_device_id: String,
-    #[arg(long = "mapped-space-id")]
-    mapped_space_id: Vec<String>,
-}
-
-#[derive(Args)]
-struct SyncMappingsApplyRemoteArgs {
-    #[arg(long)]
-    peer_device_id: String,
-    #[arg(long = "mapped-space-id")]
-    mapped_space_id: Vec<String>,
-}
-
-#[derive(Args)]
-struct SyncResolveCustomArgs {
-    #[arg(long)]
-    peer_device_id: String,
-    #[arg(long = "space-id")]
-    space_id: String,
-    #[arg(long = "space-name")]
-    space_name: Option<String>,
-    #[arg(long = "mode")]
-    mode: String,
-    #[arg(long = "existing-local-space-id")]
-    existing_local_space_id: Option<String>,
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::enum_variant_names)] // The variant names are the CLI command names.
+#[allow(
+    clippy::enum_variant_names,
+    reason = "the variants are CLI command names"
+)]
 enum SettingsCommand {
     ThemeGet,
     ThemeSet(SettingsThemeSetArgs),
@@ -552,56 +413,6 @@ struct IdArg {
 struct QuestIdArg {
     #[arg(long)]
     quest_id: String,
-}
-
-#[derive(Args)]
-struct ChecklistAddArgs {
-    #[arg(long)]
-    quest_id: String,
-    #[arg(long)]
-    text: String,
-}
-
-#[derive(Args)]
-struct ChecklistItemArgs {
-    #[arg(long)]
-    quest_id: String,
-    #[arg(long)]
-    item_id: String,
-}
-
-#[derive(Args)]
-struct ChecklistEditArgs {
-    #[arg(long)]
-    quest_id: String,
-    #[arg(long)]
-    item_id: String,
-    #[arg(long)]
-    text: String,
-}
-
-#[derive(Args)]
-struct ChecklistSetTemplateArgs {
-    #[arg(long)]
-    quest_id: String,
-    #[arg(
-        long,
-        help = "Full replacement task-list text, e.g. '- [ ] headphones\\n- [ ] key fob'"
-    )]
-    checklist: String,
-    #[arg(
-        long,
-        value_parser = ["this", "future"],
-        default_value = "this",
-        help = "'this' edits only the oldest open day; 'future' edits the quest's template (ADR-0012)"
-    )]
-    scope: String,
-}
-
-#[derive(Args)]
-struct RequestIdArg {
-    #[arg(long)]
-    request_id: String,
 }
 
 #[derive(Args)]
@@ -640,63 +451,75 @@ type CliResult<T> = Result<T, CliError>;
 
 struct CliContext {
     pool: DbPool,
-    devices: std::sync::Arc<DeviceService>,
-    space_sync: std::sync::Arc<SpaceSyncService>,
+    docs: Arc<dyn SpaceDocDataSource>,
+    quests: Arc<QuestRepository>,
+    spaces: Arc<SpaceRepository>,
+    reminders: Arc<ReminderRepository>,
+    devices: Arc<DeviceRepository>,
+    channels: Arc<ChannelRepository>,
+    mappings: Arc<SpaceMappingRepository>,
+    app_data_dir: std::path::PathBuf,
 }
 
 impl CliContext {
-    /// The CLI's composition root (ADR-0010 D15), as the app's in `lib.rs`.
+    /// Make the data sources and repositories after startup migrations.
     fn new() -> CliResult<Self> {
         let db_path = db_default_path();
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| CliError::runtime(format!("failed to create data dir: {err}")))?;
-        }
         let app_data_dir = db_path
             .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|err| CliError::runtime(format!("cannot create data folder: {err}")))?;
         let pool = DbPool::open(&db_path).map_err(CliError::runtime)?;
-        let identity = crate::repositories::DeviceRepository::new(
-            &mut *pool.get().map_err(CliError::runtime)?,
-        )
-        .load_or_create_identity(&app_data_dir)
-        .map_err(CliError::runtime)?;
-        let bus = std::sync::Arc::new(EventBus::default());
-        let network = NetworkChannelService::new(identity.clone(), pool.clone(), bus.clone());
-        let bluetooth = BluetoothChannelService::new(identity.clone(), pool.clone(), bus.clone());
-        let space_sync = SpaceSyncService::new(
-            identity.clone(),
-            pool.clone(),
-            bus.clone(),
-            network.clone(),
-            bluetooth.clone(),
-        );
-        let devices = DeviceService::new(identity, pool.clone(), bus, network.clone(), bluetooth);
-        network.set_link_handlers(LinkHandlers {
-            peer: devices.clone(),
-            session: space_sync.clone(),
-        });
-        // The CLI connects out for sync and cannot connect to what it has not
-        // found, so it starts discovery, though it serves nobody.
-        network.start_discovery();
+        Self::from_pool(pool, app_data_dir)
+    }
+
+    fn read_only() -> CliResult<Self> {
+        let path = db_default_path();
+        if !path.is_file() {
+            return Err(CliError::runtime(format!(
+                "local database does not exist: {}",
+                path.display()
+            )));
+        }
+        let data_dir = path
+            .parent()
+            .ok_or_else(|| CliError::runtime("database has no parent folder"))?
+            .to_path_buf();
+        let pool = DbPool::open_read_only(&path).map_err(CliError::runtime)?;
+        Self::from_pool(pool, data_dir)
+    }
+
+    fn from_pool(pool: DbPool, app_data_dir: std::path::PathBuf) -> CliResult<Self> {
+        let docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&app_data_dir).map_err(CliError::runtime)?);
+        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool.clone()));
         Ok(Self {
+            quests: Arc::new(QuestRepository::new(docs.clone(), db.clone())),
+            spaces: Arc::new(SpaceRepository::new(docs.clone(), db.clone())),
+            reminders: Arc::new(ReminderRepository::new(db.clone(), docs.clone())),
+            devices: Arc::new(DeviceRepository::new(db.clone())),
+            channels: Arc::new(ChannelRepository::new(db.clone())),
+            mappings: Arc::new(SpaceMappingRepository::new(db)),
             pool,
-            devices,
-            space_sync,
+            docs,
+            app_data_dir,
         })
     }
 
-    fn device_id(&self) -> &str {
-        &self.devices.identity().device_id
-    }
-
-    fn open_db(&self) -> CliResult<DbConnection> {
-        self.pool.get().map_err(CliError::runtime)
+    fn reminder_service(&self) -> ReminderService {
+        ReminderService::new(
+            self.reminders.clone(),
+            self.quests.clone(),
+            self.docs.clone(),
+            self.pool.clone(),
+        )
     }
 }
 
-pub fn run(args: Vec<String>) -> i32 {
+pub fn start(args: Vec<String>) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {
@@ -705,7 +528,6 @@ pub fn run(args: Vec<String>) -> i32 {
             return code;
         }
     };
-
     match execute(cli) {
         Ok(code) => code,
         Err(err) => {
@@ -728,33 +550,28 @@ fn execute(cli: Cli) -> CliResult<i32> {
         print_output(&value, cli.json).map_err(CliError::runtime)?;
         return Ok(EXIT_SUCCESS);
     }
-
     if let Some(Command::Import(args)) = &cli.command {
-        let value = handle_import(args)?;
+        let value = receive_import(args)?;
         print_output(&value, cli.json).map_err(CliError::runtime)?;
         return Ok(EXIT_SUCCESS);
     }
-
     if should_run_auto_update() {
         maybe_auto_update();
     }
-
     let ctx = CliContext::new()?;
     let value = match cli.command {
-        None => handle_focus(&ctx, FocusCommand::Get)?,
-        Some(Command::Update(_)) => unreachable!("update is handled before DB initialization"),
-        Some(Command::Focus { command }) => handle_focus(&ctx, command)?,
-        Some(Command::Quest { command }) => handle_quest(&ctx, command)?,
-        Some(Command::Space { command }) => handle_space(&ctx, command)?,
-        Some(Command::Backup { command }) => handle_backup(&ctx, command)?,
-        Some(Command::Export(args)) => handle_export(&ctx, args, "export")?,
-        Some(Command::Import(_)) => {
-            unreachable!("import inspection is handled before DB initialization")
-        }
-        Some(Command::Reminder { command }) => handle_reminder(&ctx, command)?,
-        Some(Command::Device { command }) => handle_device(&ctx, command)?,
-        Some(Command::Sync { command }) => handle_sync(&ctx, command)?,
-        Some(Command::Settings { command }) => handle_settings(&ctx, command)?,
+        None => receive_focus(&ctx, FocusCommand::Get)?,
+        Some(Command::Update(_)) => unreachable!("update runs before database startup"),
+        Some(Command::Focus { command }) => receive_focus(&ctx, command)?,
+        Some(Command::Quest { command }) => receive_quest(&ctx, *command)?,
+        Some(Command::Space { command }) => receive_space(&ctx, command)?,
+        Some(Command::Backup { command }) => receive_backup(&ctx, command)?,
+        Some(Command::Export(args)) => receive_export(&ctx, args, "export")?,
+        Some(Command::Import(_)) => unreachable!("archive reads run before database startup"),
+        Some(Command::Reminder { command }) => receive_reminder(&ctx, command)?,
+        Some(Command::Device { command }) => receive_device(&ctx, command)?,
+        Some(Command::Sync { command }) => receive_sync(&ctx, command)?,
+        Some(Command::Settings { command }) => receive_settings(&ctx, command)?,
     };
     print_output(&value, cli.json).map_err(CliError::runtime)?;
     Ok(EXIT_SUCCESS)
@@ -764,177 +581,148 @@ fn should_run_auto_update() -> bool {
     !cfg!(debug_assertions) && std::env::var_os("FINI_DISABLE_AUTO_UPDATE").is_none()
 }
 
-/// Writes one change of quest `id` and its outbox rows in one transaction
-/// (docs/db.md, rules 4-6), as the app's `write_change` does, then keeps the
-/// reminder in step. Returns the quest as the command shows it.
-fn write_change(
+/// The repository persists Loro first, then device rows. The CLI starts no notifications.
+fn update_quest_change(
     ctx: &CliContext,
-    conn: &mut SqliteConnection,
-    id: &str,
-    write: impl FnOnce(&mut SqliteConnection) -> Result<QuestChange, String>,
+    change: impl FnOnce(&QuestRepository) -> Result<QuestChange, String>,
 ) -> CliResult<Value> {
-    let quest = conn
-        .write_transaction(|conn| {
-            let previous_space_id = QuestRepository::new(conn).get(id)?.space_id;
-            let change = write(conn)?;
-            OutboxRepository::new(conn).record_change(
-                ctx.device_id(),
-                &previous_space_id,
-                &change,
-            )?;
-            Ok(change.quest)
+    let quest = change(&ctx.quests).map_err(CliError::from_string)?.quest;
+    update_reminders(ctx, &quest.id)?;
+    to_json(quest)
+}
+
+fn update_reminders(ctx: &CliContext, quest_id: &str) -> CliResult<()> {
+    ctx.reminder_service()
+        .update_reminders(quest_id)
+        .map_err(|err| {
+            CliError::runtime(format!(
+                "quest {quest_id} changed, but its reminder update failed: {err}"
+            ))
         })
-        .map_err(CliError::from_string)?;
-    refresh_cli_reminder(conn, &quest.id);
-    serde_json::to_value(quest).map_err(|e| CliError::runtime(e.to_string()))
 }
 
-/// The reminder rows follow the quest: a one-time quest as it is; a
-/// repeating quest's next open occurrence on which it is still to come
-/// (ADR-0012 D9).
-fn refresh_cli_reminder(conn: &mut diesel::sqlite::SqliteConnection, quest_id: &str) {
-    let target = (|| -> Result<Option<crate::models::Quest>, String> {
-        if QuestRepository::new(conn).is_repeating(quest_id)? {
-            return ReminderService::new(conn).armed_day(quest_id);
-        }
-        QuestRepository::new(conn).get(quest_id).map(Some)
-    })();
-    match target {
-        Ok(Some(quest)) => sync_reminder_rows(conn, &quest),
-        Ok(None) => {
-            let _ = ReminderService::new(conn).delete_for_quest(quest_id);
-        }
-        Err(_) => {}
-    }
-}
-
-fn handle_focus(ctx: &CliContext, command: FocusCommand) -> CliResult<Value> {
-    let mut conn = ctx.open_db()?;
+fn receive_focus(ctx: &CliContext, command: FocusCommand) -> CliResult<Value> {
     match command {
-        FocusCommand::Get => {
-            let quest = QuestRepository::new(&mut conn)
+        FocusCommand::Get => to_json(
+            ctx.quests
                 .focus(chrono::Utc::now())
-                .map_err(CliError::runtime)?;
-            quest
-                .map(|quest| {
-                    serde_json::to_value(quest).map_err(|e| CliError::runtime(e.to_string()))
-                })
-                .transpose()
-                .map(|value| value.unwrap_or(Value::Null))
-        }
+                .map_err(CliError::runtime)?,
+        ),
         FocusCommand::Set(args) => {
             let trigger = if args.trigger.as_deref() == Some("reminder") {
                 "reminder"
             } else {
                 "manual"
             };
-            let quest = QuestRepository::new(&mut conn)
-                .set_focus(&args.quest_id, trigger)
-                .map_err(CliError::from_string)?;
-            serde_json::to_value(quest).map_err(|e| CliError::runtime(e.to_string()))
+            to_json(
+                ctx.quests
+                    .set_focus(&args.quest_id, trigger)
+                    .map_err(CliError::from_string)?,
+            )
         }
     }
 }
 
-fn handle_quest(ctx: &CliContext, command: QuestCommand) -> CliResult<Value> {
-    let mut conn = ctx.open_db()?;
+fn receive_quest(ctx: &CliContext, command: QuestCommand) -> CliResult<Value> {
     match command {
         QuestCommand::List(args) => {
-            let status = args.status.unwrap_or_else(|| "active".to_string());
-            let quests: Vec<_> = sort_quests_for_list(
-                QuestRepository::new(&mut conn)
-                    .all()
-                    .map_err(CliError::from_string)?,
-            )
-            .into_iter()
-            .filter(|quest| quest.status == status)
-            .filter(|quest| {
-                args.space_id
-                    .as_ref()
-                    .map(|id| &quest.space_id == id)
-                    .unwrap_or(true)
-            })
-            .collect();
+            let mut input = ListQuestsInput::default();
+            input.filter.status = args
+                .status
+                .or_else(|| (args.deleted == "exclude").then(|| "active".to_string()));
+            input.filter.space_ids = args.space_id.into_iter().collect();
+            input.filter.text = args.text;
+            input.filter.deleted = match args.deleted.as_str() {
+                "only" => Deleted::Only,
+                "include" => Deleted::Include,
+                _ => Deleted::Exclude,
+            };
+            let quests = ctx.quests.list(input).map_err(CliError::from_string)?;
             Ok(json!({ "quests": quests }))
         }
-        QuestCommand::Get(args) => serde_json::to_value(
-            QuestRepository::new(&mut conn)
+        QuestCommand::Get(args) => to_json(
+            ctx.quests
                 .resolved(&args.id)
                 .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string())),
+        ),
         QuestCommand::Create(args) => {
-            // A checklist quest stores its checklist in the same `description` field as prose
-            // quests — `is_checklist` just tells the app to parse/render it as a task list
-            // instead of free text (issue #128; --checklist and --item are exclusive with
-            // --description at the arg level, see QuestCreateArgs).
-            let (description, is_checklist) = if !args.items.is_empty() {
-                let mut md: Option<String> = None;
-                for item in &args.items {
-                    md = Some(crate::models::checklist::add_item(md.as_deref(), item));
-                }
-                (md, true)
-            } else if let Some(checklist) = args.checklist {
-                (Some(normalize_cli_checklist(&checklist)), true)
+            let description = if !args.items.is_empty() {
+                Some(
+                    args.items
+                        .iter()
+                        .map(|item| format!("- [ ] {item}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
             } else {
-                (args.description, false)
+                args.checklist.or(args.description)
             };
-            let input = CreateQuestInput {
-                space_id: args.space_id.unwrap_or_else(|| "1".to_string()),
-                title: args.title,
-                description,
-                energy: crate::models::parse_energy_name(&args.energy)
-                    .expect("clap restricts --energy values"),
-                priority: crate::models::parse_priority_name(&args.priority)
-                    .expect("clap restricts --priority values"),
-                due: args.due,
-                due_time: args.due_time,
-                repeat_rule: args
-                    .repeat
-                    .as_deref()
-                    .filter(|repeat| *repeat != "null")
-                    .map(normalize_repeat_alias)
-                    .or(args.repeat_rule),
-                order_rank: None,
-                is_checklist,
-            };
-            let quest = conn
-                .write_transaction(|conn| {
-                    let quest = QuestRepository::new(conn).create(input)?;
-                    OutboxRepository::new(conn).record_quest(
-                        ctx.device_id(),
-                        &quest.space_id,
-                        &quest.id,
-                    )?;
-                    Ok(quest)
+            let is_checklist = description
+                .as_deref()
+                .is_some_and(|text| !crate::models::checklist::parse(text).is_empty());
+            let quest = ctx
+                .quests
+                .create(CreateQuestInput {
+                    space_id: args.space_id.unwrap_or_else(|| "1".to_string()),
+                    title: args.title,
+                    description,
+                    energy: crate::models::parse_energy_name(&args.energy)
+                        .expect("clap restricts energy"),
+                    priority: crate::models::parse_priority_name(&args.priority)
+                        .expect("clap restricts priority"),
+                    due: args.due,
+                    due_time: args.due_time,
+                    repeat_rule: args
+                        .repeat
+                        .as_deref()
+                        .filter(|repeat| *repeat != "null")
+                        .map(normalize_repeat_alias)
+                        .or(args.repeat_rule),
+                    order_rank: None,
+                    is_checklist,
                 })
                 .map_err(CliError::from_string)?;
-            refresh_cli_reminder(&mut conn, &quest.id);
-            serde_json::to_value(quest).map_err(|e| CliError::runtime(e.to_string()))
+            update_reminders(ctx, &quest.id)?;
+            to_json(quest)
         }
-        QuestCommand::Update(args) => update_quest_from_cli(ctx, &mut conn, args),
-        QuestCommand::Complete(args) => update_quest_status(ctx, &mut conn, args.id, "completed"),
-        QuestCommand::Abandon(args) => update_quest_status(ctx, &mut conn, args.id, "abandoned"),
+        QuestCommand::Update(args) => update_quest(ctx, args),
+        QuestCommand::Complete(args) => update_quest_status(ctx, args.id, "completed"),
+        QuestCommand::Abandon(args) => update_quest_status(ctx, args.id, "abandoned"),
         QuestCommand::Delete(args) => {
-            conn.write_transaction(|conn| {
-                let quest = QuestRepository::new(conn).get(&args.id)?;
-                OutboxRepository::new(conn).emit_sync_event(
-                    ctx.device_id(),
-                    "quest",
-                    &args.id,
-                    &quest.space_id,
-                    "delete",
-                    None,
-                )?;
-                QuestRepository::new(conn).delete(&args.id).map(|_| ())
-            })
-            .map_err(CliError::from_string)?;
-            let _ = ReminderService::new(&mut conn).delete_for_quest(&args.id);
+            ctx.quests.delete(&args.id).map_err(CliError::from_string)?;
+            // The service reads the stored key and keeps a soft-deleted quest's reminder rows.
+            update_reminders(ctx, &args.id)?;
             Ok(json!({ "deleted": true, "id": args.id }))
         }
-        QuestCommand::History => {
-            let mut quests: Vec<_> = QuestRepository::new(&mut conn)
-                .all()
+        QuestCommand::Restore(args) => {
+            ctx.quests
+                .restore(&args.id)
+                .map_err(CliError::from_string)?;
+            update_reminders(ctx, &args.id)?;
+            to_json(
+                ctx.quests
+                    .resolved(&args.id)
+                    .map_err(CliError::from_string)?,
+            )
+        }
+        QuestCommand::Purge => {
+            let purged = ctx.quests.purge().map_err(CliError::from_string)?;
+            for id in &purged {
+                update_reminders(ctx, id)?;
+            }
+            Ok(json!({ "purged": purged }))
+        }
+        QuestCommand::History(args) => {
+            if let (Some(id), Some(field)) = (args.id, args.field) {
+                let history = ctx
+                    .quests
+                    .list_history(&id, &field)
+                    .map_err(CliError::from_string)?;
+                return Ok(json!({ "quest_id": id, "field": field, "history": history }));
+            }
+            let mut quests: Vec<_> = ctx
+                .quests
+                .list(ListQuestsInput::default())
                 .map_err(CliError::from_string)?
                 .into_iter()
                 .filter(|quest| quest.status != "active")
@@ -946,95 +734,8 @@ fn handle_quest(ctx: &CliContext, command: QuestCommand) -> CliResult<Value> {
             });
             Ok(json!({ "quests": quests }))
         }
-        QuestCommand::ChecklistList(args) => {
-            let quest = QuestRepository::new(&mut conn)
-                .resolved(&args.quest_id)
-                .map_err(CliError::from_string)?;
-            let items = crate::models::checklist::parse_opt(quest.description.as_deref());
-            Ok(
-                json!({ "quest_id": args.quest_id, "is_checklist": quest.is_checklist, "items": items }),
-            )
-        }
-        QuestCommand::ChecklistAdd(args) => write_change(ctx, &mut conn, &args.quest_id, |conn| {
-            QuestRepository::new(conn).add_checklist_item(
-                &args.quest_id,
-                &args.text,
-                EditScope::All,
-                Some(ctx.device_id()),
-            )
-        }),
-        QuestCommand::ChecklistCheck(args) => {
-            write_change(ctx, &mut conn, &args.quest_id, |conn| {
-                QuestRepository::new(conn).toggle_checklist_item(
-                    &args.quest_id,
-                    &args.item_id,
-                    true,
-                    None,
-                )
-            })
-        }
-        QuestCommand::ChecklistUncheck(args) => {
-            write_change(ctx, &mut conn, &args.quest_id, |conn| {
-                QuestRepository::new(conn).toggle_checklist_item(
-                    &args.quest_id,
-                    &args.item_id,
-                    false,
-                    None,
-                )
-            })
-        }
-        QuestCommand::ChecklistEdit(args) => write_change(ctx, &mut conn, &args.quest_id, |conn| {
-            QuestRepository::new(conn).edit_checklist_item_text(
-                &args.quest_id,
-                &args.item_id,
-                &args.text,
-                EditScope::All,
-                Some(ctx.device_id()),
-            )
-        }),
-        QuestCommand::ChecklistRemove(args) => {
-            write_change(ctx, &mut conn, &args.quest_id, |conn| {
-                QuestRepository::new(conn).remove_checklist_item(
-                    &args.quest_id,
-                    &args.item_id,
-                    EditScope::All,
-                    Some(ctx.device_id()),
-                )
-            })
-        }
-        QuestCommand::CompleteThroughToday(args) => {
-            write_change(ctx, &mut conn, &args.id, |conn| {
-                QuestRepository::new(conn).complete_through_today(&args.id, Some(ctx.device_id()))
-            })
-        }
-        QuestCommand::ChecklistActivity(args) => {
-            let activity = QuestRepository::new(&mut conn)
-                .get_checklist_activity(&args.quest_id)
-                .map_err(CliError::from_string)?;
-            Ok(json!({ "quest_id": args.quest_id, "activity": activity }))
-        }
-        QuestCommand::ChecklistSetTemplate(args) => {
-            let scope = if args.scope == "future" {
-                EditScope::All
-            } else {
-                EditScope::Day
-            };
-            // Text-matching lines keep the ids of the quest's template, so an
-            // unchanged item keeps its identity (and its ticks on open days).
-            let template = QuestRepository::new(&mut conn)
-                .get(&args.quest_id)
-                .map_err(CliError::from_string)?
-                .description;
-            let normalized_checklist =
-                normalize_future_template(&args.checklist, template.as_deref());
-            write_change(ctx, &mut conn, &args.quest_id, |conn| {
-                QuestRepository::new(conn).set_checklist(
-                    &args.quest_id,
-                    &normalized_checklist,
-                    scope,
-                    Some(ctx.device_id()),
-                )
-            })
+        QuestCommand::CompleteOpenDays(args) => {
+            update_quest_change(ctx, |quests| quests.complete_open_days(&args.id, None))
         }
     }
 }
@@ -1053,140 +754,78 @@ fn normalize_repeat_alias(value: &str) -> String {
             json!({ "preset": preset }).to_string()
         }
         "null" => "null".to_string(),
-        _ => unreachable!("clap restricts --repeat to supported aliases"),
+        _ => unreachable!("clap restricts repeat presets"),
     }
 }
 
-fn normalize_cli_checklist(value: &str) -> String {
-    crate::models::checklist::serialize(&crate::models::checklist::parse(value))
-}
-
-/// Like `normalize_cli_checklist`, but for `checklist-set-template --scope future`:
-/// the documented raw-text input (`'- [ ] headphones'`, no `<!--k=...-->` tokens) would otherwise
-/// get a fresh random id per line, which `reconcile_future_scope` then can't match against the
-/// series template's existing item ids — silently resetting an already-checked item back to
-/// unchecked even though the user only meant to keep it. Reuse the series template's id for
-/// any line whose text exactly matches an existing item, so unchanged lines keep their identity.
-fn normalize_future_template(raw: &str, series_template_checklist: Option<&str>) -> String {
-    use std::collections::{HashMap, VecDeque};
-
-    let existing = crate::models::checklist::parse_opt(series_template_checklist);
-    // A queue per text, not a single id: two existing items can share the same text, and two raw
-    // lines can too. Popping one id per match pairs them up one-to-one in original order instead
-    // of handing every matching line the same id (which would give duplicate items the same
-    // <!--k=id--> token — breaking per-item identity for both removal-by-id and sync merge).
-    let mut existing_by_text: HashMap<&str, VecDeque<&str>> = HashMap::new();
-    for item in &existing {
-        existing_by_text
-            .entry(item.text.as_str())
-            .or_default()
-            .push_back(item.id.as_str());
-    }
-
-    let items: Vec<crate::models::checklist::ChecklistItem> = crate::models::checklist::parse(raw)
-        .into_iter()
-        .map(|mut item| {
-            if let Some(existing_id) = existing_by_text
-                .get_mut(item.text.as_str())
-                .and_then(VecDeque::pop_front)
-            {
-                item.id = existing_id.to_string();
-            }
-            item
-        })
-        .collect();
-    crate::models::checklist::serialize(&items)
-}
-
-fn update_quest_from_cli(
-    ctx: &CliContext,
-    conn: &mut diesel::sqlite::SqliteConnection,
-    args: QuestUpdateArgs,
-) -> CliResult<Value> {
+fn update_quest(ctx: &CliContext, args: QuestUpdateArgs) -> CliResult<Value> {
     let placement = args.placement();
-    let description = parse_nullable_quest_patch(args.description);
-    let due = parse_nullable_quest_patch(args.due);
-    let due_time = parse_nullable_quest_patch(args.due_time);
-    let repeat_rule = parse_nullable_quest_patch(
-        args.repeat
-            .as_deref()
-            .map(normalize_repeat_alias)
-            .or(args.repeat_rule),
-    );
-    let input = UpdateQuestInput {
-        space_id: args.space_id,
-        title: args.title,
-        description: None,
-        status: args.status.clone(),
-        energy: args.energy.as_deref().map(|value| {
-            crate::models::parse_energy_name(value).expect("clap restricts --energy values")
-        }),
-        priority: args.priority.as_deref().map(|value| {
-            crate::models::parse_priority_name(value).expect("clap restricts --priority values")
-        }),
-        due: None,
-        due_time: None,
-        repeat_rule: None,
-        is_checklist: None,
-    };
+    if let Some(placement) = &placement {
+        ctx.quests
+            .is_placement_valid(&args.id, placement)
+            .map_err(CliError::from_string)?;
+    }
     let patch = QuestUpdatePatch {
-        input,
-        description,
-        due,
-        due_time,
-        repeat_rule,
+        input: UpdateQuestInput {
+            space_id: args.space_id,
+            title: args.title,
+            description: None,
+            status: args.status.clone(),
+            energy: args.energy.as_deref().map(|value| {
+                crate::models::parse_energy_name(value).expect("clap restricts energy")
+            }),
+            priority: args.priority.as_deref().map(|value| {
+                crate::models::parse_priority_name(value).expect("clap restricts priority")
+            }),
+            due: None,
+            due_time: None,
+            repeat_rule: None,
+            is_checklist: None,
+        },
+        description: parse_nullable_quest_patch(args.description),
+        due: parse_nullable_quest_patch(args.due),
+        due_time: parse_nullable_quest_patch(args.due_time),
+        repeat_rule: parse_nullable_quest_patch(
+            args.repeat
+                .as_deref()
+                .map(normalize_repeat_alias)
+                .or(args.repeat_rule),
+        ),
     };
-    // The field change and the move are one transaction: a move that
-    // cannot be done (a missing neighbour, the quest itself) leaves the
-    // fields as they were, also the day that a completion would close.
-    let quest = conn
-        .write_transaction(|conn| {
-            if let Some(placement) = &placement {
-                QuestRepository::new(conn).check_placement(&args.id, placement)?;
-            }
-            let previous_space_id = QuestRepository::new(conn).get(&args.id)?.space_id;
-            let change = QuestRepository::new(conn).update(
-                &args.id,
-                patch,
-                EditScope::All,
-                None,
-                Some(ctx.device_id()),
-            )?;
-            if args.trigger_reminder_focus {
-                append_focus_history(conn, &change.quest.id, &change.quest.space_id, "reminder")?;
-            } else if args.set_focus
-                || args.status.as_deref() == Some("active")
-                || change.restore_should_focus
-            {
-                append_focus_history(conn, &change.quest.id, &change.quest.space_id, "manual")?;
-            }
-            // Move before the change is recorded, so that the outbox has
-            // the final row of the quest once and no row with its old rank.
-            let mut moved_rows = Vec::new();
-            if let Some(placement) = &placement {
-                moved_rows = QuestRepository::new(conn).move_quest(&args.id, placement)?;
-                // `record_change` records the moved row only when the field
-                // change wrote it (a closed day of a repeating quest does not).
-                moved_rows.retain(|quest_id| *quest_id != args.id || !change.quest_row_changed);
-            }
-            OutboxRepository::new(conn).record_change(
-                ctx.device_id(),
-                &previous_space_id,
-                &change,
-            )?;
-            OutboxRepository::new(conn).record_quests(ctx.device_id(), &moved_rows)?;
-            let mut quest = change.quest;
-            quest.order_rank = QuestRepository::new(conn).get(&args.id)?.order_rank;
-            Ok(quest)
-        })
+    let change = ctx
+        .quests
+        .update(&args.id, patch, EditScope::All, None, None)
         .map_err(CliError::from_string)?;
-    refresh_cli_reminder(conn, &quest.id);
-    serde_json::to_value(quest).map_err(|e| CliError::runtime(e.to_string()))
+    // These are separate durable edits, not one SQLite transaction over a space doc.
+    // Update reminders before any later operation that can fail.
+    update_reminders(ctx, &change.quest.id)?;
+    if args.trigger_reminder_focus {
+        ctx.quests
+            .record_focus_history(&change.quest.id, &change.quest.space_id, "reminder", None)
+            .map_err(CliError::from_string)?;
+    } else if args.set_focus
+        || args.status.as_deref() == Some("active")
+        || change.restore_should_focus
+    {
+        ctx.quests
+            .record_focus_history(&change.quest.id, &change.quest.space_id, "manual", None)
+            .map_err(CliError::from_string)?;
+    }
+    let mut quest = change.quest;
+    if let Some(placement) = &placement {
+        ctx.quests
+            .move_quest(&quest.id, placement)
+            .map_err(CliError::from_string)?;
+        quest.order_rank = ctx
+            .quests
+            .get(&quest.id)
+            .map_err(CliError::from_string)?
+            .order_rank;
+    }
+    to_json(quest)
 }
 
 impl QuestUpdateArgs {
-    /// The move that `--before`, `--after`, `--top` or `--bottom` gives
-    /// (clap lets only one of them through).
     fn placement(&self) -> Option<QuestPlacement> {
         if let Some(id) = &self.before {
             return Some(QuestPlacement::Before(id.clone()));
@@ -1201,15 +840,9 @@ impl QuestUpdateArgs {
     }
 }
 
-fn update_quest_status(
-    ctx: &CliContext,
-    conn: &mut diesel::sqlite::SqliteConnection,
-    id: String,
-    status: &str,
-) -> CliResult<Value> {
-    update_quest_from_cli(
+fn update_quest_status(ctx: &CliContext, id: String, status: &str) -> CliResult<Value> {
+    update_quest(
         ctx,
-        conn,
         QuestUpdateArgs {
             id,
             title: None,
@@ -1232,33 +865,24 @@ fn update_quest_status(
     )
 }
 
-fn sync_reminder_rows(conn: &mut diesel::sqlite::SqliteConnection, quest: &crate::models::Quest) {
-    let _ = ReminderService::new(conn).reconcile(quest);
-}
-
-fn handle_space(ctx: &CliContext, command: SpaceCommand) -> CliResult<Value> {
-    let mut conn = ctx.open_db()?;
+fn receive_space(ctx: &CliContext, command: SpaceCommand) -> CliResult<Value> {
     match command {
-        SpaceCommand::List => Ok(json!({
-            "spaces": SpaceRepository::new(&mut conn).list().map_err(CliError::from_string)?
-        })),
+        SpaceCommand::List => {
+            Ok(json!({ "spaces": ctx.spaces.list().map_err(CliError::from_string)? }))
+        }
         SpaceCommand::Create(args) => {
-            let item_order = SpaceRepository::new(&mut conn)
-                .list()
-                .map(|spaces| spaces.len() as i64)
-                .unwrap_or(0);
-            serde_json::to_value(
-                SpaceRepository::new(&mut conn)
+            let item_order = ctx.spaces.list().map_err(CliError::from_string)?.len() as i64;
+            to_json(
+                ctx.spaces
                     .create(CreateSpaceInput {
                         name: args.name,
                         item_order,
                     })
                     .map_err(CliError::from_string)?,
             )
-            .map_err(|e| CliError::runtime(e.to_string()))
         }
-        SpaceCommand::Update(args) => serde_json::to_value(
-            SpaceRepository::new(&mut conn)
+        SpaceCommand::Update(args) => to_json(
+            ctx.spaces
                 .update(
                     &args.id,
                     UpdateSpaceInput {
@@ -1267,45 +891,56 @@ fn handle_space(ctx: &CliContext, command: SpaceCommand) -> CliResult<Value> {
                     },
                 )
                 .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string())),
+        ),
         SpaceCommand::Delete(args) => {
-            SpaceRepository::new(&mut conn)
-                .delete(&args.id)
-                .map_err(CliError::from_string)?;
+            let quest_ids: std::collections::BTreeSet<_> = ctx
+                .docs
+                .list_quests(&args.id)
+                .map_err(CliError::from_string)?
+                .into_iter()
+                .map(|quest| quest.id)
+                .collect();
+            ctx.spaces.delete(&args.id).map_err(CliError::from_string)?;
+            for id in quest_ids {
+                update_reminders(ctx, &id)?;
+            }
             Ok(json!({ "deleted": true, "id": args.id }))
         }
     }
 }
 
-fn handle_backup(ctx: &CliContext, command: BackupCommand) -> CliResult<Value> {
+fn receive_backup(ctx: &CliContext, command: BackupCommand) -> CliResult<Value> {
     match command {
-        BackupCommand::Export(args) => handle_export(ctx, args, "backup export"),
-        BackupCommand::Import(args) => serde_json::to_value(
+        BackupCommand::Export(args) => receive_export(ctx, args, "backup export"),
+        BackupCommand::Import(args) => to_json(
             backup::import_cli(
-                &mut *ctx.open_db()?,
+                &ctx.spaces,
+                &ctx.quests,
                 std::path::Path::new(&args.path),
                 args.force,
             )
             .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string())),
+        ),
     }
 }
 
-fn handle_export(ctx: &CliContext, args: BackupExportArgs, command_name: &str) -> CliResult<Value> {
+fn receive_export(
+    ctx: &CliContext,
+    args: BackupExportArgs,
+    command_name: &str,
+) -> CliResult<Value> {
     if args.all_spaces && !args.space_id.is_empty() {
         return Err(CliError::from_string(
             "cannot combine --all-spaces with --space-id".to_string(),
         ));
     }
-
-    let mut conn = ctx.open_db()?;
     let space_ids = if args.all_spaces {
-        crate::schema::spaces::table
-            .select(crate::schema::spaces::id)
-            .load::<String>(&mut conn)
-            .map_err(|e| CliError::runtime(e.to_string()))?
+        ctx.spaces
+            .list()
+            .map_err(CliError::from_string)?
+            .into_iter()
+            .map(|space| space.id)
+            .collect()
     } else if args.space_id.is_empty() {
         return Err(CliError::from_string(format!(
             "{command_name} requires --space-id or --all-spaces"
@@ -1313,61 +948,41 @@ fn handle_export(ctx: &CliContext, args: BackupExportArgs, command_name: &str) -
     } else {
         args.space_id
     };
-
-    serde_json::to_value(
-        backup::export_backup(&mut conn, std::path::Path::new(&args.path), &space_ids)
+    to_json(
+        backup::export_backup(&ctx.spaces, std::path::Path::new(&args.path), &space_ids)
             .map_err(CliError::from_string)?,
     )
-    .map_err(|e| CliError::runtime(e.to_string()))
 }
 
-fn handle_import(args: &BackupInspectArgs) -> CliResult<Value> {
+fn receive_import(args: &BackupInspectArgs) -> CliResult<Value> {
     if !args.map_space.is_empty() && !args.verify && !args.dry_run {
         return Err(CliError::from_string(
             "--map-space requires --verify or --dry-run".to_string(),
         ));
     }
-
     if args.inspect {
-        return serde_json::to_value(
-            backup::inspect_backup(std::path::Path::new(&args.path))
-                .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string()));
+        return to_json(
+            backup::open_backup(std::path::Path::new(&args.path)).map_err(CliError::from_string)?,
+        );
     }
-
     if args.verify || args.dry_run {
-        let db_path = db_default_path();
-        if !db_path.is_file() {
-            return Err(CliError::runtime(format!(
-                "local database does not exist: {}",
-                db_path.display()
-            )));
-        }
-        let mut conn = SqliteConnection::establish(
-            db_path
-                .to_str()
-                .ok_or_else(|| CliError::runtime("database path is not UTF-8"))?,
-        )
-        .map_err(|err| CliError::runtime(format!("failed to open local database: {err}")))?;
-        conn.batch_execute("PRAGMA query_only = ON;")
-            .map_err(|err| {
-                CliError::runtime(format!("failed to make local database read-only: {err}"))
-            })?;
+        let ctx = CliContext::read_only()?;
         let mappings = parse_backup_space_mappings(&args.map_space)?;
-        let preflight =
-            backup::preflight_import(&mut conn, std::path::Path::new(&args.path), &mappings)
-                .map_err(CliError::from_string)?;
-        let output = if args.dry_run {
-            serde_json::to_value(backup::BackupImportDryRunPlan::from_preflight(preflight))
+        let preflight = backup::compare_import(
+            &ctx.spaces,
+            &ctx.quests,
+            std::path::Path::new(&args.path),
+            &mappings,
+        )
+        .map_err(CliError::from_string)?;
+        return if args.dry_run {
+            to_json(backup::BackupImportDryRunPlan::from_preflight(preflight))
         } else {
-            serde_json::to_value(preflight)
+            to_json(preflight)
         };
-        return output.map_err(|e| CliError::runtime(e.to_string()));
     }
-
     Err(CliError::from_string(
-        "import requires --inspect, --verify, or --dry-run; mutation modes are not available yet"
+        "import requires --inspect, --verify, or --dry-run; use backup import to write data"
             .to_string(),
     ))
 }
@@ -1377,7 +992,6 @@ fn parse_backup_space_mappings(
 ) -> CliResult<Vec<backup::BackupSpaceMappingInput>> {
     let mut backup_space_ids = std::collections::HashSet::new();
     let mut mappings = Vec::with_capacity(values.len());
-
     for value in values {
         let (backup_space_id, mapping) = value.split_once('=').ok_or_else(|| {
             CliError::from_string(
@@ -1411,7 +1025,7 @@ fn parse_backup_space_mappings(
         })?;
         if local_space_id.is_empty() {
             return Err(CliError::from_string(
-                "--map-space existing local space ID must not be empty".to_string(),
+                "--map-space local space ID must not be empty".to_string(),
             ));
         }
         mappings.push(backup::BackupSpaceMappingInput {
@@ -1420,21 +1034,19 @@ fn parse_backup_space_mappings(
             local_space_id: Some(local_space_id.to_string()),
         });
     }
-
     Ok(mappings)
 }
 
-fn handle_reminder(ctx: &CliContext, command: ReminderCommand) -> CliResult<Value> {
-    let mut conn = ctx.open_db()?;
+fn receive_reminder(ctx: &CliContext, command: ReminderCommand) -> CliResult<Value> {
+    let reminders = ctx.reminder_service();
     match command {
-        ReminderCommand::List(args) => serde_json::to_value(
-            ReminderService::new(&mut conn)
-                .list_for_quest(&args.quest_id)
+        ReminderCommand::List(args) => to_json(
+            reminders
+                .list(&args.quest_id)
                 .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string())),
-        ReminderCommand::Create(args) => serde_json::to_value(
-            ReminderService::new(&mut conn)
+        ),
+        ReminderCommand::Create(args) => to_json(
+            reminders
                 .create(CreateReminderInput {
                     quest_id: args.quest_id,
                     kind: args.kind,
@@ -1442,246 +1054,145 @@ fn handle_reminder(ctx: &CliContext, command: ReminderCommand) -> CliResult<Valu
                     due_at_utc: args.due_at_utc,
                 })
                 .map_err(CliError::from_string)?,
-        )
-        .map_err(|e| CliError::runtime(e.to_string())),
+        ),
         ReminderCommand::Delete(args) => {
-            ReminderService::new(&mut conn)
-                .delete(&args.id)
-                .map_err(CliError::from_string)?;
+            reminders.delete(&args.id).map_err(CliError::from_string)?;
             Ok(json!({ "deleted": true, "id": args.id }))
         }
     }
 }
 
 fn to_json<T: serde::Serialize>(value: T) -> CliResult<Value> {
-    serde_json::to_value(value).map_err(|e| CliError::runtime(e.to_string()))
+    serde_json::to_value(value).map_err(|err| CliError::runtime(err.to_string()))
 }
 
-/// An arm that does SQL takes its own connection; an arm that calls a
-/// service lets the service take one (docs/db.md, rule 2).
-fn handle_device(ctx: &CliContext, command: DeviceCommand) -> CliResult<Value> {
-    let devices = &ctx.devices;
-    let value = match command {
-        DeviceCommand::Identity => to_json(devices.identity())?,
-        DeviceCommand::AddMode { command } => {
-            let on = matches!(command, DeviceAddModeCommand::Enter);
-            devices
-                .set_add_device_mode(on, true)
-                .map_err(CliError::from_string)?;
-            json!({ "ok": true })
-        }
-        DeviceCommand::Discovery | DeviceCommand::Presence => to_json(devices.heard_devices())?,
-        DeviceCommand::Pair { command } => handle_device_pair(ctx, command)?,
+fn receive_device(ctx: &CliContext, command: DeviceCommand) -> CliResult<Value> {
+    match command {
+        DeviceCommand::Identity => to_json(
+            ctx.devices
+                .update_identity(&ctx.app_data_dir)
+                .map_err(CliError::from_string)?,
+        ),
         DeviceCommand::Paired { command } => match command {
             DevicePairedCommand::List => {
-                to_json(devices.paired_devices().map_err(CliError::from_string)?)?
+                to_json(ctx.devices.list().map_err(CliError::from_string)?)
             }
-            DevicePairedCommand::Save(args) => to_json(
-                devices
-                    .save_paired_device(
-                        &mut *ctx.open_db()?,
+            DevicePairedCommand::Save(args) => {
+                let device = ctx
+                    .devices
+                    .update(
                         &args.peer_device_id,
                         &args.display_name,
-                        None,
-                        false,
-                        None,
-                        args.endpoint_id,
-                    )
-                    .map_err(CliError::from_string)?,
-            )?,
-            DevicePairedCommand::UpdateLastSeen(args) => {
-                devices
-                    .update_last_seen(
-                        &mut *ctx.open_db()?,
-                        &args.peer_device_id,
-                        &args.last_seen_at,
+                        args.endpoint_id.as_deref(),
                     )
                     .map_err(CliError::from_string)?;
-                json!({ "ok": true })
+                ctx.channels
+                    .update(
+                        &args.peer_device_id,
+                        crate::models::channel::ChannelKind::Network,
+                        true,
+                        None,
+                    )
+                    .map_err(CliError::from_string)?;
+                if ctx
+                    .channels
+                    .find(
+                        &args.peer_device_id,
+                        crate::models::channel::ChannelKind::Bluetooth,
+                    )
+                    .is_none()
+                {
+                    ctx.channels
+                        .update(
+                            &args.peer_device_id,
+                            crate::models::channel::ChannelKind::Bluetooth,
+                            false,
+                            None,
+                        )
+                        .map_err(CliError::from_string)?;
+                }
+                to_json(device)
+            }
+            DevicePairedCommand::UpdateLastSeen(args) => {
+                ctx.devices
+                    .set_last_seen(&args.peer_device_id, &args.last_seen_at)
+                    .map_err(CliError::from_string)?;
+                Ok(json!({ "ok": true }))
             }
             DevicePairedCommand::Unpair(args) => {
-                devices
-                    .unpair(&mut *ctx.open_db()?, &args.peer_device_id)
+                ctx.devices
+                    .delete(&args.peer_device_id)
                     .map_err(CliError::from_string)?;
-                json!({ "ok": true })
+                Ok(json!({ "ok": true }))
             }
         },
-        DeviceCommand::Updates { command } => match command {
-            DeviceUpdatesCommand::ConsumeSpaceMapping => {
-                to_json(ctx.space_sync.take_space_mapping_updates())?
-            }
-        },
-        DeviceCommand::Debug { command } => match command {
-            DeviceDebugCommand::Status => {
-                to_json(devices.debug_status().map_err(CliError::from_string)?)?
-            }
-        },
-    };
-    Ok(value)
-}
-
-fn handle_device_pair(ctx: &CliContext, command: DevicePairCommand) -> CliResult<Value> {
-    let devices = &ctx.devices;
-    let value = match command {
-        DevicePairCommand::Send(args) => {
-            devices
-                .send_pair_request(DevicePairRequestInput {
-                    request_id: args.request_id,
-                    to_device_id: args.to_device_id,
-                    to_addr: args.to_addr,
-                    to_ws_port: args.to_ws_port,
-                    to_endpoint_id: args.to_endpoint_id,
-                })
-                .map_err(CliError::from_string)?;
-            json!({ "ok": true })
-        }
-        DevicePairCommand::Incoming => {
-            to_json(devices.incoming_requests().map_err(CliError::from_string)?)?
-        }
-        DevicePairCommand::OutgoingUpdates => {
-            to_json(devices.outgoing_updates().map_err(CliError::from_string)?)?
-        }
-        DevicePairCommand::OutgoingCompletions => to_json(
-            devices
-                .outgoing_completions()
-                .map_err(CliError::from_string)?,
-        )?,
-        DevicePairCommand::Accept(args) => to_json(
-            devices
-                .accept_pair_request(DevicePairRequestAckInput {
-                    request_id: args.request_id,
-                })
-                .map_err(CliError::from_string)?,
-        )?,
-        DevicePairCommand::Complete(args) => {
-            devices
-                .complete_pair_request(DevicePairRequestAckInput {
-                    request_id: args.request_id,
-                })
-                .map_err(CliError::from_string)?;
-            json!({ "ok": true })
-        }
-        DevicePairCommand::Acknowledge(args) => {
-            devices
-                .acknowledge_pair_request(DevicePairRequestAckInput {
-                    request_id: args.request_id,
-                })
-                .map_err(CliError::from_string)?;
-            json!({ "ok": true })
-        }
-    };
-    Ok(value)
-}
-
-/// As `handle_device`: `tick` takes its own connections.
-fn handle_sync(ctx: &CliContext, command: SyncCommand) -> CliResult<Value> {
-    let space_sync = &ctx.space_sync;
-    let value = match command {
-        SyncCommand::Mappings { command } => match command {
-            SyncMappingsCommand::List(args) => to_json(
-                space_sync
-                    .list_mappings(&mut *ctx.open_db()?, &args.peer_device_id)
-                    .map_err(CliError::from_string)?,
-            )?,
-            SyncMappingsCommand::Update(args) => to_json(
-                space_sync
-                    .update_mappings(
-                        &mut *ctx.open_db()?,
-                        &args.peer_device_id,
-                        args.mapped_space_id,
-                    )
-                    .map_err(CliError::from_string)?,
-            )?,
-            SyncMappingsCommand::ApplyRemote(args) => to_json(
-                space_sync
-                    .apply_remote_mappings(
-                        &mut *ctx.open_db()?,
-                        &args.peer_device_id,
-                        args.mapped_space_id,
-                        Vec::new(),
-                    )
-                    .map_err(CliError::from_string)?,
-            )?,
-            SyncMappingsCommand::ResolveCustom(args) => to_json(
-                space_sync
-                    .resolve_custom_space_mapping(
-                        &mut *ctx.open_db()?,
-                        &args.peer_device_id,
-                        args.space_id,
-                        args.space_name,
-                        parse_space_resolution_mode(&args.mode)?,
-                        args.existing_local_space_id,
-                    )
-                    .map_err(CliError::from_string)?,
-            )?,
-        },
-        SyncCommand::Tick { peer_device_id } => {
-            let result = space_sync.tick().map_err(CliError::from_string)?;
-            if let Some(peer_id) = peer_device_id {
-                let peers: Vec<Value> = result
-                    .peers
-                    .iter()
-                    .filter(|peer| peer.peer_device_id == peer_id)
-                    .map(|peer| serde_json::to_value(peer).unwrap_or(Value::Null))
-                    .collect();
-                json!({
-                    "sent_events": result.sent_events,
-                    "applied_events": result.applied_events,
-                    "received_acks": result.received_acks,
-                    "peers": peers,
-                    "ticked_at": result.ticked_at,
-                })
-            } else {
-                to_json(result)?
-            }
-        }
-        SyncCommand::Status { peer_device_id } => to_json(
-            space_sync
-                .status(&mut *ctx.open_db()?, peer_device_id)
-                .map_err(CliError::from_string)?,
-        )?,
-    };
-    Ok(value)
-}
-
-fn parse_space_resolution_mode(value: &str) -> CliResult<SpaceResolutionMode> {
-    match value {
-        "create_new" => Ok(SpaceResolutionMode::CreateNew),
-        "use_existing" => Ok(SpaceResolutionMode::UseExisting),
-        _ => Err(CliError::from_string(
-            "mode must be create_new or use_existing".to_string(),
-        )),
     }
 }
 
-fn handle_settings(ctx: &CliContext, command: SettingsCommand) -> CliResult<Value> {
-    let mut conn = ctx.open_db()?;
-    let value = match command {
+/// Read local mapping state only. The CLI cannot report the app's live peer vectors.
+fn receive_sync(ctx: &CliContext, command: SyncCommand) -> CliResult<Value> {
+    match command {
+        SyncCommand::Mappings {
+            command: SyncMappingsCommand::List(args),
+        } => to_json(
+            ctx.mappings
+                .active(&args.peer_device_id)
+                .map_err(CliError::from_string)?,
+        ),
+        SyncCommand::Status { peer_device_id } => {
+            let mut mapped_space_ids = Vec::new();
+            let mut last_synced_at_by_space = std::collections::BTreeMap::new();
+            let mut end_of_sync_at_by_space = std::collections::BTreeMap::new();
+            if let Some(peer_id) = &peer_device_id {
+                for (space_id, synced_at, ended_at, _enabled_at) in
+                    ctx.mappings.rows(peer_id).map_err(CliError::from_string)?
+                {
+                    if ended_at.is_none() {
+                        mapped_space_ids.push(space_id.clone());
+                        last_synced_at_by_space.insert(space_id, synced_at);
+                    } else {
+                        end_of_sync_at_by_space.insert(space_id, ended_at);
+                    }
+                }
+            }
+            let last_synced_at = last_synced_at_by_space.values().flatten().max().cloned();
+            Ok(json!({
+                "peer_device_id": peer_device_id,
+                "mapped_space_ids": mapped_space_ids,
+                "last_synced_at": last_synced_at,
+                "last_synced_at_by_space": last_synced_at_by_space,
+                "end_of_sync_at_by_space": end_of_sync_at_by_space,
+            }))
+        }
+    }
+}
+
+fn receive_settings(ctx: &CliContext, command: SettingsCommand) -> CliResult<Value> {
+    let mut conn = ctx.pool.get().map_err(CliError::runtime)?;
+    match command {
         SettingsCommand::ThemeGet => {
             let mode = settings::theme_mode(&mut conn).map_err(CliError::from_string)?;
-            json!({ "mode": mode.as_str() })
+            Ok(json!({ "mode": mode.as_str() }))
         }
         SettingsCommand::ThemeSet(args) => {
             let mode = ThemeMode::parse(&args.mode).ok_or_else(|| {
                 CliError::from_string("mode must be system, light, or dark".to_string())
             })?;
             let mode = settings::set_theme_mode(&mut conn, mode).map_err(CliError::from_string)?;
-            json!({ "mode": mode.as_str() })
+            Ok(json!({ "mode": mode.as_str() }))
         }
-        SettingsCommand::ThemeHint => json!({ "theme": settings::theme_hint(&mut conn) }),
-    };
-    Ok(value)
+        SettingsCommand::ThemeHint => Ok(json!({ "theme": settings::theme_hint(&mut conn) })),
+    }
 }
 
 #[allow(clippy::print_stdout, reason = "the CLI writes its result to stdout")]
 fn print_output(value: &Value, json: bool) -> Result<(), String> {
     if json {
-        let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(value).map_err(|err| err.to_string())?;
         println!("{text}");
-        return Ok(());
+    } else {
+        println!("{}", format_human_output(value));
     }
-
-    println!("{}", format_human_output(value));
     Ok(())
 }
 
@@ -1698,6 +1209,40 @@ fn format_human_output_lines(value: &Value) -> Vec<String> {
         }
         Value::Object(map) if map.get("ok").and_then(Value::as_bool) == Some(true) => {
             vec!["OK.".to_string()]
+        }
+        Value::Object(map) if map.contains_key("purged") => {
+            let items = map.get("purged").and_then(Value::as_array);
+            match items {
+                Some(items) if !items.is_empty() => items
+                    .iter()
+                    .map(|id| format!("Purged copy: {}", format_scalar(id)))
+                    .collect(),
+                _ => vec!["No quest copies to purge.".to_string()],
+            }
+        }
+        Value::Object(map) if map.contains_key("history") => {
+            let field = map
+                .get("field")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let items = map.get("history").and_then(Value::as_array);
+            match items {
+                Some(items) if !items.is_empty() => items
+                    .iter()
+                    .map(|quest| {
+                        let value = quest
+                            .get(field)
+                            .map(format_scalar)
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let at = quest
+                            .get("updated_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        format!("- {field}={value} ({at})")
+                    })
+                    .collect(),
+                _ => vec![format!("No earlier values for {field}.")],
+            }
         }
         Value::Object(map) if map.contains_key("quests") => {
             let items = map
@@ -1731,20 +1276,18 @@ fn format_human_output_lines(value: &Value) -> Vec<String> {
         }
         Value::Object(map) if is_quest_object(map) => vec![format_quest_summary(value, "Quest:")],
         Value::Object(map) if is_space_object(map) => vec![format_space_summary(value, "Space:")],
-        Value::Object(map) if map.contains_key("mode") => {
-            let mode = map
-                .get("mode")
+        Value::Object(map) if map.contains_key("mode") => vec![format!(
+            "Theme mode: {}",
+            map.get("mode")
                 .map(format_scalar)
-                .unwrap_or_else(|| "unknown".to_string());
-            vec![format!("Theme mode: {mode}")]
-        }
-        Value::Object(map) if map.contains_key("theme") => {
-            let theme = map
-                .get("theme")
+                .unwrap_or_else(|| "unknown".to_string())
+        )],
+        Value::Object(map) if map.contains_key("theme") => vec![format!(
+            "Theme hint: {}",
+            map.get("theme")
                 .map(format_scalar)
-                .unwrap_or_else(|| "unknown".to_string());
-            vec![format!("Theme hint: {theme}")]
-        }
+                .unwrap_or_else(|| "unknown".to_string())
+        )],
         Value::Array(items) => {
             if items.is_empty() {
                 vec!["No results.".to_string()]
@@ -1800,7 +1343,6 @@ fn format_generic_summary(value: &Value) -> String {
                 })
                 .take(4)
                 .collect();
-
             if fields.is_empty() {
                 format!("Result: {} fields.", map.len())
             } else {
@@ -1828,41 +1370,6 @@ fn format_scalar(value: &Value) -> String {
         Value::Array(items) => format_count("item", items.len()),
         Value::Object(map) => format!("{} fields", map.len()),
     }
-}
-
-/// The order of `fini quest list`: the active quests in the order of the
-/// UI lists (`Quest::list_order`, the same as `activeOrder` in
-/// src/stores/quest.ts), then the other quests, the newest change first.
-#[cfg(any(feature = "cli-plane", test))]
-pub(crate) fn sort_quests_for_list(mut loaded: Vec<Quest>) -> Vec<Quest> {
-    let now = Utc::now();
-    loaded.sort_by(|a, b| {
-        let a_active = a.status == "active";
-        let b_active = b.status == "active";
-        if a_active != b_active {
-            return b_active.cmp(&a_active);
-        }
-
-        if a_active {
-            return a.list_order(b, &now);
-        }
-
-        match (
-            parse_utc_timestamp(&a.updated_at),
-            parse_utc_timestamp(&b.updated_at),
-        ) {
-            (Some(a_updated), Some(b_updated)) if a_updated != b_updated => {
-                b_updated.cmp(&a_updated)
-            }
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            _ => b.updated_at.cmp(&a.updated_at),
-        }
-        .then_with(|| a.id.cmp(&b.id))
-        .then_with(|| b.due.cmp(&a.due))
-    });
-
-    loaded
 }
 
 #[cfg(test)]

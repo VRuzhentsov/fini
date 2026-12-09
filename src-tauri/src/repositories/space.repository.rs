@@ -1,53 +1,159 @@
-use diesel::prelude::*;
-use diesel::sqlite::SqliteConnection;
+use super::{DbDataSource, LocalWrite, SpaceDocDataSource};
+use crate::models::{CreateSpaceInput, Quest, QuestOccurrence, Reminder, Space, UpdateSpaceInput};
+use crate::services::db::utc_now;
+use std::{collections::HashSet, sync::Arc};
 
-use crate::models::{CreateSpaceInput, Space, UpdateSpaceInput};
-use crate::repositories::Repository;
-use crate::schema::spaces;
-
-pub struct SpaceRepository<'a> {
-    conn: &'a mut SqliteConnection,
+#[derive(Clone)]
+pub struct SpaceRepository {
+    docs: Arc<dyn SpaceDocDataSource>,
+    db: Arc<dyn DbDataSource>,
 }
-
-impl<'a> Repository<'a> for SpaceRepository<'a> {
-    fn new(conn: &'a mut SqliteConnection) -> Self {
-        Self { conn }
+impl SpaceRepository {
+    pub fn new(docs: Arc<dyn SpaceDocDataSource>, db: Arc<dyn DbDataSource>) -> Self {
+        Self { docs, db }
     }
-}
-
-impl SpaceRepository<'_> {
-    pub fn list(&mut self) -> Result<Vec<Space>, String> {
-        spaces::table
-            .select(Space::as_select())
-            .order(spaces::item_order.asc())
-            .load(self.conn)
-            .map_err(|e| e.to_string())
+    pub fn list(&self) -> Result<Vec<Space>, String> {
+        let meta = self.docs.list_spaces()?;
+        let rows = self.db.read(|db| db.list_spaces())?;
+        let mut result = Vec::new();
+        for mut row in rows {
+            if let Some(space) = meta.iter().find(|space| space.id == row.id) {
+                row.name = space.name.clone();
+                row.created_at = space.created_at.clone();
+                result.push(row);
+            }
+        }
+        Ok(result)
     }
-
-    pub fn create(&mut self, input: CreateSpaceInput) -> Result<Space, String> {
-        diesel::insert_into(spaces::table)
-            .values(&input)
-            .returning(Space::as_returning())
-            .get_result(self.conn)
-            .map_err(|e| e.to_string())
+    pub fn get(&self, id: &str) -> Result<Space, String> {
+        self.list()?
+            .into_iter()
+            .find(|space| space.id == id)
+            .ok_or_else(|| format!("space {id} not found"))
     }
-
-    pub fn update(&mut self, id: &str, input: UpdateSpaceInput) -> Result<Space, String> {
-        diesel::update(spaces::table.find(id))
-            .set(&input)
-            .execute(self.conn)
-            .map_err(|e| e.to_string())?;
-        spaces::table
-            .find(id)
-            .select(Space::as_select())
-            .first(self.conn)
-            .map_err(|e| e.to_string())
+    pub fn create(&self, input: CreateSpaceInput) -> Result<Space, String> {
+        let row = Space {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: input.name,
+            item_order: input.item_order,
+            created_at: utc_now(),
+        };
+        self.create_space(&row)?;
+        Ok(row)
     }
-
-    pub fn delete(&mut self, id: &str) -> Result<(), String> {
-        diesel::delete(spaces::table.find(id))
-            .execute(self.conn)
-            .map_err(|e| e.to_string())?;
-        Ok(())
+    /// A peer or backup can create a space with its existing identity.
+    pub fn create_space(&self, space: &Space) -> Result<(), String> {
+        self.docs.create_space(space)?;
+        self.db
+            .write_transaction(|db| db.write(LocalWrite::Space(space.clone())))
+    }
+    pub fn update(&self, id: &str, input: UpdateSpaceInput) -> Result<Space, String> {
+        let mut row = self.get(id)?;
+        if let Some(name) = input.name {
+            row.name = name;
+        }
+        if let Some(order) = input.item_order {
+            row.item_order = order;
+        }
+        self.docs.update_space(&row)?;
+        self.db.write_transaction(|db| {
+            let current = db
+                .list_spaces()?
+                .into_iter()
+                .find(|space| space.id == id)
+                .ok_or("space not found")?;
+            // A name edit must not overwrite an order edit made by another caller.
+            if input.item_order.is_none() {
+                row.item_order = current.item_order;
+            }
+            db.write(LocalWrite::Space(row.clone()))
+        })?;
+        Ok(row)
+    }
+    pub fn delete(&self, id: &str) -> Result<Vec<(String, Vec<Reminder>)>, String> {
+        if ["1", "2", "3"].contains(&id) {
+            return Err("a built-in space cannot be deleted".to_string());
+        }
+        let ids = self
+            .docs
+            .list_quests(id)?
+            .into_iter()
+            .map(|quest| quest.id)
+            .collect::<HashSet<_>>();
+        let reminders = self.db.read(|db| db.list_reminders())?;
+        let captured = ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    reminders
+                        .iter()
+                        .filter(|row| &row.quest_id == id)
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.docs.delete_space(id)?;
+        let mut absent = Vec::new();
+        for quest_id in ids {
+            if self.docs.get_quest(&quest_id)?.is_none() {
+                absent.push(quest_id);
+            }
+        }
+        self.db.write_transaction(|db| {
+            for quest_id in absent {
+                db.write(LocalWrite::DeleteQuestReminders(quest_id.clone()))?;
+                db.write(LocalWrite::DeleteFocusHistory(quest_id))?;
+            }
+            for mut mapping in db
+                .list_mappings()?
+                .into_iter()
+                .filter(|mapping| mapping.space_id == id && mapping.end_of_sync_at.is_none())
+            {
+                mapping.end_of_sync_at = Some(utc_now());
+                db.write(LocalWrite::Mapping(mapping))?;
+            }
+            db.write(LocalWrite::DeleteSpace(id.to_string()))
+        })?;
+        Ok(captured)
+    }
+    pub fn list_quests(&self, id: &str) -> Result<Vec<Quest>, String> {
+        self.docs.list_quests(id)
+    }
+    pub fn list_occurrences(&self, id: &str) -> Result<Vec<QuestOccurrence>, String> {
+        self.docs.list_occurrences(id)
+    }
+    pub fn version_vector(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.docs.version_vector(id)
+    }
+    pub fn compare_version_vector(&self, id: &str, peer: &[u8]) -> Result<bool, String> {
+        self.docs.compare_version_vector(id, peer)
+    }
+    pub fn export_updates(&self, id: &str, peer: &[u8]) -> Result<Vec<u8>, String> {
+        self.docs.export_updates(id, peer)
+    }
+    pub fn import_updates(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
+        self.docs.import_updates(id, bytes)
+    }
+    pub fn export_snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.docs.export_snapshot(id)
+    }
+    /// Decode an archive without changing loaded docs or device rows.
+    pub fn import_snapshot(
+        &self,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<(Space, Vec<Quest>, Vec<QuestOccurrence>), String> {
+        self.docs.import_snapshot(id, bytes)
+    }
+    pub fn export_snapshot_file(&self, id: &str) -> Result<(), String> {
+        self.docs.export_snapshot_file(id)
+    }
+    pub fn compare_update_files(&self) -> Result<Vec<String>, String> {
+        self.docs.compare_update_files()
+    }
+    pub fn local_data(&self) -> Arc<dyn DbDataSource> {
+        self.db.clone()
     }
 }

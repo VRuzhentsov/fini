@@ -4,7 +4,7 @@
 
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { mkdirSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { RUN_ROOT } from '../run-root.ts';
 import { PhoneBootError, type PhoneTool } from './phone-tool.ts';
@@ -38,7 +38,13 @@ export class AndroidEmulator implements PhoneTool {
       const child = spawn(this.emulatorBinary, [
         '-avd', this.avd, '-read-only', '-port', String(port),
         '-no-window', '-no-audio', '-no-snapshot', '-no-metrics', '-gpu', this.gpu,
-      ], { stdio: ['ignore', log, log], detached: true });
+        '-netsim-args', '--pcap --verbose --logtostderr',
+      ], {
+        stdio: ['ignore', log, log],
+        detached: true,
+        // Keep packet files below the folder that CI uploads, for both phones.
+        env: { ...process.env, ANDROID_TMP: resolve(RUN_ROOT) },
+      });
       child.unref();
       this.processes.push(child);
       serials.push(`emulator-${port}`);

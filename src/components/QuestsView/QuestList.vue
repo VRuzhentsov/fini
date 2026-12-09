@@ -60,9 +60,10 @@ const renderLists = computed(() => ({
 
 function rowsWithDrag(quests: Quest[], state: Drag | null): Quest[] {
   if (!state) return quests;
-  const moved = quests.find((quest) => quest.id === state.id);
+  const id = store.questId(state.id);
+  const moved = quests.find((quest) => quest.id === id);
   if (!moved) return quests;
-  const rows = quests.filter((quest) => quest.id !== state.id);
+  const rows = quests.filter((quest) => quest.id !== id);
   rows.splice(state.index, 0, moved);
   return rows;
 }
@@ -75,13 +76,13 @@ function rowElement(id: string) {
 }
 
 function rowClass(quest: Quest): string {
-  return drag.value?.id === quest.id ? "quest-row quest-row-dragging" : "quest-row";
+  return drag.value && store.questId(drag.value.id) === quest.id ? "quest-row quest-row-dragging" : "quest-row";
 }
 
 function onPointerDown(event: PointerEvent, quest: Quest) {
   dropped = false;
   const startsPress = props.reorderable && !press && !drag.value && event.button === 0;
-  if (!startsPress || expandedId.value === quest.id) return;
+  if (!startsPress || expandedId.value === store.questKey(quest)) return;
   const isMouse = event.pointerType === MOUSE_POINTER;
   press = { id: quest.id, pointerId: event.pointerId, x: event.clientX, y: event.clientY, isMouse, timer: null };
   if (!isMouse) press.timer = window.setTimeout(startDrag, LONG_PRESS_MS);
@@ -92,7 +93,8 @@ function onPointerDown(event: PointerEvent, quest: Quest) {
 
 function startDrag() {
   if (!press) return;
-  const index = props.quests.findIndex((quest) => quest.id === press?.id);
+  const id = store.questId(press.id);
+  const index = props.quests.findIndex((quest) => quest.id === id);
   if (index !== -1) drag.value = { id: press.id, pointerId: press.pointerId, index };
   clearPress();
   // A finger that drags must not scroll the page.
@@ -116,7 +118,7 @@ function moveDrag(clientY: number) {
   if (!state) return;
   const rows = renderLists.value.rows;
   const index = rows.findIndex((quest) => {
-    const rect = rowElements.get(quest.id)?.getBoundingClientRect();
+    const rect = rowElements.get(store.questKey(quest))?.getBoundingClientRect();
     return !!rect && clientY >= rect.top && clientY <= rect.bottom;
   });
   if (index !== -1 && index !== state.index) drag.value = { ...state, index };
@@ -145,7 +147,8 @@ function placementAt(rows: Quest[], index: number): QuestPlacement | null {
 }
 
 async function dropRow(state: Drag) {
-  const from = props.quests.findIndex((quest) => quest.id === state.id);
+  const from = props.quests.findIndex((quest) => quest.id === store.questId(state.id));
+  if (from === -1) return;
   const placement = placementAt(rowsWithDrag(props.quests, state), state.index);
   if (from === state.index || !placement) return;
   dropped = true;
@@ -193,16 +196,16 @@ onUnmounted(stopListening);
   <ul class="flex flex-col gap-1" @click.capture="onClickCapture">
     <li
       v-for="quest in renderLists.rows"
-      :key="quest.id"
-      :ref="rowElement(quest.id)"
+      :key="store.questKey(quest)"
+      :ref="rowElement(store.questKey(quest))"
       :class="rowClass(quest)"
       @pointerdown="onPointerDown($event, quest)"
       @contextmenu="onContextMenu"
     >
       <QuestListItem
         :quest="quest"
-        :expanded="expandedId === quest.id"
-        @toggle="toggle(quest.id)"
+        :expanded="expandedId === store.questKey(quest)"
+        @toggle="toggle(store.questKey(quest))"
       />
     </li>
   </ul>

@@ -1,4 +1,7 @@
-import { test, expect } from '../fixtures.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { test, expect, e2eUiRoot } from '../fixtures.ts';
+import { Deleted, QuestOrder, QuestStatus } from '../../../../src/utils/quest.ts';
 
 interface Quest {
   id: string;
@@ -39,8 +42,23 @@ async function questStatus(
   tauriPage: { evaluate: <R>(script: string) => Promise<R> },
   questId: string,
 ): Promise<string | null> {
-  const quests = await invokeTauri<Quest[]>(tauriPage, 'get_quests');
+  const quests = await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
+    input: { filter: { quest_ids: [questId], deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
+  });
   return quests.find((q) => q.id === questId)?.status ?? null;
+}
+
+/** Read the device snooze from the same database as the UI fixture. */
+function snoozeMoment(reminderId: string): string | null {
+  const path = process.env.FINI_DB_PATH ?? join(process.env.FINI_APP_DATA_DIR ?? e2eUiRoot, 'fini.db');
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT fire_at_utc FROM notification_snoozes WHERE reminder_id = ?')
+      .get(reminderId) as { fire_at_utc: string } | undefined;
+    return row?.fire_at_utc ?? null;
+  } finally {
+    db.close();
+  }
 }
 
 async function fillTextarea(
@@ -114,7 +132,9 @@ async function createQuestWithTodayReminder(
   await tauriPage.waitForSelector('[data-testid="reminder-done"]', 30_000);
   await tauriPage.click('[data-testid="reminder-done"]');
 
-  const quests = await invokeTauri<Quest[]>(tauriPage, 'get_quests');
+  const quests = await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
+    input: { filter: { text: title, deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
+  });
   const quest = quests.find((q) => q.title === title);
   if (!quest) throw new Error(`quest not found after creation: ${title}`);
 
@@ -123,9 +143,16 @@ async function createQuestWithTodayReminder(
   // read at once, so in CI they were sometimes read before the row was there.
   let reminders: Reminder[] = [];
   await expect.poll(async () => {
-    reminders = await invokeTauri<Reminder[]>(tauriPage, 'get_reminders', { questId: quest.id });
+    reminders = await invokeTauri<Reminder[]>(tauriPage, 'reminder_list', { questId: quest.id });
     return reminders.length;
   }, { message: `no reminder created for quest: ${title}`, timeout: 30_000 }).toBeGreaterThan(0);
+
+  // Keep the list open before the notification action. Expanded editors
+  // show the title in an input, not in a collapsed quest row.
+  await tauriPage.evaluate(`(() => { window.location.hash = '#/quests'; })()`);
+  await tauriPage.waitForFunction(`(() =>
+    Array.from(document.querySelectorAll('.quest-row-surface'))
+      .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
 
   return { quest, reminder: reminders[0] };
 }
@@ -138,9 +165,9 @@ test('complete action marks quest as completed', async ({ tauriPage }) => {
   await invokeTauri<void>(tauriPage, 'e2e_clear_notification_events');
 
   const { quest, reminder } = await createQuestWithTodayReminder(tauriPage, title);
-  expect(quest.status).toBe('active');
+  expect(quest.status).toBe(QuestStatus.Active);
 
-  await invokeTauri<void>(tauriPage, 'e2e_dispatch_notification_action', {
+  await invokeTauri<void>(tauriPage, 'e2e_receive_notification_action', {
     reminderId: reminder.id,
     actionId: 'complete',
   });
@@ -148,7 +175,10 @@ test('complete action marks quest as completed', async ({ tauriPage }) => {
   await expect.poll(() => questStatus(tauriPage, quest.id), {
     message: `the quest was not completed: ${title}`,
     timeout: 30_000,
-  }).toBe('completed');
+  }).toBe(QuestStatus.Completed);
+  await tauriPage.waitForFunction(`(() =>
+    !Array.from(document.querySelectorAll('.active-quest-title, .quest-row-surface'))
+      .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
 });
 
 test('snooze_30m action creates a snooze record without completing the quest', async ({ tauriPage }) => {
@@ -160,15 +190,25 @@ test('snooze_30m action creates a snooze record without completing the quest', a
 
   const { quest, reminder } = await createQuestWithTodayReminder(tauriPage, title);
 
-  await invokeTauri<void>(tauriPage, 'e2e_dispatch_notification_action', {
+  expect(snoozeMoment(reminder.id)).toBeNull();
+  const before = Date.now();
+  await invokeTauri<void>(tauriPage, 'e2e_receive_notification_action', {
     reminderId: reminder.id,
     actionId: 'snooze_30m',
   });
+  const after = Date.now();
+  await expect.poll(() => snoozeMoment(reminder.id), { timeout: 30_000 }).not.toBeNull();
+  const fireAt = Date.parse(snoozeMoment(reminder.id)!);
+  expect(fireAt).toBeGreaterThanOrEqual(before + 30 * 60_000 - 999);
+  expect(fireAt).toBeLessThanOrEqual(after + 30 * 60_000);
 
-  await expect.poll(() => questStatus(tauriPage, quest.id), { timeout: 30_000 }).toBe('active');
+  await expect.poll(() => questStatus(tauriPage, quest.id), { timeout: 30_000 }).toBe(QuestStatus.Active);
+  await tauriPage.waitForFunction(`(() =>
+    Array.from(document.querySelectorAll('.active-quest-title, .quest-row-surface'))
+      .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
   // The reminder rows follow the quest change through an event: wait for them.
   await expect.poll(async () => {
-    const reminders = await invokeTauri<Reminder[]>(tauriPage, 'get_reminders', { questId: quest.id });
+    const reminders = await invokeTauri<Reminder[]>(tauriPage, 'reminder_list', { questId: quest.id });
     return reminders.length;
   }, { message: `no reminder after the snooze of: ${title}`, timeout: 30_000 }).toBeGreaterThan(0);
 });
@@ -182,12 +222,22 @@ test('snooze_1d action keeps quest active', async ({ tauriPage }) => {
 
   const { quest, reminder } = await createQuestWithTodayReminder(tauriPage, title);
 
-  await invokeTauri<void>(tauriPage, 'e2e_dispatch_notification_action', {
+  expect(snoozeMoment(reminder.id)).toBeNull();
+  const before = Date.now();
+  await invokeTauri<void>(tauriPage, 'e2e_receive_notification_action', {
     reminderId: reminder.id,
     actionId: 'snooze_1d',
   });
+  const after = Date.now();
+  await expect.poll(() => snoozeMoment(reminder.id), { timeout: 30_000 }).not.toBeNull();
+  const fireAt = Date.parse(snoozeMoment(reminder.id)!);
+  expect(fireAt).toBeGreaterThanOrEqual(before + 24 * 60 * 60_000 - 999);
+  expect(fireAt).toBeLessThanOrEqual(after + 24 * 60 * 60_000);
 
-  await expect.poll(() => questStatus(tauriPage, quest.id), { timeout: 30_000 }).toBe('active');
+  await expect.poll(() => questStatus(tauriPage, quest.id), { timeout: 30_000 }).toBe(QuestStatus.Active);
+  await tauriPage.waitForFunction(`(() =>
+    Array.from(document.querySelectorAll('.active-quest-title, .quest-row-surface'))
+      .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
 });
 
 test('schedule event is recorded when reminder is created', async ({ tauriPage }) => {
@@ -204,20 +254,28 @@ test('schedule event is recorded when reminder is created', async ({ tauriPage }
   const dueDate = tomorrow.toISOString().slice(0, 10); // "YYYY-MM-DD"
   const dueAtUtc = `${dueDate}T09:00:00Z`;
 
-  const quest = await invokeTauri<Quest>(tauriPage, 'create_quest', {
+  const quest = await invokeTauri<Quest>(tauriPage, 'quest_create', {
     input: { title, due: dueDate, due_time: '09:00' },
   });
-  const reminder = await invokeTauri<Reminder>(tauriPage, 'create_reminder', {
+  const reminder = await invokeTauri<Reminder>(tauriPage, 'reminder_create', {
     input: { quest_id: quest.id, kind: 'absolute', due_at_utc: dueAtUtc },
   });
+  const stored = await invokeTauri<Reminder[]>(tauriPage, 'reminder_list', { questId: quest.id });
+  expect(stored.find((row) => row.id === reminder.id)).toMatchObject({
+    quest_id: quest.id,
+    due_at_utc: dueAtUtc,
+  });
+  await tauriPage.evaluate(`(() => { window.location.hash = '#/quests'; })()`);
+  await tauriPage.waitForFunction(`(() =>
+    Array.from(document.querySelectorAll('.quest-row-surface'))
+      .some((row) => row.textContent?.includes(${JSON.stringify(title)})))()`, 30_000);
 
-  // Wait for the schedule event rather than read it once: the quest and the
-  // reminder change also publish events that schedule again.
-  let scheduled: NotificationEvent[] = [];
+  // Other reminders can schedule after this one. Find its event by ID and time.
   await expect.poll(async () => {
     const events = await invokeTauri<NotificationEvent[]>(tauriPage, 'e2e_list_notification_events');
-    scheduled = events.filter((e) => e.phase === 'scheduled' && e.quest_id === quest.id);
-    return scheduled[scheduled.length - 1]?.reminder_id ?? null;
-  }, { message: `the reminder of ${title} was not scheduled`, timeout: 30_000 }).toBe(reminder.id);
-  expect(scheduled.length).toBeGreaterThan(0);
+    return events.some((event) => event.phase === 'scheduled'
+      && event.quest_id === quest.id
+      && event.reminder_id === reminder.id
+      && event.due_at_utc === dueAtUtc);
+  }, { message: `the reminder of ${title} was not scheduled`, timeout: 30_000 }).toBe(true);
 });

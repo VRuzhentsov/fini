@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
 import { ref } from "vue";
+import { FiniEventType, onFiniEvent } from "./device.store";
 
 export interface Space {
   id: string;
@@ -39,11 +40,12 @@ export const useSpaceStore = defineStore("space", () => {
     selectedSpaceId.value = id;
   }
 
-  async function fetchSpaces() {
+  async function listSpaces() {
+    await subscription;
     loading.value = true;
     error.value = null;
     try {
-      spaces.value = await invoke<Space[]>("get_spaces");
+      spaces.value = await invoke<Space[]>("space_list");
     } catch (e) {
       error.value = String(e);
     } finally {
@@ -53,24 +55,35 @@ export const useSpaceStore = defineStore("space", () => {
 
   async function createSpace(name: string) {
     const item_order = spaces.value.length;
-    const space = await invoke<Space>("create_space", {
+    const space = await invoke<Space>("space_create", {
       input: { name, item_order },
     });
-    spaces.value.push(space);
+    const index = spaces.value.findIndex((s) => s.id === space.id);
+    if (index === -1) {
+      spaces.value.push(space);
+    } else {
+      spaces.value[index] = space;
+    }
     return space;
   }
 
   async function updateSpace(id: string, patch: { name?: string; item_order?: number }) {
-    const space = await invoke<Space>("update_space", { id, input: patch });
+    const space = await invoke<Space>("space_update", { id, input: patch });
     const idx = spaces.value.findIndex((s) => s.id === id);
     if (idx !== -1) spaces.value[idx] = space;
     return space;
   }
 
   async function deleteSpace(id: string) {
-    await invoke("delete_space", { id });
+    await invoke("space_delete", { id });
     spaces.value = spaces.value.filter((s) => s.id !== id);
   }
 
-  return { spaces, loading, error, selectedSpaceId, selectSpace, fetchSpaces, createSpace, updateSpace, deleteSpace };
+  const subscription = onFiniEvent((event) => {
+    if (event.type === FiniEventType.SpaceDataChanged || event.type === FiniEventType.SpaceUpdated) {
+      void listSpaces();
+    }
+  }).catch((e) => { error.value = String(e); });
+
+  return { spaces, loading, error, selectedSpaceId, selectSpace, listSpaces, createSpace, updateSpace, deleteSpace };
 });

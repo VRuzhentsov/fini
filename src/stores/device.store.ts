@@ -150,6 +150,13 @@ export const FiniEventType = {
   AvailableDevicesChanged: "available-devices-changed",
   PairRequestsChanged: "pair-requests-changed",
   SpaceDataChanged: "space-data-changed",
+  SpaceUpdated: "space-updated",
+  QuestCreated: "quest-created",
+  QuestUpdated: "quest-updated",
+  QuestDeleted: "quest-deleted",
+  QuestRestored: "quest-restored",
+  QuestPurged: "quest-purged",
+  RemindersImported: "reminders-imported",
   SpaceMappingRequestsChanged: "space-mapping-requests-changed",
   SyncQueueChanged: "sync-queue-changed",
   DeviceHeard: "device-heard",
@@ -158,12 +165,11 @@ export const FiniEventType = {
 
 export type FiniEventType = (typeof FiniEventType)[keyof typeof FiniEventType];
 
-export interface FiniEvent {
-  type: FiniEventType;
-  peerDeviceId?: string;
-  kind?: string;
-  established?: boolean;
-}
+export type FiniEvent =
+  | { type: typeof FiniEventType.RemindersImported; questIds: string[] }
+  | { type: typeof FiniEventType.QuestCreated | typeof FiniEventType.QuestUpdated | typeof FiniEventType.QuestDeleted | typeof FiniEventType.QuestRestored | typeof FiniEventType.QuestPurged; questId: string }
+  | { type: typeof FiniEventType.SpaceUpdated; spaceId: string }
+  | { type: Exclude<FiniEventType, typeof FiniEventType.QuestCreated | typeof FiniEventType.QuestUpdated | typeof FiniEventType.QuestDeleted | typeof FiniEventType.QuestRestored | typeof FiniEventType.QuestPurged | typeof FiniEventType.SpaceUpdated | typeof FiniEventType.RemindersImported>; peerDeviceId?: string; kind?: string; established?: boolean };
 
 type Subscriber = (event: FiniEvent) => void;
 
@@ -240,19 +246,21 @@ export const useDeviceStore = defineStore("device", () => {
   // before this write, so a failure here leaves the two devices different,
   // and the caller must not report success. `requestId` names the pairing:
   // the backend pins the key that came with it.
-  async function savePairedDevice(
+  async function updatePairedDevice(
     deviceId: string,
     displayName: string,
     requestId: string,
     bluetoothAddress: string | null = null,
     viaBluetooth = false,
   ) {
-    await invoke<PairedDevice>("device_save_paired_device", {
-      peerDeviceId: deviceId,
-      displayName,
-      bluetoothAddress,
-      viaBluetooth,
-      requestId,
+    await invoke<PairedDevice>("device_update_paired_device", {
+      input: {
+        peer_device_id: deviceId,
+        display_name: displayName,
+        bluetooth_address: bluetoothAddress,
+        via_bluetooth: viaBluetooth,
+        request_id: requestId,
+      },
     });
     await loadPairedDevices();
   }
@@ -261,9 +269,9 @@ export const useDeviceStore = defineStore("device", () => {
     return channelStatusesByPeer.value[peerDeviceId] ?? [];
   }
 
-  async function refreshChannelStatuses(peerDeviceId: string): Promise<DeviceChannelStatus[]> {
+  async function listChannelStatuses(peerDeviceId: string): Promise<DeviceChannelStatus[]> {
     try {
-      const statuses = await invoke<DeviceChannelStatus[]>("device_channel_statuses", { peerDeviceId });
+      const statuses = await invoke<DeviceChannelStatus[]>("device_list_channel_statuses", { peerDeviceId });
       channelStatusesByPeer.value[peerDeviceId] = statuses;
       return statuses;
     } catch (error) {
@@ -288,7 +296,7 @@ export const useDeviceStore = defineStore("device", () => {
     return statuses;
   }
 
-  const pairRequests = usePairRequests({ pairedDeviceIds, pairCompletedAt, savePairedDevice });
+  const pairRequests = usePairRequests({ pairedDeviceIds, pairCompletedAt, updatePairedDevice });
   const { refreshPairing } = pairRequests;
 
   async function refreshIdentity() {
@@ -322,8 +330,8 @@ export const useDeviceStore = defineStore("device", () => {
     }
   }
 
-  async function refreshAllChannelStatuses() {
-    await Promise.all(pairedDevices.value.map((device) => refreshChannelStatuses(device.peer_device_id)));
+  async function listAllChannelStatuses() {
+    await Promise.all(pairedDevices.value.map((device) => listChannelStatuses(device.peer_device_id)));
   }
 
   let started = false;
@@ -336,13 +344,13 @@ export const useDeviceStore = defineStore("device", () => {
       switch (event.type) {
         case FiniEventType.SessionChanged:
         case FiniEventType.ChannelsChanged:
-          if (event.peerDeviceId) void refreshChannelStatuses(event.peerDeviceId);
+          if (event.peerDeviceId) void listChannelStatuses(event.peerDeviceId);
           break;
         case FiniEventType.AdapterChanged:
-          void refreshAllChannelStatuses();
+          void listAllChannelStatuses();
           break;
         case FiniEventType.PairedDevicesChanged:
-          void loadPairedDevices().then(refreshAllChannelStatuses);
+          void loadPairedDevices().then(listAllChannelStatuses);
           break;
         case FiniEventType.AvailableDevicesChanged:
           void refreshAvailableDevices();
@@ -354,7 +362,7 @@ export const useDeviceStore = defineStore("device", () => {
     });
     await loadPairedDevices();
     await refreshIdentity();
-    await refreshAllChannelStatuses();
+    await listAllChannelStatuses();
     void refreshDebugStatus();
   }
 
@@ -447,8 +455,8 @@ export const useDeviceStore = defineStore("device", () => {
     hydrate,
     refreshDebugStatus,
     getChannelStatuses,
-    refreshChannelStatuses,
-    refreshAllChannelStatuses,
+    listChannelStatuses,
+    listAllChannelStatuses,
     setChannelEnabled,
     setPrimaryChannel,
     enterAddMode,
@@ -471,7 +479,7 @@ export const useDeviceStore = defineStore("device", () => {
 function usePairRequests(paired: {
   pairedDeviceIds: ComputedRef<Set<string>>;
   pairCompletedAt: Ref<string | null>;
-  savePairedDevice: (
+  updatePairedDevice: (
     deviceId: string,
     displayName: string,
     requestId: string,
@@ -479,7 +487,7 @@ function usePairRequests(paired: {
     viaBluetooth?: boolean,
   ) => Promise<void>;
 }) {
-  const { pairedDeviceIds, pairCompletedAt, savePairedDevice } = paired;
+  const { pairedDeviceIds, pairCompletedAt, updatePairedDevice } = paired;
   const incomingRequests = ref<IncomingPairRequest[]>([]);
   const outgoingRequest = ref<OutgoingPairRequest | null>(null);
   const incomingExpectedCode = ref<Record<string, string>>({});
@@ -562,7 +570,7 @@ function usePairRequests(paired: {
         const completions = await invoke<PairCompletionUpdate[]>("device_pair_outgoing_completions");
         const completion = completions.find((item) => item.request_id === outgoingRequest.value?.request_id);
         if (completion && outgoingRequest.value) {
-          await savePairedDevice(
+          await updatePairedDevice(
             outgoingRequest.value.to_device_id,
             outgoingRequest.value.to_hostname,
             completion.request_id,
@@ -728,7 +736,7 @@ function usePairRequests(paired: {
     let saved = false;
     for (let attempt = 0; !saved; attempt++) {
       try {
-        await savePairedDevice(
+        await updatePairedDevice(
           request.from_device_id,
           request.from_hostname,
           requestId,

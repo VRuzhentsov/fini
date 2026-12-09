@@ -208,8 +208,8 @@ const FileSizeLimit = {
 
 /**
  * The impl rules of docs/code-style.md for the Rust files in git: one
- * inherent `impl` block for each type in each file, and an
- * `impl Repository for` for each `struct …Repository`. Clippy
+ * inherent `impl` block for each type in each file, and data-source ports
+ * held by each concrete repository. Clippy
  * (`multiple_inherent_impl`) does not compare the impls of a type that has a
  * lifetime, so this check reads the text of the files.
  */
@@ -252,12 +252,12 @@ const ImplRule = {
       if (first === undefined) firstLine.set(type, line);
       else problems.push(`${path}:${line}: a second inherent impl of ${type}; merge it into the one at line ${first}`);
     }
-    const implemented = new Set(
-      [...text.matchAll(/\bimpl\b[^{;]*?\bRepository\s*<[^{;]*?>\s+for\s+(?:\w+::)*(\w+)/g)].map((match) => match[1]),
-    );
-    for (const match of text.matchAll(/\bstruct\s+(\w+Repository)\b/g)) {
-      if (!implemented.has(match[1])) {
-        problems.push(`${path}: ${match[1]} has no impl of the Repository trait (src-tauri/src/repositories/mod.rs)`);
+    for (const match of text.matchAll(/\bstruct\s+(\w*Repository)\b/g)) {
+      const body = text.slice(match.index + match[0].length).match(/^[^;{(]*\{([^}]*?)\}/)?.[1];
+      if (body === undefined) {
+        problems.push(`${path}: ${match[1]} must use named fields that hold a data-source port (docs/db.md)`);
+      } else if (!/\bArc\s*<\s*dyn\s+(?:\w+::)*(?:SpaceDocDataSource|DbDataSource)\s*>/.test(body)) {
+        problems.push(`${path}: ${match[1]} must hold a SpaceDocDataSource or DbDataSource port (docs/db.md)`);
       }
     }
     return problems;
@@ -276,14 +276,18 @@ const ImplRule = {
  * service (`services/cli/`) are not checked.
  */
 const FileNameRule = {
-  suffixes: { 'src-tauri/src/services/': '.service.rs', 'src-tauri/src/repositories/': '.repository.rs' },
+  suffixes: {
+    'src-tauri/src/services/': ['.service.rs'],
+    'src-tauri/src/repositories/': ['.repository.rs', '.data-source.rs'],
+  },
 
   problems(): string[] {
     return FileSizeLimit.gitFiles().flatMap((path) => Object.entries(this.suffixes)
       .filter(([folder]) => path.startsWith(folder))
-      .map(([folder, suffix]) => ({ name: path.slice(folder.length), suffix }))
-      .filter(({ name, suffix }) => name.endsWith('.rs') && !name.includes('/') && name !== 'mod.rs' && !name.endsWith(suffix))
-      .map(({ suffix }) => `${path}: the name of this file does not end with ${suffix}`));
+      .map(([folder, suffixes]) => ({ name: path.slice(folder.length), suffixes }))
+      .filter(({ name, suffixes }) => name.endsWith('.rs') && !name.includes('/') && name !== 'mod.rs'
+        && !suffixes.some((suffix) => name.endsWith(suffix)))
+      .map(({ suffixes }) => `${path}: the name of this file must end with ${suffixes.join(' or ')}`));
   },
 };
 
@@ -379,8 +383,8 @@ const steps: Record<string, () => unknown> = {
     ];
     for (const problem of problems) console.error(problem);
     if (problems.length > 0) process.exit(1);
-    console.log('Each Rust file has one inherent impl for each type, each repository implements Repository,'
-      + ' and each service and repository file has its suffix.');
+    console.log('Each Rust file has one inherent impl for each type, each repository holds a data-source port,'
+      + ' and each service, repository and data-source file has its suffix.');
   },
 };
 

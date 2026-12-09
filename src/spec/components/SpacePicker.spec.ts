@@ -3,6 +3,13 @@ import { reactive } from "vue";
 import SpacePicker from "../../components/SpacePicker.vue";
 import { useSpaceStore } from "../../stores/space";
 
+const mockRoute = reactive({ path: "/main" });
+const mockRouterPush = jest.fn().mockResolvedValue(undefined);
+jest.mock("vue-router", () => ({
+  useRoute: () => mockRoute,
+  useRouter: () => ({ push: mockRouterPush }),
+}));
+
 jest.mock("../../stores/space", () => ({
   useSpaceStore: jest.fn(),
   SPACE_COLOR_CLASS: {
@@ -13,17 +20,19 @@ jest.mock("../../stores/space", () => ({
 
 describe("SpacePicker", () => {
   let selectSpace: jest.Mock;
-  let fetchSpaces: jest.Mock;
+  let listSpaces: jest.Mock;
   let spaceStoreState: {
     selectedSpaceId: string | null;
     spaces: Array<{ id: string; name: string }>;
     selectSpace: jest.Mock;
-    fetchSpaces: jest.Mock;
+    listSpaces: jest.Mock;
   };
 
   beforeEach(() => {
+    mockRoute.path = "/main";
+    mockRouterPush.mockClear();
     selectSpace = jest.fn();
-    fetchSpaces = jest.fn().mockResolvedValue(undefined);
+    listSpaces = jest.fn().mockResolvedValue(undefined);
     spaceStoreState = reactive({
       selectedSpaceId: null,
       spaces: [
@@ -31,7 +40,7 @@ describe("SpacePicker", () => {
         { id: "2", name: "Family" },
       ],
       selectSpace,
-      fetchSpaces,
+      listSpaces,
     });
 
     (useSpaceStore as unknown as jest.Mock).mockReturnValue(spaceStoreState);

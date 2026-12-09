@@ -107,5 +107,6 @@ jobs:
           name: android-e2e-results
           path: |
             tmp/fini-e2e-multi-device/
+            !tmp/fini-e2e-multi-device/**/*.qcow2
             specs/e2e/test-results/
           if-no-files-found: ignore

@@ -1,108 +1,136 @@
-use diesel::prelude::*;
-use diesel::sqlite::SqliteConnection;
-
+use super::{DbDataSource, LocalWrite, SpaceDocDataSource};
 use crate::models::{CreateReminderInput, Reminder, UpdateReminderInput, REMINDER_RELATIVE};
-use crate::repositories::Repository;
-use crate::schema::reminders;
 use crate::services::db::utc_now;
+use std::sync::Arc;
 
-/// Diesel persistence boundary for local reminder rows.
-pub struct ReminderRepository<'a> {
-    pub(crate) conn: &'a mut SqliteConnection,
+#[derive(Clone)]
+pub struct ReminderRepository {
+    docs: Arc<dyn SpaceDocDataSource>,
+    db: Arc<dyn DbDataSource>,
 }
 
-impl<'a> Repository<'a> for ReminderRepository<'a> {
-    fn new(conn: &'a mut SqliteConnection) -> Self {
-        Self { conn }
-    }
-}
-
-impl ReminderRepository<'_> {
-    pub fn get(&mut self, id: &str) -> Result<Reminder, String> {
-        reminders::table
-            .find(id)
-            .select(Reminder::as_select())
-            .first(self.conn)
-            .map_err(|error| error.to_string())
+impl ReminderRepository {
+    pub fn new(db: Arc<dyn DbDataSource>, docs: Arc<dyn SpaceDocDataSource>) -> Self {
+        Self { docs, db }
     }
 
-    pub fn get_for_quest(&mut self, quest_id: &str) -> Result<Option<Reminder>, String> {
-        reminders::table
-            .filter(reminders::quest_id.eq(quest_id))
-            .select(Reminder::as_select())
-            .first(self.conn)
-            .optional()
-            .map_err(|error| error.to_string())
-    }
-
-    /// The reminder of a quest: its first one, or a new one at the quest's
-    /// due time (relative, offset 0). The moment is computed when it is read
-    /// (`Reminder::moment`), so a changed due date changes no row.
-    pub fn upsert_for_quest(&mut self, quest_id: &str) -> Result<Reminder, String> {
-        if let Some(existing) = self.get_for_quest(quest_id)? {
-            return Ok(existing);
+    pub fn get(&self, id: &str) -> Result<Reminder, String> {
+        let row = self
+            .db
+            .read(|db| db.find_reminder(id))?
+            .ok_or_else(|| format!("reminder {id} not found"))?;
+        if self.docs.get_quest(&row.quest_id)?.is_none() {
+            return Err(format!("quest {} not found", row.quest_id));
         }
+        Ok(row)
+    }
 
-        let now = utc_now();
-        diesel::insert_into(reminders::table)
-            .values((
-                reminders::quest_id.eq(quest_id),
-                reminders::kind.eq(REMINDER_RELATIVE),
-                reminders::mm_offset.eq(Some(0_i64)),
-                reminders::created_at.eq(now),
-            ))
-            .returning(Reminder::as_returning())
-            .get_result(self.conn)
-            .map_err(|error| error.to_string())
+    pub fn find_due_reminder(&self, quest_id: &str) -> Result<Option<Reminder>, String> {
+        Ok(self.list(quest_id)?.into_iter().next())
+    }
+
+    pub fn update_due_reminder(&self, quest_id: &str) -> Result<Reminder, String> {
+        if self.docs.get_quest(quest_id)?.is_none() {
+            return Err(format!("quest {quest_id} not found"));
+        }
+        self.db.write_transaction(|db| {
+            if let Some(row) = db
+                .quest_reminders(quest_id)?
+                .into_iter()
+                .find(|row| row.quest_id == quest_id)
+            {
+                return Ok(row);
+            }
+            let row = Reminder {
+                id: uuid::Uuid::new_v4().to_string(),
+                quest_id: quest_id.to_string(),
+                kind: REMINDER_RELATIVE.to_string(),
+                mm_offset: Some(0),
+                due_at_utc: None,
+                created_at: utc_now(),
+                scheduled_notification_id: None,
+            };
+            db.write(LocalWrite::Reminder(row.clone()))?;
+            Ok(row)
+        })
     }
 
     pub fn set_scheduled_notification_id(
-        &mut self,
+        &self,
         id: &str,
         notification_id: Option<&str>,
     ) -> Result<Reminder, String> {
-        diesel::update(reminders::table.find(id))
-            .set(reminders::scheduled_notification_id.eq(notification_id))
-            .execute(self.conn)
-            .map_err(|error| error.to_string())?;
-        self.get(id)
+        self.get(id)?;
+        self.db.write_transaction(|db| {
+            let mut row = db.find_reminder(id)?.ok_or("reminder not found")?;
+            row.scheduled_notification_id = notification_id.map(str::to_string);
+            db.write(LocalWrite::Reminder(row.clone()))?;
+            Ok(row)
+        })
     }
 
-    pub fn delete_for_quest(&mut self, quest_id: &str) -> Result<(), String> {
-        diesel::delete(reminders::table.filter(reminders::quest_id.eq(quest_id)))
-            .execute(self.conn)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+    pub fn delete_quest_reminders(&self, quest_id: &str) -> Result<(), String> {
+        self.db.write_transaction(|db| {
+            db.write(LocalWrite::DeleteQuestReminders(quest_id.to_string()))
+        })
     }
 
-    pub fn list_for_quest(&mut self, quest_id: &str) -> Result<Vec<Reminder>, String> {
-        reminders::table
-            .filter(reminders::quest_id.eq(quest_id))
-            .select(Reminder::as_select())
-            .load(self.conn)
-            .map_err(|error| error.to_string())
+    /// Reads retain device rows: another process can have newer document data.
+    pub fn list(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
+        if self.docs.get_quest(quest_id)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.stored_reminders(quest_id)
     }
 
-    pub fn create(&mut self, input: CreateReminderInput) -> Result<Reminder, String> {
-        diesel::insert_into(reminders::table)
-            .values(&input)
-            .returning(Reminder::as_returning())
-            .get_result(self.conn)
-            .map_err(|error| error.to_string())
+    pub(crate) fn stored_reminders(&self, quest_id: &str) -> Result<Vec<Reminder>, String> {
+        self.db.read(|db| db.quest_reminders(quest_id))
     }
 
-    pub fn update(&mut self, id: &str, input: UpdateReminderInput) -> Result<Reminder, String> {
-        diesel::update(reminders::table.find(id))
-            .set(input)
-            .returning(Reminder::as_returning())
-            .get_result(self.conn)
-            .map_err(|error| error.to_string())
+    pub(crate) fn all(&self) -> Result<Vec<Reminder>, String> {
+        self.db.read(|db| db.list_reminders())
     }
 
-    pub fn delete(&mut self, id: &str) -> Result<(), String> {
-        diesel::delete(reminders::table.find(id))
-            .execute(self.conn)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+    pub fn create(&self, input: CreateReminderInput) -> Result<Reminder, String> {
+        if self.docs.get_quest(&input.quest_id)?.is_none() {
+            return Err(format!("quest {} not found", input.quest_id));
+        }
+        let row = Reminder {
+            id: uuid::Uuid::new_v4().to_string(),
+            quest_id: input.quest_id,
+            kind: input.kind,
+            mm_offset: input.mm_offset,
+            due_at_utc: input.due_at_utc,
+            created_at: utc_now(),
+            scheduled_notification_id: None,
+        };
+        self.db
+            .write_transaction(|db| db.write(LocalWrite::Reminder(row.clone())))?;
+        Ok(row)
+    }
+
+    pub fn update(&self, id: &str, input: UpdateReminderInput) -> Result<Reminder, String> {
+        self.get(id)?;
+        self.db.write_transaction(|db| {
+            let mut row = db.find_reminder(id)?.ok_or("reminder not found")?;
+            if let Some(kind) = input.kind {
+                row.kind = kind;
+            }
+            if let Some(offset) = input.mm_offset {
+                row.mm_offset = Some(offset);
+            }
+            if let Some(at) = input.due_at_utc {
+                row.due_at_utc = Some(at);
+            }
+            if let Some(notification_id) = input.scheduled_notification_id {
+                row.scheduled_notification_id = Some(notification_id);
+            }
+            db.write(LocalWrite::Reminder(row.clone()))?;
+            Ok(row)
+        })
+    }
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        self.db
+            .write_transaction(|db| db.write(LocalWrite::DeleteReminder(id.to_string())))
     }
 }

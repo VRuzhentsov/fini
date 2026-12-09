@@ -1,30 +1,24 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, watch } from "vue";
-import { useQuestStore, type Quest } from "../stores/quest";
+import { computed, onUnmounted, watch } from "vue";
+import { Deleted, QuestOrder, useQuestStore, type Quest } from "../stores/quest";
 import { useSpaceStore } from "../stores/space";
-import { useSpaceSyncStore } from "../stores/space-sync.store";
 import ActiveQuestPanel from "../components/FocusView/ActiveQuestPanel.vue";
 import NewQuestForm from "../components/FocusView/NewQuestForm.vue";
 import QuestList from "../components/QuestsView/QuestList.vue";
 
 const store = useQuestStore();
 const spaceStore = useSpaceStore();
-const spaceSyncStore = useSpaceSyncStore();
 
 let focusRefreshTimer: number | null = null;
 
-onMounted(() => {
-  void store.fetchQuests();
-});
-
-watch(
-  () => spaceSyncStore.lastAppliedSyncAt,
-  (next, prev) => {
-    if (!next || next === prev) return;
-    void store.fetchQuests();
-    void spaceStore.fetchSpaces();
-  },
-);
+function listQuests() {
+  void store.listQuests({
+    filter: { deleted: Deleted.Exclude, space_ids: spaceStore.selectedSpaceId ? [spaceStore.selectedSpaceId] : [] },
+    order_by: QuestOrder.List,
+    page: null,
+  });
+}
+watch(() => spaceStore.selectedSpaceId, listQuests, { immediate: true });
 
 onUnmounted(() => {
   if (focusRefreshTimer !== null) window.clearTimeout(focusRefreshTimer);
@@ -59,7 +53,7 @@ watch(
     const delay = Math.max(0, next.getTime() - Date.now() + 250);
     focusRefreshTimer = window.setTimeout(() => {
       focusRefreshTimer = null;
-      void store.fetchQuests();
+      listQuests();
     }, Math.min(delay, 2_147_483_647));
   },
   { immediate: true },
@@ -77,18 +71,23 @@ const activeQuest = computed(() => {
   if (!sid || !store.activeQuest) return store.activeQuest;
   return store.activeQuest.space_id === sid ? store.activeQuest : null;
 });
+const renderFlags = computed(() => ({
+  error: !!store.error,
+  focus: !!activeQuest.value,
+  backlog: backlog.value.length > 0,
+}));
 </script>
 
 <template>
   <div class="flex flex-col gap-1">
-    <div v-if="store.error" class="text-error text-sm">{{ store.error }}</div>
+    <div v-if="renderFlags.error" class="text-error text-sm">{{ store.error }}</div>
 
     <section>
-      <ActiveQuestPanel v-if="activeQuest" :quest="activeQuest" />
+      <ActiveQuestPanel v-if="renderFlags.focus" :quest="activeQuest!" />
       <p v-else class="text-sm opacity-40">No active quest.</p>
     </section>
 
-    <section v-if="backlog.length">
+    <section v-if="renderFlags.backlog">
       <QuestList :quests="backlog" reorderable />
     </section>
 

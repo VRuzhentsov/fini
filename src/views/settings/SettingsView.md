@@ -17,7 +17,7 @@ Pairing has no route of its own. It is [[DeviceSetupDialog]] on this page — a 
 ## Sections
 
 ### Spaces
-Manage named contexts that quests can belong to. See `specs/space/README.md`.
+Manage named contexts that quests can belong to. See [Spaces](../../../docs/architecture/data.md#spaces).
 
 - List all spaces with inline edit and delete (built-ins `1/2/3` cannot be deleted)
 - Add new space by name
@@ -29,7 +29,7 @@ Notes:
 
 ### Devices
 
-Device connection entry point. See `docs/architecture/communication.md`.
+Device connection entry point. See [Communication](../../../docs/architecture/communication.md).
 
 - `DeviceList` is visible inline on `/settings`
 - Device rows navigate to [[DeviceView]]
@@ -51,7 +51,7 @@ Desktop automatic update behavior.
 
 ### Backup
 
-Portable backup import/export. See `specs/backup/README.md`.
+Portable backup import/export. See [Backups](../../../docs/architecture/data.md#backups).
 
 - Rendered inline on `/settings` using [[SettingsListGroup]] and [[SettingsListItem]]
 - `Export backup` opens a selected-space checklist dialog with no spaces checked by default
@@ -91,10 +91,10 @@ Progress label format: `Downloading <filename> (<file_index+1>/<file_count>) <pc
 | Dep | Role |
 |---|---|
 | [[useModelDownload]] | Download state, progress, error, start/check |
-| [[space.ts]] | `fetchSpaces`, `createSpace`, `updateSpace`, `deleteSpace` |
+| [[space.ts]] | Space lists and management |
 | [[backup.ts]] | backup export, import preflight, import apply |
-| `device_connection` runtime adapter | Paired devices list, presence state, and pairing actions |
-| `space_sync` runtime adapter | Mapping state, bootstrap sync, and sync status |
+| [Device store](../../stores/device.store.ts) | Paired devices list, presence state, and pairing actions |
+| [SpaceSync store](../../stores/space-sync.store.ts) | Mapping state, document comparison, and sync status |
 
 ## Future sections
 

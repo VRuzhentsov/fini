@@ -61,17 +61,17 @@ export const useBackupStore = defineStore("backup", () => {
     return invoke<BackupExportResult>("backup_export", { path, spaceIds });
   }
 
-  function preflightImport(path: string, mappings: BackupSpaceMappingInput[]): Promise<BackupImportPreflight> {
-    return invoke<BackupImportPreflight>("backup_preflight_import", { path, mappings });
+  function compareImport(path: string, mappings: BackupSpaceMappingInput[]): Promise<BackupImportPreflight> {
+    return invoke<BackupImportPreflight>("backup_compare_import", { path, mappings });
   }
 
-  function applyImport(
+  function importBackup(
     path: string,
     mappings: BackupSpaceMappingInput[],
     resolutions: BackupConflictResolutionInput[],
   ): Promise<BackupImportResult> {
-    return invoke<BackupImportResult>("backup_apply_import", { path, mappings, resolutions });
+    return invoke<BackupImportResult>("backup_import", { input: { path, mappings, resolutions } });
   }
 
-  return { exportBackup, preflightImport, applyImport };
+  return { exportBackup, compareImport, importBackup };
 });

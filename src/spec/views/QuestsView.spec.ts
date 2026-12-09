@@ -1,6 +1,8 @@
 import { mount } from "@vue/test-utils";
 import QuestsView from "../../views/QuestsView.vue";
 import { useQuestStore } from "../../stores/quest";
+import { useSpaceStore } from "../../stores/space";
+import { Deleted, QuestOrder } from "../../utils/quest";
 
 jest.mock("../../components/QuestsView/QuestList.vue", () => ({
   __esModule: true,
@@ -19,8 +21,11 @@ jest.mock("../../components/FocusView/NewQuestForm.vue", () => ({
 }));
 
 jest.mock("../../stores/quest", () => ({
+  ...jest.requireActual("../../stores/quest"),
   useQuestStore: jest.fn(),
 }));
+
+jest.mock("../../stores/space", () => ({ useSpaceStore: jest.fn() }));
 
 describe("QuestsView quest creation", () => {
   beforeEach(() => {
@@ -28,8 +33,9 @@ describe("QuestsView quest creation", () => {
       quests: [],
       activeQuests: [],
       error: null,
-      fetchQuests: jest.fn().mockResolvedValue(undefined),
+      listQuests: jest.fn().mockResolvedValue(undefined),
     });
+    (useSpaceStore as unknown as jest.Mock).mockReturnValue({ selectedSpaceId: null });
   });
 
   it("uses the shared rich quest composer", () => {
@@ -43,5 +49,8 @@ describe("QuestsView quest creation", () => {
     });
 
     expect(wrapper.find('[data-testid="new-quest-form-stub"]').exists()).toBe(true);
+    expect(useQuestStore().listQuests).toHaveBeenCalledWith({
+      filter: { deleted: Deleted.Exclude, space_ids: [] }, order_by: QuestOrder.List, page: null,
+    });
   });
 });

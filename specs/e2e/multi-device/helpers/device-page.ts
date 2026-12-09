@@ -27,9 +27,8 @@ export async function waitForChannelColor(
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<void> {
   const selector = channelRowSelector(kind);
+  await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
   await pollUntil(`${testDevice.slug} ${kind} row is ${expected}`, async () => {
-    await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
-    await testDevice.invoke('space_sync_tick');
     const row = testDevice.page.locator(selector);
     const color = (await row.count()) > 0 ? await row.getAttribute('data-channel-color') : null;
     return color === expected ? color : false;
@@ -50,7 +49,7 @@ export async function switchChannel(testDevice: TestDevice, kind: ChannelKind): 
   await testDevice.page.click(`${channelRowSelector(kind)} [data-testid="channel-switch"]`);
 }
 
-/** Text of the sync-queue section, whichever state it is in. */
+/** Text of the sync status computed from the space version vectors. */
 export async function syncQueueText(testDevice: TestDevice): Promise<string> {
   const section = testDevice.page.getByTestId('sync-queue-section');
   if ((await section.count()) === 0) return '';
@@ -64,9 +63,8 @@ export async function waitForSyncQueue(
   description: string,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<string> {
+  await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
   return pollUntil(`${testDevice.slug} sync queue ${description}`, async () => {
-    await openDeviceDetailsFromSettings(testDevice, peerDeviceId);
-    await testDevice.invoke('space_sync_tick');
     const text = await syncQueueText(testDevice);
     return predicate(text) ? text : false;
   }, timeoutMs, 1_000);
@@ -116,7 +114,7 @@ export async function channelState(
   peerDeviceId: string,
   kind: ChannelKind,
 ): Promise<ChannelState> {
-  const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_channel_statuses', {
+  const statuses = await testDevice.invoke<ChannelStatusRow[]>('device_list_channel_statuses', {
     peerDeviceId,
   });
   return statuses.find((status) => status.kind === kind)?.state ?? ChannelState.Off;

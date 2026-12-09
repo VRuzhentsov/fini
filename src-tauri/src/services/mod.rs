@@ -57,25 +57,28 @@ pub mod update_recovery;
 pub mod bluetooth_channel_service {
     use std::sync::Arc;
 
-    use diesel::SqliteConnection;
-
     use crate::models::Identity;
+    use crate::repositories::{ChannelRepository, DeviceRepository};
     use crate::services::channel_service::{
         ChannelKind, ChannelProblem, ChannelService, LinkHandlers,
     };
-    use crate::services::db::DbPool;
     use crate::services::event_bus_service::EventBus;
 
     pub struct BluetoothChannelService {
-        pool: DbPool,
+        channels: Arc<ChannelRepository>,
     }
 
     impl BluetoothChannelService {
-        pub fn new(_identity: Identity, pool: DbPool, _bus: Arc<EventBus>) -> Arc<Self> {
-            Arc::new(Self { pool })
+        pub fn new(
+            _identity: Identity,
+            _devices: Arc<DeviceRepository>,
+            channels: Arc<ChannelRepository>,
+            _bus: Arc<EventBus>,
+        ) -> Arc<Self> {
+            Arc::new(Self { channels })
         }
 
-        pub fn refresh_advertising(&self, _conn: &mut SqliteConnection) {}
+        pub fn set_advertising(&self) {}
 
         pub fn connect_once_after_switch_on(&self, _peer_id: &str) {}
 
@@ -88,8 +91,8 @@ pub mod bluetooth_channel_service {
             ChannelKind::Bluetooth
         }
 
-        fn pool(&self) -> &DbPool {
-            &self.pool
+        fn channels(&self) -> &ChannelRepository {
+            &self.channels
         }
 
         fn set_link_handlers(&self, _handlers: LinkHandlers) {}

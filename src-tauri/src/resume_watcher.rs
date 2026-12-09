@@ -1,72 +1,64 @@
-/// Listens for system sleep/wake events and re-runs the reconciler on resume.
-/// This catches reminders that fired while the system was suspended and Fini was open.
-///
-/// Platform mapping (Planify-inspired):
-/// - Linux: org.freedesktop.login1.Manager PrepareForSleep signal
-/// - macOS/Windows: in-process timers and launch reconciler cover most cases
-/// - Android: no-op; AlarmManager handles wake-from-doze itself
+use std::sync::Arc;
+
 use tauri::AppHandle;
 
-#[cfg(target_os = "linux")]
-use tauri::Manager;
-
-#[cfg(target_os = "linux")]
+use crate::repositories::{QuestRepository, ReminderRepository};
 use crate::services::db::DbPool;
-#[cfg(target_os = "linux")]
-use crate::services::reconciler;
+use crate::services::reminder::ReminderService;
 
-pub fn spawn(app: &AppHandle) {
+/// Start the system-resume listener with the same repositories as the app.
+pub fn start(
+    app: &AppHandle,
+    pool: DbPool,
+    quests: Arc<QuestRepository>,
+    reminders: Arc<ReminderRepository>,
+    service: Arc<ReminderService>,
+) {
     #[cfg(target_os = "linux")]
-    spawn_linux(app);
-
-    // macOS/Windows: Tauri's runtime re-arms tokio timers on resume; the rearm_snoozed_reminders
-    // call on next launch covers most cases. A full NSWorkspaceDidWakeNotification /
-    // WM_POWERBROADCAST bridge is tracked as a follow-up.
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = receive_sleep_events(app, pool, quests, reminders, service).await {
+                log::warn!("[resume] could not receive system sleep events: {error}");
+            }
+        });
+    }
+    // Other desktop systems use timers and startup scheduling. Android uses
+    // AlarmManager and does not need a process-wide system-resume listener.
     #[cfg(not(target_os = "linux"))]
-    let _ = app;
+    let _ = (app, pool, quests, reminders, service);
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_linux(app: &AppHandle) {
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = linux_sleep_watch(app_clone).await {
-            eprintln!("[resume_watcher] Linux logind listener failed: {e}");
-        }
-    });
-}
-
-#[cfg(target_os = "linux")]
-async fn linux_sleep_watch(app: AppHandle) -> Result<(), zbus::Error> {
+async fn receive_sleep_events(
+    app: AppHandle,
+    pool: DbPool,
+    quests: Arc<QuestRepository>,
+    reminders: Arc<ReminderRepository>,
+    service: Arc<ReminderService>,
+) -> Result<(), zbus::Error> {
     use futures_util::StreamExt;
-    use zbus::Connection;
 
-    let conn = Connection::system().await?;
-
-    // Subscribe to org.freedesktop.login1.Manager.PrepareForSleep signal.
-    // The bool argument is `true` before sleep, `false` on resume.
+    let connection = zbus::Connection::system().await?;
     let proxy = zbus::Proxy::new(
-        &conn,
+        &connection,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )
     .await?;
-
-    let mut stream = proxy.receive_signal("PrepareForSleep").await?;
-
-    while let Some(msg) = stream.next().await {
-        let body = msg.body();
-        let is_sleeping = body.deserialize::<(bool,)>().map(|(b,)| b).unwrap_or(true);
+    let mut events = proxy.receive_signal("PrepareForSleep").await?;
+    while let Some(event) = events.next().await {
+        let is_sleeping = event
+            .body()
+            .deserialize::<(bool,)>()
+            .map(|(sleeping,)| sleeping)
+            .unwrap_or(true);
         if !is_sleeping {
-            // System just resumed — re-run reconciler to catch up missed reminder fires.
-            let db = match app.try_state::<DbPool>() {
-                Some(s) => s,
-                None => continue,
-            };
-            reconciler::run(&app, &db);
+            tokio::task::block_in_place(|| {
+                crate::services::reconciler::start(&app, &pool, &quests, &reminders, &service);
+            });
         }
     }
-
     Ok(())
 }

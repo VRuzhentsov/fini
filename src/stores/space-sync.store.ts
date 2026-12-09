@@ -12,45 +12,13 @@ export interface SpaceSyncStatus {
   last_synced_at?: string | null;
   last_synced_at_by_space?: Record<string, string | null>;
   end_of_sync_at_by_space?: Record<string, string | null>;
-  pending_event_count: number;
-  outbox_event_count: number;
-  acked_event_count: number;
-  seen_event_count: number;
-  tombstone_count: number;
-}
-
-// One change waiting to reach a peer. `title` is given by the backend only
-// for a Quest or a Space; the frontend names the other entity types.
-export interface SyncQueueEntry {
-  entity_type: string;
-  entity_id: string;
-  space_id: string;
-  title: string | null;
 }
 
 export interface SyncQueueSummary {
   peer_device_id: string;
-  // The real total; `entries` is capped by the backend.
-  pending_count: number;
-  entries: SyncQueueEntry[];
-  last_acked_at: string | null;
-}
-
-export interface SpaceSyncTickPeer {
-  peer_device_id: string;
-  sent_events: number;
-  received_events: number;
-  acked_events: number;
-  transferred_objects: number;
-  last_transfer_at: string;
-}
-
-export interface SpaceSyncTickResult {
-  sent_events: number;
-  applied_events: number;
-  received_acks: number;
-  peers: SpaceSyncTickPeer[];
-  ticked_at: string;
+  synced: boolean;
+  last_synced_at: string | null;
+  other_version: string | null;
 }
 
 export interface CustomSpaceDescriptor {
@@ -168,7 +136,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     return mapped;
   }
 
-  async function resolveCustomSpaceMapping(
+  async function setCustomSpaceMapping(
     peerDeviceId: string,
     remoteSpaceId: string,
     resolutionMode: "create_new" | "use_existing",
@@ -176,7 +144,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     remoteSpaceName?: string,
   ) {
     const unresolvedBefore = unresolvedCustomSpacesByPeer.value[peerDeviceId] ?? [];
-    const result = await invoke<SpaceMappingApplyResult>("space_sync_resolve_custom_space_mapping", {
+    const result = await invoke<SpaceMappingApplyResult>("space_sync_set_custom_space_mapping", {
       peerDeviceId,
       remoteSpaceId,
       remoteSpaceName,
@@ -192,7 +160,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     return result;
   }
 
-  async function approvePendingSpaceSyncRequest(peerDeviceId: string, spaceId?: string): Promise<SpaceMappingApplyResult> {
+  async function acceptPendingSpaceSyncRequest(peerDeviceId: string, spaceId?: string): Promise<SpaceMappingApplyResult> {
     const pendingEntry = Object.entries(pendingSpaceSyncRequestsByPeer.value).find(
       ([, request]) => request.peer_device_id === peerDeviceId && (!spaceId || request.mapped_space_ids.includes(spaceId)),
     );
@@ -202,7 +170,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     }
     delete pendingSpaceSyncRequestsByPeer.value[pendingEntry[0]];
     try {
-      const result = await invoke<SpaceMappingApplyResult>("space_sync_apply_remote_mappings", {
+      const result = await invoke<SpaceMappingApplyResult>("space_sync_accept_remote_mappings", {
         peerDeviceId,
         mappedSpaceIds: pendingRequest.mapped_space_ids,
         customSpaces: pendingRequest.custom_spaces,
@@ -242,8 +210,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     }
   }
 
-  // The Device page's sync queue: "has my data synced?". It also gives the
-  // titles behind the count, so it is read only while that page is open.
+  // The Device page reads this pair's sync status, with no list of entries.
   async function refreshSyncQueue(peerDeviceId: string): Promise<SyncQueueSummary | null> {
     try {
       const summary = await invoke<SyncQueueSummary>("space_sync_queue_summary", { peerDeviceId });
@@ -257,18 +224,14 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
 
   // One sync pass now. The backend's keeper runs sync by itself; this is
   // for a person's act, and for the first read after the app starts.
-  async function runSpaceSyncTick() {
+  async function compareSpaceSync() {
     const peerIds = pairedDeviceIds();
     for (const peerId of peerIds) syncingByPeer.value[peerId] = true;
     try {
-      const tick = await invoke<SpaceSyncTickResult>("space_sync_tick");
-      for (const peer of tick.peers) {
-        if (peer.transferred_objects > 0) lastSyncedAtByPeer.value[peer.peer_device_id] = peer.last_transfer_at;
-      }
-      if (tick.applied_events > 0) lastAppliedSyncAt.value = tick.ticked_at;
+      await invoke("space_sync_compare");
       for (const peerId of peerIds) void refreshSpaceSyncStatus(peerId);
     } catch (error) {
-      console.warn("[space-sync] tick failed", error);
+      console.warn("[space-sync] comparison failed", error);
     } finally {
       for (const peerId of peerIds) syncingByPeer.value[peerId] = false;
     }
@@ -361,7 +324,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     );
     void takeSpaceMappingUpdates();
     // One pass at app start, for the first read of the sync status.
-    void runSpaceSyncTick();
+    void compareSpaceSync();
   }
 
   return {
@@ -375,8 +338,8 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     start,
     loadMappedSpaces,
     saveMappedSpaces,
-    resolveCustomSpaceMapping,
-    approvePendingSpaceSyncRequest,
+    setCustomSpaceMapping,
+    acceptPendingSpaceSyncRequest,
     getMappedSpaceIds,
     getUnresolvedCustomSpaces,
     getPendingSpaceSyncRequest,
@@ -389,7 +352,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     getSyncQueue,
     refreshSyncQueue,
     isSyncingPeer,
-    runSpaceSyncTick,
+    compareSpaceSync,
     takeSpaceMappingUpdates,
     forgetPeer,
   };

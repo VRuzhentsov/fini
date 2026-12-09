@@ -17,12 +17,13 @@ test('live Personal quest sync updates Focus on the peer without confirmation', 
 
   await syncPersonalSpace(testDeviceA, syncedB.identity.device_id, testDeviceB, syncedA.identity.device_id);
   const lastSyncedBefore = await waitForPersonalLastSyncedLabel(testDeviceB, syncedA.identity.device_id);
+  // The label shows whole seconds. This wait only separates its two values.
   await sleep(1_100);
 
-  await openFocus(testDeviceA);
+  await Promise.all([openFocus(testDeviceA), openFocus(testDeviceB)]);
   await submitQuest(testDeviceA, questTitle);
 
-  await waitForQuestOnFocus(testDeviceA, testDeviceB, questTitle);
+  await waitForQuestOnFocus(testDeviceB, questTitle);
   const lastSyncedAfter = await waitForPersonalLastSyncedLabelChange(
     testDeviceB,
     syncedA.identity.device_id,
@@ -40,31 +41,28 @@ test('second live Personal quest from peer appears in Focus backlog list', async
   const secondQuestTitle = `Backlog peer ${Date.now()}`;
 
   await syncPersonalSpace(testDeviceA, syncedB.identity.device_id, testDeviceB, syncedA.identity.device_id);
+  await Promise.all([openFocus(testDeviceA), openFocus(testDeviceB)]);
 
   let activeTitle = await tryFocusActiveQuestTitle(testDeviceA);
   if (!activeTitle) {
     await openFocus(testDeviceA);
     await submitQuest(testDeviceA, firstQuestTitle);
-    await waitForQuestOnFocus(testDeviceA, testDeviceB, firstQuestTitle);
+    await waitForQuestOnFocus(testDeviceB, firstQuestTitle);
     activeTitle = await focusActiveQuestTitle(testDeviceA);
   }
 
   await openFocus(testDeviceB);
   await submitQuest(testDeviceB, secondQuestTitle);
 
-  await waitForQuestInBacklog(testDeviceB, testDeviceA, secondQuestTitle);
+  await waitForQuestInBacklog(testDeviceA, secondQuestTitle);
   expect(await focusActiveQuestTitle(testDeviceA)).toBe(activeTitle);
+  await expectNoIncomingSpaceSyncDialog(testDeviceA);
+  await expectNoIncomingSpaceSyncDialog(testDeviceB);
 });
 
 async function openFocus(testDevice: TestDevice): Promise<void> {
   await testDevice.page.click('nav.nav a[href="#/main"]');
   await testDevice.page.waitForSelector('[data-testid="chat-input"]', TIMEOUT_MS);
-}
-
-async function reopenFocus(testDevice: TestDevice): Promise<void> {
-  await testDevice.page.click('nav.nav a[href="#/settings"]');
-  await testDevice.page.waitForSelector('[data-testid="settings-devices"]', TIMEOUT_MS);
-  await openFocus(testDevice);
 }
 
 async function submitQuest(testDevice: TestDevice, title: string): Promise<void> {
@@ -82,34 +80,25 @@ async function submitQuest(testDevice: TestDevice, title: string): Promise<void>
   await testDevice.page.click('[data-testid="chat-submit"]');
 
   await pollUntil(`${testDevice.slug} local quest appears`, async () => {
-    await testDevice.invoke('space_sync_tick');
-    await openFocus(testDevice);
     return (await focusHasQuest(testDevice, title)) || false;
   }, TIMEOUT_MS, 1_000);
 }
 
 async function waitForQuestOnFocus(
-  sender: TestDevice,
   receiver: TestDevice,
   title: string,
 ): Promise<void> {
-  await openFocus(receiver);
+  // Keep Focus open. A new page read could hide a missing frontend event.
   await pollUntil(`${receiver.slug} synced quest appears on Focus`, async () => {
-    await tickTestDevices([sender, receiver]);
-    await reopenFocus(receiver);
     return (await focusHasQuest(receiver, title)) || false;
   }, TIMEOUT_MS, 1_000);
 }
 
 async function waitForQuestInBacklog(
-  sender: TestDevice,
   receiver: TestDevice,
   title: string,
 ): Promise<void> {
-  await openFocus(receiver);
   await pollUntil(`${receiver.slug} synced quest appears in backlog`, async () => {
-    await tickTestDevices([sender, receiver]);
-    await reopenFocus(receiver);
     return (await backlogHasQuest(receiver, title)) || false;
   }, TIMEOUT_MS, 1_000);
 }
@@ -147,10 +136,4 @@ async function tryFocusActiveQuestTitle(testDevice: TestDevice): Promise<string 
 
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function tickTestDevices(testDevices: TestDevice[]): Promise<void> {
-  for (const testDevice of testDevices) {
-    await testDevice.invoke('space_sync_tick');
-  }
 }

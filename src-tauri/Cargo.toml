@@ -57,10 +57,12 @@ tauri = { version = "2", features = [], optional = true }
 tauri-plugin-opener = { version = "2", optional = true }
 diesel = { version = "2", features = ["sqlite", "returning_clauses_for_sqlite_3_35", "r2d2"] }
 diesel_migrations = "2"
+loro = "1"
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 base64 = "0.22"
 sherpa-onnx = "0.1.9"
 sherpa-onnx-sys = "0.1.9"
@@ -105,8 +107,8 @@ data-encoding = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18.2", optional = true }
 notify-rust = { version = "4", optional = true }
-ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
-ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
+ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
+ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
 # Only used behind #[cfg(target_os = "linux")] (resume_watcher's sleep/wake
 # watcher, settings.service.rs's portal theme-change watcher, both over the
 # session/system D-Bus) -- kept target-gated rather than unconditional so
@@ -118,15 +120,15 @@ zvariant = "5.10.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # The WinRT driver of ble-gatt (its ADR-0011): the Bluetooth channel on Windows.
-ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
-ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
+ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
+ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
-ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
+ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
+ble-gatt-iroh = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
 # Ships ble-gatt's Kotlin bridge, builds the Android backend after the
 # Activity is up, and asks for the Bluetooth runtime permissions.
-tauri-plugin-ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", tag = "v0.2.2", optional = true }
+tauri-plugin-ble-gatt = { git = "https://github.com/VRuzhentsov/ble-gatt", rev = "988b14e4393fd861b847e5c352a88385fcd7227a", optional = true }
 ndk-context = "0.1"
 tokio-stream = "0.1"
 jni = "0.21"

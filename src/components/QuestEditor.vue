@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import type { ChecklistActivity, Energy, Priority, Quest, UpdateQuestInput } from "../stores/quest";
+import { useQuestStore, type Energy, type Priority, type Quest, type UpdateQuestInput } from "../stores/quest";
 import { SPACE_COLOR_CLASS } from "../stores/space";
-import { parseChecklist } from "../utils/checklist";
+import { ChecklistMode, parseChecklist, serializeChecklist, type ChecklistItem } from "../utils/checklist";
+import { EditScope } from "../utils/quest";
+import QuestFieldHistory from "./QuestFieldHistory.vue";
 import {
   PaperClipIcon,
   TagIcon,
@@ -20,8 +22,6 @@ const props = defineProps<{
   isFocus?: boolean;
   reminderText?: string;
   timestampText?: string;
-  /** Post-completion audit trail (issue #128) — only meaningful for checklist quests. */
-  checklistActivity?: ChecklistActivity[];
   /** Set for a repeating quest, so the caller can present the "This day" / "All days" scope
    * choice for a checklist edit (ADR-0012 D8). */
   isRecurring?: boolean;
@@ -30,43 +30,56 @@ const props = defineProps<{
 const emit = defineEmits<{
   update: [patch: UpdateQuestInput];
   complete: [];
-  restore: [];
+  updateStatus: [];
   setFocus: [];
   collapse: [];
   openReminder: [];
   more: [event: MouseEvent];
-  toggleChecklistItem: [itemId: string, checked: boolean];
-  addChecklistItem: [text: string];
-  editChecklistItemText: [itemId: string, text: string];
-  removeChecklistItem: [itemId: string];
 }>();
 
+const store = useQuestStore();
+const historyOpen = ref(false);
 const title = ref(props.quest.title);
 const description = ref(props.quest.description ?? "");
+const checklistGeneration = ref(0);
 
 watch(
-  () => props.quest,
-  (quest) => {
-    title.value = quest.title;
-    description.value = quest.description ?? "";
+  () => [store.questKey(props.quest), props.quest.status, props.quest.title, props.quest.description ?? ""] as const,
+  ([key, status, nextTitle, nextDescription], [oldKey, oldStatus, oldTitle, oldDescription]) => {
+    const changedQuest = key !== oldKey || status !== oldStatus;
+    if (changedQuest || title.value === oldTitle) title.value = nextTitle;
+    if (changedQuest || description.value === oldDescription) description.value = nextDescription;
+    if (changedQuest) {
+      historyOpen.value = false;
+      checklistGeneration.value++;
+    }
   },
 );
 
-function saveTitle() {
+function restoreDescription() {
+  description.value = props.quest.description ?? "";
+  checklistGeneration.value++;
+}
+
+defineExpose({ restoreDescription });
+
+function updateTitle() {
   const value = title.value.trim();
   if (!value) {
     title.value = props.quest.title;
     return;
   }
+  title.value = value;
   if (value !== props.quest.title) emit("update", { title: value });
 }
 
-function saveDescription() {
+function updateDescription() {
   const value = description.value.trim() || null;
+  description.value = value ?? "";
   if (value !== props.quest.description) emit("update", { description: value });
 }
 
-function onTitleKeydown(event: KeyboardEvent) {
+function receiveTitleKey(event: KeyboardEvent) {
   if (event.key !== "Enter") return;
   event.preventDefault();
   (event.target as HTMLInputElement).blur();
@@ -76,38 +89,32 @@ function spaceCss(): string {
   return SPACE_COLOR_CLASS[props.quest.space_id] ?? "";
 }
 
-const checklistItems = computed(() => parseChecklist(props.quest.description));
+const checklistItems = computed<ChecklistItem[]>((previous) => {
+  const items = parseChecklist(props.quest.description);
+  const unchanged = previous !== undefined && previous.length === items.length &&
+    items.every((item, index) => item.text === previous[index].text && item.checked === previous[index].checked);
+  return unchanged ? previous : items;
+});
 const checklistDone = computed(() => checklistItems.value.filter((it) => it.checked).length);
 const checklistTotal = computed(() => checklistItems.value.length);
 const checklistProgressPct = computed(() =>
   checklistTotal.value === 0 ? 0 : (checklistDone.value / checklistTotal.value) * 100,
 );
 
-function onToggleItem(itemId: string, checked: boolean) {
-  emit("toggleChecklistItem", itemId, checked);
-}
-
-function onEditItemText(itemId: string, text: string) {
-  emit("editChecklistItemText", itemId, text);
-}
-
-function onAddItem(text: string) {
-  emit("addChecklistItem", text);
-}
-
-function onRemoveItem(itemId: string) {
-  emit("removeChecklistItem", itemId);
-}
-
-function formatActivityTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
+function updateChecklist(items: ChecklistItem[], checked: boolean) {
+  emit("update", {
+    description: serializeChecklist(items, props.quest.description) || null,
+    scope: checked && props.isRecurring ? EditScope.Day : undefined,
+    period_key: props.isRecurring ? props.quest.due ?? undefined : undefined,
   });
+}
+
+function openHistory() {
+  historyOpen.value = true;
+}
+
+function closeHistory() {
+  historyOpen.value = false;
 }
 
 // Issue #128: checklist section render decisions, per fini-frontend's renderFlags convention.
@@ -115,7 +122,10 @@ const renderFlags = computed(() => ({
   checklist: props.quest.is_checklist,
   checklistRecurringBadge: props.quest.is_checklist && !!props.isRecurring,
   checklistEditable: props.quest.is_checklist && props.quest.status === "active",
-  checklistAudit: props.quest.is_checklist && !!props.checklistActivity?.length,
+  history: historyOpen.value,
+  closed: props.quest.status !== "active",
+  timestamp: !!props.timestampText,
+  active: props.quest.status === "active",
   prose: !props.quest.is_checklist && props.quest.status === "active",
   proseReadonly: !props.quest.is_checklist && props.quest.status !== "active" && !!props.quest.description,
 }));
@@ -125,11 +135,11 @@ const renderFlags = computed(() => ({
   <div class="quest-editor" @click.stop>
     <div class="quest-editor-title-row">
       <button
-        v-if="quest.status !== 'active'"
+        v-if="renderFlags.closed"
         class="quest-editor-check"
         :class="{ completed: quest.status === 'completed', abandoned: quest.status === 'abandoned' }"
         aria-label="Make active"
-        @click.stop="emit('restore')"
+        @click.stop="emit('updateStatus')"
       />
       <button
         v-else
@@ -139,22 +149,22 @@ const renderFlags = computed(() => ({
       />
 
       <input
-        v-if="quest.status === 'active'"
+        v-if="renderFlags.active"
         v-model="title"
         class="quest-editor-title"
         type="text"
-        @blur="saveTitle"
-        @keydown="onTitleKeydown"
+        @blur="updateTitle"
+        @keydown="receiveTitleKey"
       />
       <span v-else class="quest-editor-title readonly" :class="quest.status">{{ quest.title }}</span>
 
       <span class="quest-editor-space badge badge-xs" :class="spaceCss()">{{ spaceName }}</span>
-      <span v-if="timestampText" class="quest-editor-status" :class="quest.status">
+      <span v-if="renderFlags.timestamp" class="quest-editor-status" :class="quest.status">
         {{ quest.status === "completed" ? "Completed" : "Abandoned" }} · {{ timestampText }}
       </span>
 
       <button
-        v-if="quest.status === 'active'"
+        v-if="renderFlags.active"
         class="quest-editor-icon"
         :class="{ muted: !isFocus }"
         title="Set Focus"
@@ -188,22 +198,13 @@ const renderFlags = computed(() => ({
 
       <div class="quest-editor-checklist-items">
         <ChecklistEditor
+          :key="checklistGeneration"
           :items="checklistItems"
-          :mode="renderFlags.checklistEditable ? 'active' : 'readonly'"
-          @toggle-item="onToggleItem"
-          @edit-item-text="onEditItemText"
-          @add-item="onAddItem"
-          @remove-item="onRemoveItem"
+          :mode="renderFlags.checklistEditable ? ChecklistMode.Active : ChecklistMode.Readonly"
+          @change="updateChecklist"
         />
       </div>
 
-      <div v-if="renderFlags.checklistAudit" class="quest-editor-checklist-audit">
-        <div v-for="entry in checklistActivity" :key="entry.id" class="quest-editor-checklist-audit-row">
-          <ClockIcon />
-          <span class="quest-editor-checklist-audit-detail">{{ entry.detail }}</span>
-          <span class="quest-editor-checklist-audit-time">{{ formatActivityTime(entry.created_at) }}</span>
-        </div>
-      </div>
     </div>
 
     <textarea
@@ -212,13 +213,15 @@ const renderFlags = computed(() => ({
       class="quest-editor-desc"
       placeholder="Description"
       rows="2"
-      @blur="saveDescription"
+      @blur="updateDescription"
     />
     <p v-else-if="renderFlags.proseReadonly" class="quest-editor-desc readonly">{{ quest.description }}</p>
 
+    <QuestFieldHistory v-if="renderFlags.history" :quest="quest" @close="closeHistory" />
+
     <div class="quest-editor-footer">
       <button
-        v-if="quest.status === 'active'"
+        v-if="renderFlags.active"
         data-testid="quest-reminder"
         class="quest-editor-date"
         title="Reminder"
@@ -230,7 +233,7 @@ const renderFlags = computed(() => ({
       <div v-else />
 
       <div class="quest-editor-actions">
-        <template v-if="quest.status === 'active'">
+        <template v-if="renderFlags.active">
           <button class="quest-editor-icon disabled" disabled title="Attachment"><PaperClipIcon /></button>
           <button class="quest-editor-icon disabled" disabled title="Label"><TagIcon /></button>
           <QuestMetadataButton
@@ -246,6 +249,7 @@ const renderFlags = computed(() => ({
             @update:model-value="emit('update', { priority: $event as Priority })"
           />
         </template>
+        <button type="button" class="btn btn-ghost btn-xs" @click="openHistory">History</button>
         <ActionsBtn title="More" @click.stop="emit('more', $event)" />
       </div>
     </div>
@@ -475,25 +479,4 @@ const renderFlags = computed(() => ({
   flex-direction: column;
 }
 
-.quest-editor-checklist-audit {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 4px;
-  padding: 0.5rem 0.625rem;
-  background: var(--color-base-200);
-  border-radius: 8px;
-}
-
-.quest-editor-checklist-audit-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--fg-3);
-}
-
-.quest-editor-checklist-audit-row svg { width: 12px; height: 12px; flex-shrink: 0; stroke-width: 1.7; }
-.quest-editor-checklist-audit-detail { flex: 1; min-width: 0; }
-.quest-editor-checklist-audit-time { font-family: var(--font-mono); font-size: 10px; color: var(--fg-4); }
 </style>

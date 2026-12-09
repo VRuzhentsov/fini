@@ -9,6 +9,7 @@ agent process and link to the documents.
 - [`naming.md`](naming.md): the English that Fini uses (STE), the check of
   each word, and how to write a name.
 - [`glossary.md`](glossary.md): what each word means.
+- [`planning.md`](planning.md): how to write plans and decide independent questions.
 - This file: where each kind of document goes, how to write it, and which
   changes need approval.
 - The `dev` skill, "Use STE"
@@ -21,8 +22,9 @@ All documents are in `docs/`:
 
 | Kind | Place |
 |---|---|
-| Architecture: how a part of the app works | `docs/architecture/<part>.md` (for example `communication.md`) |
+| Architecture: the target design of a part of the app | `docs/architecture/<part>.md` (for example `communication.md`) |
 | How code is shaped, in all parts of the app | `docs/architecture/code-design.md` |
+| Data ownership and space-document storage | [`architecture/data.md`](architecture/data.md) |
 | Code style rules, backend and frontend | [`code-style.md`](code-style.md) |
 | Development guidelines: project map, design source, commands, repo automation, agent work | [`development.md`](development.md) |
 | Test surfaces, test commands, how to write tests | [`testing.md`](testing.md); the e2e harness in [`e2e.md`](e2e.md) and [`e2e-android.md`](e2e-android.md) |
@@ -33,11 +35,44 @@ All documents are in `docs/`:
 | Decision records | `docs/adr/` — written only together with the project owner, while a plan is discussed |
 | What a word means | `docs/glossary.md` |
 | How Fini writes: STE, the check of each word, how names are formed | `docs/naming.md` |
-| Plans of past work | `docs/plans/` |
+| Temporary task plans, handoffs and work-in-progress patches | Local task storage outside the reviewed change; see "Before Ready for Review" |
+| Rules for plans, design sources and decisions | [`planning.md`](planning.md) |
 
 A README or a companion spec next to the code is an older form. When you
 change one, move its content to the right place in `docs/`, delete it from the
 code tree, and update the links to it. Do not start new docs next to code.
+
+## Target design
+
+Documentation defines the approved target design, not a description of the
+current code. State responsibilities, boundaries, behavior contracts,
+constraints and the reasons for design decisions.
+
+Keep details that code or config already defines in that code or config.
+Link to it instead of repeating field lists, event variants, function
+signatures or control flow. Include a code detail only when it explains a
+design rule or an external contract.
+
+Keep differences between the target design and implementation explicit.
+Record unfinished work and verification results in plans, handoffs or pull
+requests. A gap in the code does not change the target design.
+
+## Before Ready for Review
+
+Keep the final PR diff limited to the change and its lasting documentation.
+Complete these steps before marking the PR Ready for Review, and repeat
+them for later updates to a PR that is already ready:
+
+1. Put approved design decisions in the document that owns each topic.
+2. Record verification results and remaining gaps in the PR description.
+   Keep raw evidence, task plans, handoffs and temporary patches in local
+   task storage outside the repository.
+3. Remove task plans, handoffs and temporary patches from the final PR file
+   diff. Keep previously merged historical documents outside this cleanup
+   unless their removal is part of the requested change.
+4. Update links to point to lasting documents or source, not removed task
+   artifacts. Check that the code, target design, public contracts, PR title
+   and PR description agree. Separate missing verification from a pass.
 
 ## How to write
 
@@ -46,8 +81,6 @@ code tree, and update the links to it. Do not start new docs next to code.
   technical noun or verb that is not in the STE dictionary must be in
   `docs/glossary.md`.
 - One place for each topic. Other documents link to it; they do not repeat it.
-- Write what the code does now. Put what is not done yet in a short "Not done
-  yet" section, not between the facts.
 - Name code by its real names (types, functions, files), so that a reader can
   find it.
 - Keep docs simple and quick to read. Write only the critical, high-level
@@ -67,8 +100,6 @@ code tree, and update the links to it. Do not start new docs next to code.
 
 - Write a rule in general words. Do not name the incident that caused it.
 - Do not add a condition that the rule does not need.
-- Keep facts that code or config already holds in that code or config. The
-  document links to it.
 - Refer to the manifest (`Cargo.toml`, `package.json`) for versions. Keep
   versions, tags and commit hashes out of docs.
 - Base each rule on a source or on a decision that was made. Do not invent
@@ -96,6 +127,18 @@ When writing or editing any repo-local skill, `AGENTS.md`/`CLAUDE.md`, spec, or 
   text of the rule.
 - Do not add an example that the reader does not need. It makes the document
   longer and gives no new information.
+
+## Working-version evidence
+
+For a working version, record real app and CLI results in the pull request.
+Give the source revision, devices, commands, observed behavior and remaining
+defects. Check the user flows against the target design. A compile result
+alone does not prove app behavior. State missing evidence instead of reporting
+a pass.
+
+Keep automated test work, CI, Snyk and tooling cleanup outside this stage.
+Leave their configuration unchanged. Existing test paths are future references,
+not required checks for the working version.
 
 ## Approval
 

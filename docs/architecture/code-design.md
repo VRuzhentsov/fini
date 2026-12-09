@@ -18,8 +18,9 @@ has a defect.
   behavior uses.
 - Put state access on its owner, rather than passing an `inner` or context
   object to a free function.
-- Put domain parsing, validation and conversion on the value type or its
-  codec, using methods or associated functions. Purity alone is not an exception.
+- Put domain parsing, validation and conversion between domain types on the
+  value type or its codec, using methods or associated functions. Purity alone is not an exception.
+- A model does not know about storage. The conversion for storage (Loro, SQLite) is in the repository.
 - Keep framework entry points, commands and callbacks as thin calls to objects.
   Keep a generic free helper only when no domain type owns its operation;
   explain that exception in review.
@@ -53,20 +54,20 @@ is used through an interface.
 - **Service:** an object that does one job and owns the state of that job
   (a channel, a scanner, SpaceSync). Other parts call it through its
   interface.
-- **Repository:** the only object that reads and writes one kind of stored
-  data (the pairs, the channels of a pair, the outbox). A service gets data
-  from a repository, and does not use the database directly. Each
-  repository implements the `Repository` trait. How a repository gets its
-  connection, the trait, and the rules for transactions, are in
-  [`docs/db.md`](../db.md).
+- **Repository:** the object that reads and writes one kind of stored data
+  (quests, pairs, channels). Concrete repositories hold the data-source ports
+  they need: `SpaceDocDataSource` and `DbDataSource`. Each has its own
+  constructor; there is no shared `Repository` trait. Composition and transactions
+  are in [`docs/db.md`](../db.md); data ownership is in
+  [`data.md`](data.md#data-ownership).
 - **PubSub (event bus):** a service publishes an event when its state
   changes (a device heard, a connection up, a connection down). Other
   services subscribe to the events they need. The publisher does not know
   its subscribers.
 - **DI (dependency injection):** an object gets its services and
   repositories in its constructor, as interfaces. The app start makes the
-  objects and connects them. A test gives other implementations of the
-  same interfaces.
+  objects and connects them. Callers depend on the interfaces, not on the
+  storage library.
 
 ## One answer for one question
 

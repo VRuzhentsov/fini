@@ -87,14 +87,10 @@ const SCAN_FAILURE_PAUSE: Duration = Duration::from_secs(5);
 const ANDROID_SCAN_STARTS: usize = 5;
 const ANDROID_SCAN_START_PERIOD: Duration = Duration::from_secs(30);
 
-/// Whether one scan keeps running across connections, and for `SCAN_LINGER`
-/// after nothing wants it. Each stop and start of the scan uses one of
-/// Android's `ANDROID_SCAN_STARTS`: a pairing stopped the scan for its
-/// identify connect and its pairing connect (3 starts in 3 s), so after two
-/// fast pairings the next listing waited for a free start (11-14 s). Android
-/// can scan and connect at the same time. BlueZ breaks when a connection
-/// opens during discovery, so on Linux the scan stops for each connection.
-const SCAN_DURING_CONNECT: bool = cfg!(target_os = "android");
+/// Android keeps an idle scan for `SCAN_LINGER` to reduce scan starts.
+/// Managed discovery still stops before connection and pairing work:
+/// its metadata probes can connect to the same peer on every platform.
+const SCAN_LINGER_ENABLED: bool = cfg!(target_os = "android");
 const SCAN_LINGER: Duration = Duration::from_secs(10);
 
 /// Why a search runs (ADR-0008 D12). The coordinator hands the peer's
@@ -199,8 +195,9 @@ pub struct Scanner {
     pairing_steps: Arc<watch::Sender<usize>>,
     /// Held for the length of one candidate probe; see `connect_for_pairing`.
     candidate_probe: Mutex<()>,
-    /// One Bluetooth scan at a time. Every scan holds this for
-    /// as long as its discovery stream lives.
+    /// One Bluetooth scan at a time. Managed discovery holds this through stop.
+    /// The result preserves its SDK error for waiting connections.
+    /// Only a later successful discovery stop clears that error.
     ///
     /// Android's backend refuses a second scan while one is running ("a scan
     /// is already active"), and each caller read that refusal as "the adapter
@@ -210,7 +207,7 @@ pub struct Scanner {
     /// reverse. Linux has no such refusal, but an adapter driving two
     /// discovery sessions competes with itself (see
     /// `connect_by_advertisement`), so the lease applies on every platform.
-    scan_lock: Mutex<()>,
+    scan_lock: Mutex<Result<(), Arc<ble_gatt::BleError>>>,
     /// Set while a discovery session is actually running: `scan()` returned
     /// Ok and the stream is alive. Holding `scan_lock` is not enough -- the
     /// holder may still be waiting on an adapter that will refuse it.
@@ -279,7 +276,7 @@ impl Scanner {
             bus,
             pairing_steps: Arc::new(watch::channel(0).0),
             candidate_probe: Mutex::new(()),
-            scan_lock: Mutex::new(()),
+            scan_lock: Mutex::new(Ok(())),
             scan_running: AtomicBool::new(false),
             exchanges: StdMutex::new(HashSet::new()),
             session_connects: StdMutex::new(HashSet::new()),
@@ -347,11 +344,13 @@ impl Scanner {
         self.candidate_probe.lock().await
     }
 
-    pub(super) async fn scan_lock(&self) -> MutexGuard<'_, ()> {
+    pub(super) async fn scan_lock(&self) -> MutexGuard<'_, Result<(), Arc<ble_gatt::BleError>>> {
         self.scan_lock.lock().await
     }
 
-    pub(super) fn try_scan_lock(&self) -> Option<MutexGuard<'_, ()>> {
+    pub(super) fn try_scan_lock(
+        &self,
+    ) -> Option<MutexGuard<'_, Result<(), Arc<ble_gatt::BleError>>>> {
         self.scan_lock.try_lock().ok()
     }
 
@@ -423,16 +422,15 @@ impl Scanner {
         ConnectGuard(self.connections.clone())
     }
 
-    /// A guard for a dial the coordinator did not hand off: the running
-    /// scan sees the guard and stops, and this returns once it has (the
-    /// scan lease is free), so the dial never overlaps a scan. With
-    /// `SCAN_DURING_CONNECT` the scan keeps running and the dial starts at once.
-    pub async fn acquire_connect(&self) -> ConnectGuard {
+    /// Stop managed discovery before a connection that was not handed off.
+    /// Keep the guard only after the scan lock reports a successful drain.
+    /// A failed drain returns its SDK error and releases this connection guard.
+    pub async fn acquire_connect(&self) -> Result<ConnectGuard, Arc<ble_gatt::BleError>> {
         let guard = self.connect_guard();
-        if !SCAN_DURING_CONNECT {
-            drop(self.scan_lock().await);
-        }
-        guard
+        // Managed discovery can connect for metadata, also on Android.
+        // Keep its typed stop outcome under the scan lock for every waiting caller.
+        self.scan_lock().await.clone()?;
+        Ok(guard)
     }
 
     fn start_once(self: &Arc<Self>) {
@@ -501,12 +499,14 @@ impl Scanner {
                 "not heard"
             }
         );
-        if found.is_some() && !SCAN_DURING_CONNECT {
-            // The hand-off wakes this task before the coordinator has dropped
-            // its discovery stream; the lease comes free only once it has, so
-            // the caller's dial never overlaps the scan. `Found` holds a dial
-            // guard, so no new scan starts meanwhile.
-            drop(self.scan_lock().await);
+        if found.is_some() {
+            // The hand-off wakes this task before discovery has drained.
+            // The scan lock protects admitted available device identification and acquired cleanup.
+            // `Found` keeps a connection guard, so a new scan cannot start.
+            if let Err(error) = self.scan_lock().await.as_ref() {
+                log::warn!("[transport][ble] discovery stop failed: {error}");
+                return None;
+            }
         }
         found
     }
@@ -640,14 +640,25 @@ impl Scanner {
         failed.contains_key(address)
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_for_test(self: Arc<Self>) {
+        self.run().await;
+    }
+
     async fn run(self: Arc<Self>) {
         use futures_util::StreamExt;
 
         let mut connections = self.connections.subscribe();
+        let mut pairing_steps = self.pairing_steps.subscribe();
         loop {
-            // Never start a scan while a dial runs (see `SCAN_DURING_CONNECT`).
-            if !SCAN_DURING_CONNECT {
-                let _ = connections.wait_for(|count| *count == 0).await;
+            // Connections stop managed discovery. Pairing steps exclude Add Device available device identification.
+            let _ = connections.wait_for(|count| *count == 0).await;
+            if self.in_add_device_mode() && *pairing_steps.borrow() > 0 {
+                tokio::select! {
+                    _ = pairing_steps.wait_for(|count| *count == 0) => {},
+                    () = self.changed.notified() => {},
+                }
+                continue;
             }
 
             let mut wanted = self.wanted();
@@ -672,7 +683,21 @@ impl Scanner {
                 tokio::time::sleep(wait).await;
                 continue;
             }
-            let scan = self.scan_lock().await;
+            let mut scan = self.scan_lock().await;
+            // Eligibility can change while the owner or scan lock is awaited.
+            // Re-read it under the scan lock, immediately before SDK admission.
+            wanted = self.wanted();
+            if *connections.borrow() > 0
+                || (self.in_add_device_mode() && *pairing_steps.borrow() > 0)
+            {
+                drop(scan);
+                continue;
+            }
+            if !self.scan_wanted(&wanted) {
+                drop(scan);
+                self.changed.notified().await;
+                continue;
+            }
             self.note_scan_started();
             let mut discovered = match shared.discover().await {
                 Ok(stream) => stream,
@@ -740,23 +765,27 @@ impl Scanner {
                             if self.connect_recently_failed(&candidate.address.0) {
                                 continue;
                             }
-                            if self.hand_off(peer, &candidate.address.0) && !SCAN_DURING_CONNECT {
+                            if self.hand_off(peer, &candidate.address.0) {
                                 break;
                             }
                         }
                         Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                     },
                     // A dial started outside a hand-off: stop for it.
-                    _ = connections.wait_for(|count| *count > 0), if !SCAN_DURING_CONNECT => break,
+                    _ = connections.wait_for(|count| *count > 0) => break,
+                    _ = pairing_steps.wait_for(|count| *count > 0), if self.in_add_device_mode() => break,
                     // What is wanted changed: keep the scan running over the
                     // new set rather than restarting the radio, and stop only
-                    // once nothing is wanted any more -- with
-                    // `SCAN_DURING_CONNECT`, `SCAN_LINGER` later.
+                    // once nothing is wanted any more. Android keeps the
+                    // idle scan for `SCAN_LINGER`.
                     _ = self.changed.notified() => {
                         wanted = self.wanted();
+                        if self.in_add_device_mode() && *self.pairing_steps.borrow() > 0 {
+                            break;
+                        }
                         if self.scan_wanted(&wanted) {
                             deadline = window_end;
-                        } else if SCAN_DURING_CONNECT {
+                        } else if SCAN_LINGER_ENABLED {
                             deadline = deadline.min(tokio::time::Instant::now() + SCAN_LINGER);
                         } else {
                             break;
@@ -765,8 +794,8 @@ impl Scanner {
                 }
             }
             // Stop discovery before any dial the hand-off starts.
+            *scan = discovered.stop().await.map_err(Arc::new);
             drop(running);
-            drop(discovered);
             drop(scan);
             if self.in_add_device_mode() && cfg!(target_os = "linux") {
                 let _ = tokio::time::timeout(ADD_DEVICE_SCAN_PAUSE, self.changed.notified()).await;
@@ -797,7 +826,10 @@ impl Scanner {
         // A search for a paired device may start a scan; holding a connect
         // guard keeps it paused until the caller is done.
         let probe = self.candidate_probe().await;
-        let connect_guard = self.acquire_connect().await;
+        let connect_guard = self
+            .acquire_connect()
+            .await
+            .map_err(|error| error.to_string())?;
         let started = Instant::now();
         loop {
             let address = self
@@ -1023,7 +1055,7 @@ mod tests {
         let scan = radio.scan_lock().await;
         let connection = tokio::spawn({
             let radio = radio.clone();
-            async move { radio.acquire_connect().await }
+            async move { radio.acquire_connect().await.unwrap() }
         });
         while *radio.connections.borrow() == 0 {
             tokio::task::yield_now().await;

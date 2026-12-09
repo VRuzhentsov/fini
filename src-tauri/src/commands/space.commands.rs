@@ -1,41 +1,46 @@
-#[cfg(any(feature = "ui-plane", test))]
+#![cfg(any(feature = "ui-plane", test))]
+
+use std::sync::Arc;
+
 use tauri::State;
 
-#[cfg(any(feature = "ui-plane", test))]
 use crate::models::{CreateSpaceInput, Space, UpdateSpaceInput};
-#[cfg(any(feature = "ui-plane", test))]
-use crate::repositories::{Repository, SpaceRepository};
-#[cfg(any(feature = "ui-plane", test))]
-use crate::services::db::DbPool;
+use crate::repositories::SpaceRepository;
+use crate::services::space_sync_service::SpaceSyncService;
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn get_spaces(state: State<DbPool>) -> Result<Vec<Space>, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).list()
+pub fn space_list(spaces: State<Arc<SpaceRepository>>) -> Result<Vec<Space>, String> {
+    spaces.list()
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn create_space(state: State<DbPool>, input: CreateSpaceInput) -> Result<Space, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).create(input)
+pub fn space_create(
+    spaces: State<Arc<SpaceRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    input: CreateSpaceInput,
+) -> Result<Space, String> {
+    space_sync.update_local(false, || spaces.create(input))
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn update_space(
-    state: State<DbPool>,
+pub fn space_update(
+    spaces: State<Arc<SpaceRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
     id: String,
     input: UpdateSpaceInput,
 ) -> Result<Space, String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).update(&id, input)
+    space_sync.update_local(false, || spaces.update(&id, input))
 }
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command]
-pub fn delete_space(state: State<DbPool>, id: String) -> Result<(), String> {
-    let mut conn = state.get()?;
-    SpaceRepository::new(&mut conn).delete(&id)
+pub fn space_delete(
+    spaces: State<Arc<SpaceRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    id: String,
+) -> Result<(), String> {
+    space_sync.update_local(true, || spaces.delete(&id).map(|_| ()))
 }

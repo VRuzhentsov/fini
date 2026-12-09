@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use crate::models::channel::ChannelKind;
-use crate::repositories::{ChannelRepository, Repository};
+use crate::repositories::ChannelRepository;
 
 /// A live, point-to-point connection to one peer. Moves whole byte
 /// messages; framing is the link's concern, not the caller's.
@@ -24,6 +24,11 @@ use crate::repositories::{ChannelRepository, Repository};
 pub trait DataLink: Send {
     fn kind(&self) -> ChannelKind;
     async fn send(&mut self, payload: Vec<u8>) -> Result<(), String>;
+    /// Moves the single writer out of a session link. Receiving stays independent.
+    /// Plain pairing links do not need this operation.
+    fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+        Err("this link has no independent sender".to_string())
+    }
     /// `None` means the link closed.
     async fn recv(&mut self) -> Option<Result<Vec<u8>, String>>;
     /// The peer's address, if the link has one: an IP address, or a
@@ -50,6 +55,17 @@ pub trait DataLink: Send {
     /// The application close code the peer closed the link with, if any.
     fn close_code(&self) -> Option<u32> {
         None
+    }
+}
+
+/// The single writer of a session link. Keep a send future until it completes.
+/// Canceling a partial send requires closing the session, not sending another frame.
+#[async_trait]
+pub trait DataLinkSender: Send {
+    async fn send(&mut self, payload: Vec<u8>) -> Result<(), String>;
+
+    async fn send_frame(&mut self, frame: &PeerFrame) -> Result<(), String> {
+        self.send(codec::encode_frame(frame)?).await
     }
 }
 
@@ -136,17 +152,15 @@ pub trait ChannelService: Send + Sync {
     /// The kind of this channel.
     fn kind(&self) -> ChannelKind;
 
-    /// The database this channel reads the pairs from.
-    fn pool(&self) -> &crate::services::db::DbPool;
+    /// The injected repository of this channel's local settings.
+    fn channels(&self) -> &ChannelRepository;
 
-    /// Whether the pair with `peer_device_id` has this channel and it is on
-    /// now, read from the database each time. A removed pair, a removed
-    /// channel, and a channel that is off all give `false`.
     fn is_on(&self, peer_device_id: &str) -> bool {
-        tokio::task::block_in_place(|| {
-            let mut conn = self.pool().connection();
-            ChannelRepository::new(&mut conn).is_enabled(peer_device_id, self.kind())
-        })
+        self.channels().is_enabled(peer_device_id, self.kind())
+    }
+
+    fn has_other_version(&self, _peer_device_id: &str) -> bool {
+        false
     }
 
     /// The handlers of the links this channel gives (D15). The app start
@@ -176,7 +190,7 @@ pub trait ChannelService: Send + Sync {
 
     /// Keeps a session with every paired device that has this channel on:
     /// called on each SpaceSync tick.
-    fn keep_serving(self: Arc<Self>) {}
+    fn connect_paired_devices(self: Arc<Self>) {}
 
     /// Whether this device connects to the peer on this channel now: to
     /// settle two connections that cross.
@@ -334,11 +348,30 @@ pub mod codec {
 
         #[test]
         fn round_trips_a_peer_frame() {
-            let frame = PeerFrame::Ack {
-                event_id: "e1".to_string(),
+            let frame = PeerFrame::SpaceUpdates {
+                space_id: "1".to_string(),
+                updates: "AAECA/8=".to_string(),
+                update_id: "update".to_string(),
+                offset: 0,
+                total_len: 5,
             };
-            let decoded = decode_frame(&encode_frame(&frame).expect("encode")).expect("decode");
-            assert!(matches!(decoded, PeerFrame::Ack { event_id } if event_id == "e1"));
+            let bytes = encode_frame(&frame).expect("encode");
+            let envelope: FrameEnvelope = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope.v, ENVELOPE_VERSION);
+            assert_eq!(envelope.enc, EncScheme::None);
+            let inner: serde_json::Value = serde_json::from_slice(&envelope.payload).unwrap();
+            assert_eq!(
+                inner,
+                serde_json::json!({
+                    "type": "space_updates", "space_id": "1", "updates": "AAECA/8=",
+                    "update_id": "update", "offset": 0, "total_len": 5
+                })
+            );
+            let decoded = decode_frame(&bytes).expect("decode");
+            assert!(
+                matches!(decoded, PeerFrame::SpaceUpdates { space_id, updates, .. }
+                if space_id == "1" && updates == "AAECA/8=")
+            );
         }
 
         /// A frame `type` this build does not know decodes to `Unknown`, so
@@ -358,14 +391,15 @@ pub mod codec {
             let envelope = FrameEnvelope {
                 v: 99,
                 enc: EncScheme::None,
-                payload: serde_json::to_vec(&PeerFrame::Ack {
-                    event_id: "e1".to_string(),
+                payload: serde_json::to_vec(&PeerFrame::SpaceVersionVector {
+                    space_id: "1".to_string(),
+                    version_vector: "AA==".to_string(),
                 })
                 .unwrap(),
             };
             let err =
                 decode_frame(&serde_json::to_vec(&envelope).unwrap()).expect_err("should reject");
-            assert!(err.contains("unsupported envelope version"));
+            assert_eq!(err, "unsupported envelope version 99");
         }
     }
 }
@@ -481,7 +515,7 @@ pub mod iroh_link {
     use iroh::endpoint::{Connection, RecvStream, SendStream};
     use std::time::Duration;
 
-    use super::{ChannelKind, DataLink};
+    use super::{ChannelKind, DataLink, DataLinkSender};
 
     /// The ALPN of the frames that come before a session: pairing, adding a
     /// channel, identifying a device.
@@ -492,8 +526,10 @@ pub mod iroh_link {
     /// handshake fails. Who the peer is, is the key the handshake proved; there
     /// is no auth frame (2026-10-13: TLS only). Version 5: a repeating quest is
     /// one quest with its occurrence marks (ADR-0012 D11). Version 6: a
-    /// quest's `order_rank` is a rank key (text), not a decimal.
-    pub const SYNC_ALPN: &[u8] = b"fini/sync/6";
+    /// quest's `order_rank` is a rank key (text), not a decimal. Version 7:
+    /// space version vectors and Loro updates replace entity events. Version 8:
+    /// updates travel in chunks; sync permission stays local to each device.
+    pub const SYNC_ALPN: &[u8] = b"fini/sync/8";
 
     /// An empty frame: the dialer's first write, so that the acceptor sees the
     /// stream before the first real frame. Not a message; `recv` skips it.
@@ -513,10 +549,9 @@ pub mod iroh_link {
             .build()
     }
 
-    /// Largest frame accepted from a peer. A full sync batch is far below this;
-    /// the cap stops a broken or hostile peer from making this device allocate
-    /// without bound.
-    const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+    /// Largest frame accepted from a peer. Space history travels in smaller
+    /// chunks, including its base64 encoding and JSON envelope.
+    pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
     /// How long a closing link waits for the peer to take what was sent last.
     /// Dropping a QUIC connection discards data still in flight, which would
@@ -526,7 +561,7 @@ pub mod iroh_link {
     pub struct IrohDataLink {
         kind: ChannelKind,
         connection: Option<Connection>,
-        send: Option<SendStream>,
+        send: Option<IrohDataLinkSender>,
         recv: RecvStream,
         buffer: Vec<u8>,
         peer_addr: Option<String>,
@@ -544,8 +579,12 @@ pub mod iroh_link {
             let peer_key = connection.remote_id().to_string();
             Self {
                 kind,
+                send: Some(IrohDataLinkSender {
+                    connection: connection.clone(),
+                    send: Some(send),
+                    partial: false,
+                }),
                 connection: Some(connection),
-                send: Some(send),
                 recv,
                 buffer: Vec::new(),
                 peer_addr,
@@ -586,7 +625,13 @@ pub mod iroh_link {
         /// everything sent on it. For one-shot senders that must not return
         /// before their frame is delivered.
         pub async fn finish(mut self) {
-            if let Some(mut send) = self.send.take() {
+            if let Some(mut sender) = self.send.take() {
+                if sender.partial {
+                    return;
+                }
+                let Some(mut send) = sender.send.take() else {
+                    return;
+                };
                 let _ = send.finish();
                 let _ = tokio::time::timeout(DRAIN_TIMEOUT, send.stopped()).await;
             }
@@ -652,12 +697,14 @@ pub mod iroh_link {
         }
 
         async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
-            let send = self.send.as_mut().ok_or("link closed")?;
-            let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
-            let mut framed = Vec::with_capacity(4 + payload.len());
-            framed.extend_from_slice(&len.to_be_bytes());
-            framed.extend_from_slice(&payload);
-            send.write_all(&framed).await.map_err(|err| err.to_string())
+            self.send.as_mut().ok_or("link closed")?.send(payload).await
+        }
+
+        fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+            self.send
+                .take()
+                .map(|send| Box::new(send) as Box<dyn DataLinkSender>)
+                .ok_or_else(|| "link sender is already removed".to_string())
         }
 
         /// Cancel-safe: `RecvStream::read` is, and partial frames stay in
@@ -677,12 +724,47 @@ pub mod iroh_link {
         }
     }
 
-    impl Drop for IrohDataLink {
+    /// Owns the ordered writes and keeps the connection alive through the final drain.
+    struct IrohDataLinkSender {
+        connection: Connection,
+        send: Option<SendStream>,
+        partial: bool,
+    }
+
+    #[async_trait]
+    impl DataLinkSender for IrohDataLinkSender {
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            if self.partial {
+                return Err("a partial frame ended this sender".to_string());
+            }
+            if payload.len() > MAX_FRAME_LEN {
+                return Err(format!("frame is over the {MAX_FRAME_LEN}-byte limit"));
+            }
+            let send = self.send.as_mut().ok_or("link closed")?;
+            let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
+            let mut framed = Vec::with_capacity(4 + payload.len());
+            framed.extend_from_slice(&len.to_be_bytes());
+            framed.extend_from_slice(&payload);
+            self.partial = true;
+            let result = send.write_all(&framed).await.map_err(|err| err.to_string());
+            if result.is_ok() {
+                self.partial = false;
+            }
+            result
+        }
+    }
+
+    impl Drop for IrohDataLinkSender {
         fn drop(&mut self) {
-            let (Some(connection), Some(mut send)) = (self.connection.take(), self.send.take())
-            else {
+            let Some(mut send) = self.send.take() else {
                 return;
             };
+            // A canceled write must not become a completed frame or precede another frame.
+            if self.partial {
+                let _ = send.reset(iroh::endpoint::VarInt::from_u32(0));
+                return;
+            }
+            let connection = self.connection.clone();
             let _ = send.finish();
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return;
@@ -698,39 +780,6 @@ pub mod iroh_link {
 }
 
 // ---- The data that the channels carry and give ----
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncEventEnvelope {
-    pub event_id: String,
-    pub correlation_id: String,
-    pub origin_device_id: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub space_id: String,
-    pub op_type: String,
-    pub payload: Option<String>,
-    pub updated_at: String,
-    pub created_at: String,
-}
-
-impl SyncEventEnvelope {
-    /// Whether this change wins over `existing`, a change to the same
-    /// entity: the newer `updated_at` wins; on a tie the lower
-    /// `origin_device_id`, then the lower `event_id`.
-    pub fn wins_over(&self, existing: &SyncEventEnvelope) -> bool {
-        match self.updated_at.cmp(&existing.updated_at) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => {
-                match self.origin_device_id.cmp(&existing.origin_device_id) {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Greater => false,
-                    std::cmp::Ordering::Equal => self.event_id < existing.event_id,
-                }
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomSpaceDescriptor {
@@ -812,16 +861,18 @@ pub enum PeerFrame {
     PairAccept(PairAcceptPayload),
     #[serde(rename = "pair_complete")]
     PairComplete(PairCompletePayload),
-    #[serde(rename = "sync_event")]
-    SyncEvent(SyncEventEnvelope),
-    #[serde(rename = "ack")]
-    Ack { event_id: String },
-    #[serde(rename = "bootstrap_start")]
-    BootstrapStart { space_id: String },
-    #[serde(rename = "bootstrap_end")]
-    BootstrapEnd {
+    #[serde(rename = "space_version_vector")]
+    SpaceVersionVector {
         space_id: String,
-        completed_at: String,
+        version_vector: String,
+    },
+    #[serde(rename = "space_updates")]
+    SpaceUpdates {
+        space_id: String,
+        updates: String,
+        update_id: String,
+        offset: usize,
+        total_len: usize,
     },
     #[serde(rename = "space_mapping_update")]
     SpaceMappingUpdate {
@@ -829,8 +880,6 @@ pub enum PeerFrame {
         custom_spaces: Vec<CustomSpaceDescriptor>,
         sent_at: String,
     },
-    #[serde(rename = "space_sync_end")]
-    SpaceSyncEnd { space_id: String, ended_at: String },
     /// This device's own Bluetooth address, sent once on a Network session
     /// by a device that can read it (Linux).
     #[serde(rename = "bluetooth_address_update")]
@@ -873,31 +922,80 @@ impl PeerFrame {
 mod tests {
     use super::*;
 
-    fn change(event_id: &str, origin_device_id: &str, updated_at: &str) -> SyncEventEnvelope {
-        SyncEventEnvelope {
-            event_id: event_id.to_string(),
-            correlation_id: "corr-1".to_string(),
-            origin_device_id: origin_device_id.to_string(),
-            entity_type: "quest".to_string(),
-            entity_id: "q1".to_string(),
-            space_id: "1".to_string(),
-            op_type: "upsert".to_string(),
-            payload: None,
-            updated_at: updated_at.to_string(),
-            created_at: "2026-01-01T00:00:00Z".to_string(),
-        }
-    }
-
+    /// ADR-0014 D5: causal edits win; simultaneous edits use Lamport time,
+    /// then the higher Loro peer id. Wall-clock time and event ids are absent.
     #[test]
-    fn the_newer_change_wins_and_ties_go_to_the_lower_ids() {
-        let t1 = "2026-03-01T00:00:00Z";
-        let t2 = "2026-03-02T00:00:00Z";
-        assert!(change("e1", "a", t2).wins_over(&change("e2", "b", t1)));
-        assert!(!change("e1", "a", t1).wins_over(&change("e2", "b", t2)));
-        assert!(change("e1", "aaa", t1).wins_over(&change("e2", "bbb", t1)));
-        assert!(!change("e1", "bbb", t1).wins_over(&change("e2", "aaa", t1)));
-        assert!(change("aaa", "d", t1).wins_over(&change("bbb", "d", t1)));
-        assert!(!change("bbb", "d", t1).wins_over(&change("aaa", "d", t1)));
+    fn causal_edits_win_and_concurrent_ties_use_the_higher_loro_peer_id() {
+        use loro::{ExportMode, LoroDoc};
+        let a = LoroDoc::new();
+        let b = LoroDoc::new();
+        assert_ne!(a.peer_id(), b.peer_id());
+        let (low, high) = if a.peer_id() < b.peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        low.get_map("quest").insert("title", "low").unwrap();
+        low.commit();
+        high.get_map("quest").insert("title", "high").unwrap();
+        high.commit();
+        let low_update = low.export(ExportMode::Snapshot).unwrap();
+        let high_update = high.export(ExportMode::Snapshot).unwrap();
+        low.import(&high_update).unwrap();
+        high.import(&low_update).unwrap();
+        assert_eq!(low.get_deep_value(), high.get_deep_value());
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "high".into()
+        );
+        assert_eq!(
+            high.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "high".into()
+        );
+
+        let before = low.oplog_vv();
+        low.get_map("quest").insert("title", "later-low").unwrap();
+        low.commit();
+        high.import(&low.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-low".into()
+        );
+        assert_eq!(
+            high.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-low".into()
+        );
+        let before = high.oplog_vv();
+        high.get_map("quest").insert("title", "later-high").unwrap();
+        high.commit();
+        low.import(&high.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(
+            low.get_map("quest")
+                .get("title")
+                .unwrap()
+                .into_value()
+                .unwrap(),
+            "later-high".into()
+        );
+        assert_eq!(low.get_deep_value(), high.get_deep_value());
     }
 
     /// The log line for an unexpected first frame names the frame by its

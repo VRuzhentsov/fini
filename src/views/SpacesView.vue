@@ -7,7 +7,7 @@ const newName = ref("");
 const editingId = ref<string | null>(null);
 const editingName = ref("");
 
-onMounted(() => store.fetchSpaces());
+onMounted(() => store.listSpaces());
 
 async function add() {
   const name = newName.value.trim();

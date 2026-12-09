@@ -27,8 +27,8 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "ble-gatt"
-version = "0.2.2"
-source = "git+https://github.com/VRuzhentsov/ble-gatt?tag=v0.2.2#77676daffcab157197be6c40e25e908952dec341"
+version = "0.2.4"
+source = "git+https://github.com/VRuzhentsov/ble-gatt?rev=988b14e4393fd861b847e5c352a88385fcd7227a#988b14e4393fd861b847e5c352a88385fcd7227a"
 dependencies = [
  "async-trait",
  "bluer",

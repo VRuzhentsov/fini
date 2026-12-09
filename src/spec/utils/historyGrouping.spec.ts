@@ -1,5 +1,6 @@
 import { sortHistoryItems } from "../../utils/historyGrouping";
-import type { Quest } from "../../stores/quest";
+import { questRowKey, type Quest } from "../../stores/quest";
+import { QuestStatus } from "../../utils/quest";
 
 const DAILY = JSON.stringify({ preset: "daily" });
 
@@ -16,6 +17,7 @@ function quest(input: Partial<Quest> & Pick<Quest, "id" | "title" | "status" | "
     due_time: input.due_time ?? null,
     repeat_rule: input.repeat_rule ?? null,
     completed_at: input.completed_at ?? null,
+    deleted_at: input.deleted_at ?? null,
     order_rank: input.order_rank ?? "a0",
     focus_enter_count: input.focus_enter_count ?? 0,
     created_at: input.created_at ?? input.updated_at,
@@ -30,24 +32,24 @@ function day(due: string, input: Partial<Quest> & Pick<Quest, "status" | "update
 }
 
 describe("sortHistoryItems", () => {
-  it("shows only the latest closed day of a repeating quest", () => {
+  it("keeps every closed day with a distinct row key, newest first", () => {
     const result = sortHistoryItems([
       day("2026-05-01", { status: "completed", updated_at: "2026-05-01T10:00:00Z" }),
       day("2026-05-03", { status: "abandoned", updated_at: "2026-05-03T10:00:00Z" }),
     ]);
 
-    expect(result).toHaveLength(1);
-    expect(result[0].due).toBe("2026-05-03");
+    expect(result).toHaveLength(2);
+    expect(result.map(questRowKey)).toEqual(["daily:2026-05-03", "daily:2026-05-01"]);
   });
 
-  it("prefers completed_at over updated_at when picking the latest", () => {
+  it("orders all closed days by completed_at before updated_at", () => {
     const result = sortHistoryItems([
       day("2026-05-01", { status: "completed", completed_at: "2026-05-05T10:00:00Z", updated_at: "2026-05-01T10:00:00Z" }),
       day("2026-05-03", { status: "abandoned", updated_at: "2026-05-03T10:00:00Z" }),
     ]);
 
-    expect(result).toHaveLength(1);
-    expect(result[0].due).toBe("2026-05-01");
+    expect(result).toHaveLength(2);
+    expect(result.map(questRowKey)).toEqual(["daily:2026-05-01", "daily:2026-05-03"]);
   });
 
   it("passes through a single closed day of a repeating quest unchanged", () => {
@@ -74,6 +76,17 @@ describe("sortHistoryItems", () => {
       quest({ id: "b", title: "solo2", status: "completed", updated_at: "2026-05-03T10:00:00Z" }),
     ]);
 
-    expect(result.map((q) => q.id)).toEqual(["daily", "b", "a"]);
+    expect(result.map(questRowKey)).toEqual(["daily:2026-05-04", "b", "daily:2026-05-02", "a"]);
+  });
+
+  it("uses distinct day keys to order equal moments without changing the input rows", () => {
+    const first = day("2026-05-01", { status: QuestStatus.Completed, updated_at: "2026-05-05T10:00:00Z" });
+    const second = day("2026-05-03", { status: QuestStatus.Abandoned, updated_at: "2026-05-05T10:00:00Z" });
+    const input = [second, first];
+    const result = sortHistoryItems(input);
+    expect(result.map(questRowKey)).toEqual(["daily:2026-05-01", "daily:2026-05-03"]);
+    expect(input).toEqual([second, first]);
+    expect(result[0]).toBe(first);
+    expect(result[1]).toBe(second);
   });
 });

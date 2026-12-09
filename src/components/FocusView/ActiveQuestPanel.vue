@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { CheckCircleIcon } from "@heroicons/vue/24/outline";
-import { isRepeating, useQuestStore, type Quest } from "../../stores/quest";
+import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../../stores/quest";
 import { EditScope } from "../../utils/quest";
 import { localDateStr } from "../../utils/date";
 import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
 import { useContextMenu } from "../../composables/useContextMenu";
 import { hasMissedDays, useQuestMenu } from "../../composables/useQuestMenu";
 import { useReminderNotifications } from "../../composables/useReminderNotifications";
-import { parseChecklist } from "../../utils/checklist";
+import { ChecklistMode, checklistCounts, parseChecklist, serializeChecklist, type ChecklistItem } from "../../utils/checklist";
 import ChecklistEditor from "../ChecklistEditor.vue";
 import QuestEditor from "../QuestEditor.vue";
 import QuestMetadataButton from "../QuestMetadataButton.vue";
@@ -33,61 +33,62 @@ let completeHoldOpenedMenu = false;
 
 const renderFlags = computed(() => ({
   checklist: props.quest.is_checklist,
+  editor: expanded.value,
+  energy: props.quest.energy !== "medium",
+  priority: props.quest.priority !== "medium",
+  reminder: reminderOpen.value,
+  scope: !!pendingScopeAction.value,
   // ADR-0012 D7: holding Complete on a repeating quest opens its menu.
   completeHoldMenu: isRepeating(props.quest),
   // One tap closes every open day through today; shown only when a day before today is open.
-  completeThroughTodayButton:
+  completeOpenDaysButton:
     hasMissedDays(props.quest) && (props.quest.due ?? "") < localDateStr(new Date()),
 }));
+const checklistProgress = computed(() => checklistCounts(props.quest.description).join("/"));
 const checklistItems = computed(() => parseChecklist(props.quest.description));
 
-function onToggleChecklistItem(itemId: string, checked: boolean) {
-  store.toggleChecklistItem(props.quest.id, itemId, checked);
+const pendingScopeAction = ref<{ quest: Quest; patch: UpdateQuestInput } | null>(null);
+const editor = ref<InstanceType<typeof QuestEditor> | null>(null);
+
+watch(() => store.questKey(props.quest), () => {
+  pendingScopeAction.value = null;
+  reminderOpen.value = false;
+});
+
+function closeScope() {
+  pendingScopeAction.value = null;
+  editor.value?.restoreDescription();
 }
 
-// Captures the quest at the moment the scope sheet opens (not just at resolution time): Focus
-// can refresh or replace `activeQuest` while the sheet is still open (e.g. after a sync or
-// reminder refresh), and resolving against a freshly-read props.quest could apply this pending
-// item edit to a different quest than the one that actually opened the sheet.
-type PendingScopeAction =
-  | { quest: Quest; kind: "add"; payload: string }
-  | { quest: Quest; kind: "remove"; payload: string }
-  | { quest: Quest; kind: "edit"; payload: { itemId: string; text: string } };
+function closeEditor() {
+  closeScope();
+  expanded.value = false;
+}
 
-const pendingScopeAction = ref<PendingScopeAction | null>(null);
-
-/** A checklist edit of a repeating quest asks "This day" / "All days" first (ADR-0012 D8). */
-function editChecklist(action: PendingScopeAction) {
-  if (isRepeating(action.quest)) {
-    pendingScopeAction.value = action;
+async function updateQuest(patch: UpdateQuestInput) {
+  const quest = props.quest;
+  if (isRepeating(quest) && patch.description !== undefined && !patch.scope) {
+    pendingScopeAction.value = { quest, patch };
     return;
   }
-  void applyChecklistEdit(action, EditScope.All);
+  await store.updateQuest(quest.id, { ...patch, period_key: isRepeating(quest) ? quest.due ?? undefined : undefined });
 }
 
-function onEditChecklistItemText(itemId: string, text: string) {
-  editChecklist({ quest: props.quest, kind: "edit", payload: { itemId, text } });
-}
-
-function onAddChecklistItem(text: string) {
-  editChecklist({ quest: props.quest, kind: "add", payload: text });
-}
-
-function onRemoveChecklistItem(itemId: string) {
-  editChecklist({ quest: props.quest, kind: "remove", payload: itemId });
-}
-
-async function applyChecklistEdit(action: PendingScopeAction, scope: EditScope) {
-  const { quest } = action;
-  if (action.kind === "add") await store.addChecklistItem(quest.id, action.payload, scope);
-  else if (action.kind === "remove") await store.removeChecklistItem(quest.id, action.payload, scope);
-  else await store.editChecklistItemText(quest.id, action.payload.itemId, action.payload.text, scope);
+async function updateChecklist(items: ChecklistItem[], checked: boolean) {
+  if (!checked) return;
+  const recurring = isRepeating(props.quest);
+  if (recurring && !props.quest.due) return;
+  await updateQuest({
+    description: serializeChecklist(items, props.quest.description) || null,
+    scope: recurring ? EditScope.Day : undefined,
+  });
 }
 
 async function onScopeChosen(scope: EditScope) {
   const action = pendingScopeAction.value;
   pendingScopeAction.value = null;
-  if (action) await applyChecklistEdit(action, scope);
+  if (!action) return;
+  await store.updateQuest(action.quest.id, { ...action.patch, scope, period_key: action.quest.due ?? undefined });
 }
 
 function onContextMenu(e: MouseEvent) {
@@ -184,8 +185,8 @@ async function completeQuest() {
   await store.updateQuest(props.quest.id, { status: "completed" });
 }
 
-async function completeThroughToday() {
-  await store.completeThroughToday(props.quest.id);
+async function completeOpenDays() {
+  await store.completeOpenDays(props.quest.id);
 }
 
 async function abandonQuest() {
@@ -204,32 +205,29 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
 
 <template>
   <QuestEditor
-    v-if="expanded"
+    v-if="renderFlags.editor"
+    ref="editor"
     :quest="quest"
     :space-name="spaceName()"
     is-focus
     :reminder-text="quest.due ? 'Date set' : 'Date'"
     :is-recurring="renderFlags.completeHoldMenu"
     @contextmenu="onContextMenu"
-    @update="store.updateQuest(quest.id, $event)"
+    @update="updateQuest"
     @complete="completeQuest"
-    @restore="store.updateQuest(quest.id, { status: 'active' })"
-    @set-focus="store.setFocusQuest(quest.id)"
-    @collapse="expanded = false"
+    @update-status="store.updateQuest(quest.id, { status: 'active' })"
+    @set-focus="store.setFocus(quest.id)"
+    @collapse="closeEditor"
     @open-reminder="reminderOpen = true"
     @more="onContextMenu"
-    @toggle-checklist-item="onToggleChecklistItem"
-    @add-checklist-item="onAddChecklistItem"
-    @edit-checklist-item-text="onEditChecklistItemText"
-    @remove-checklist-item="onRemoveChecklistItem"
   />
 
   <div v-else class="active-quest-card" @contextmenu="onContextMenu">
     <div class="active-quest-top">
       <button class="active-quest-title" @click="expanded = true">{{ quest.title }}</button>
       <div class="active-quest-meta">
-        <QuestMetadataButton v-if="quest.energy !== 'medium'" kind="energy" :model-value="quest.energy" readonly />
-        <QuestMetadataButton v-if="quest.priority !== 'medium'" kind="priority" :model-value="quest.priority" readonly />
+        <QuestMetadataButton v-if="renderFlags.energy" kind="energy" :model-value="quest.energy" readonly />
+        <QuestMetadataButton v-if="renderFlags.priority" kind="priority" :model-value="quest.priority" readonly />
         <!-- "Focus N": how many times the quest became the Focus quest. Switched off
              for now; the backend will count it again later (repositories/quest.repository.rs).
         <span v-if="quest.focus_enter_count > 1" class="badge badge-xs">Focus {{ quest.focus_enter_count }}</span> -->
@@ -253,17 +251,12 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
       </div>
     </div>
 
-    <!-- Checklist (issue #128): checkable directly from the collapsed hero card. -->
     <div v-if="renderFlags.checklist" class="active-quest-checklist" @click.stop>
-      <ChecklistEditor
-        :items="checklistItems"
-        mode="compact"
-        @toggle-item="onToggleChecklistItem"
-        @edit-item-text="onEditChecklistItemText"
-      />
+      <span class="badge badge-sm">{{ checklistProgress }}</span>
+      <ChecklistEditor :items="checklistItems" :mode="ChecklistMode.Compact" @change="updateChecklist" />
     </div>
 
-    <div class="active-quest-actions" :class="{ 'with-through-today': renderFlags.completeThroughTodayButton }">
+    <div class="active-quest-actions" :class="{ 'with-through-today': renderFlags.completeOpenDaysButton }">
       <button
         class="hold-action abandon"
         aria-label="Abandon (hold)"
@@ -276,12 +269,12 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
         <span class="hold-glyph x" />
       </button>
       <button
-        v-if="renderFlags.completeThroughTodayButton"
+        v-if="renderFlags.completeOpenDaysButton"
         class="hold-action through-today"
         title="Complete through today"
         aria-label="Complete through today"
         data-testid="focus-complete-through-today"
-        @click="completeThroughToday"
+        @click="completeOpenDays"
       >
         <CheckCircleIcon class="through-today-icon" aria-hidden="true" />
       </button>
@@ -302,16 +295,16 @@ async function onReminderSave(payload: { due: string | null; due_time: string | 
   </div>
 
   <ReminderMenu
-    v-if="reminderOpen"
+    v-if="renderFlags.reminder"
     :quest="quest"
     @close="reminderOpen = false"
     @save="onReminderSave"
   />
 
   <RecurrenceScopeSheet
-    v-if="pendingScopeAction"
-    :quest-title="pendingScopeAction.quest.title"
-    @close="pendingScopeAction = null"
+    v-if="renderFlags.scope"
+    :quest-title="pendingScopeAction?.quest.title ?? ''"
+    @close="closeScope"
     @choose="onScopeChosen"
   />
 </template>

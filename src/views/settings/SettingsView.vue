@@ -68,7 +68,7 @@ const renderFlags = computed(() => ({
 }));
 
 onMounted(() => {
-  void spaceStore.fetchSpaces();
+  void spaceStore.listSpaces();
   void deviceStore.hydrate();
   void hydrateStartupAutoUpdateSupport();
 });

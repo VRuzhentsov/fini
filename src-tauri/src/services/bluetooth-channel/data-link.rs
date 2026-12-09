@@ -57,7 +57,7 @@ impl BleDataLink {
 
     /// Central role: connect to a peer's Bluetooth address over a plain link,
     /// for Fini's own pre-pairing frames (identify, pair request/accept/
-    /// complete). Sessions use `BluetoothChannel::connect_session`.
+    /// complete). Sessions use `BluetoothChannelService::connect`.
     pub(super) async fn connect(shared: Arc<PeerLink>, address: &str) -> Result<Self, String> {
         let peer = PeerAddress(address.to_string());
         let channel = shared

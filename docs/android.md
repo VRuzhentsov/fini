@@ -8,7 +8,22 @@ build and deploy commands are in [`development.md`](development.md),
 
 ## Packages and runtime
 
-- Package: `com.fini.app` (Play Store release). `make android-debug-deploy` installs the true `debug` buildType as a separate `com.fini.app.debug` package instead (see `src-tauri/gen/android/app/build.gradle.kts`'s `applicationIdSuffix`) -- coexists safely alongside a Play-Store-installed `com.fini.app` on the same device, no certificate conflict, no uninstall ever required. Confirm which one an automation session is actually attached to via `ipc_get_backend_state`'s `app.identifier` before trusting device state.
+- Use only `com.fini.app.debug` for Android development and testing. Preserve
+  `com.fini.app` and its data. Alternative test package identities are not
+  authorized.
+- Before an update, compare the installed debug certificate with the new APK.
+  To keep debug data, use its matching signing key. If that key is unavailable,
+  locate the original key or its signing workflow.
+  When the owner explicitly approves removal of the debug app and its data,
+  uninstall only `com.fini.app.debug`, then install the new debug APK.
+  Keep the release app and its data unchanged. Use the same debug package,
+  not another test identity.
+- Package: `com.fini.app` is the Play Store release.
+  `make android-debug-deploy` installs the true `debug` build type as
+  `com.fini.app.debug`. The Gradle `applicationIdSuffix` keeps this package
+  separate from the release. Follow the certificate or approved reset procedure
+  above for an existing debug installation. Confirm the automation session's
+  target with `ipc_get_backend_state` before trusting its state.
 - The `mcp___hypothesi_tauri-mcp-server__*` driver_session/webview_*/ipc_* tools can attach to the `com.fini.app.debug` build (it's `devtools`-capable, unlike the Play Store release). Reach for that connection only when genuine IPC-level introspection is actually needed -- prefer plain `adb`/logcat/screenshots for observation and the devtools bridge for interaction otherwise; the tauri-mcp bridge is resource-heavy and should not be the default interaction path.
 - Preferred runtime commands: `make android-devices`, `make android-connect`, `make android-dev`.
 - App automation in this repo runs in debug/dev runtime, so Android validation uses the dev flow.

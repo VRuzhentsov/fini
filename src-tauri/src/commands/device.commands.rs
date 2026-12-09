@@ -8,11 +8,10 @@ use tauri::State;
 use crate::models::channel::ChannelKind;
 use crate::models::{Device, Identity};
 use crate::services::channel_service::DiscoveredDevice;
-use crate::services::db::DbPool;
 use crate::services::device_service::{
     ChannelStatus, DeviceConnectionDebugStatus, DevicePairRequestAckInput,
     DevicePairRequestBluetoothInput, DevicePairRequestInput, DeviceService, IncomingPairRequest,
-    PairCodeUpdate, PairCompletionUpdate,
+    PairCodeUpdate, PairCompletionUpdate, UpdatePairedDeviceInput,
 };
 use crate::services::space_sync_service::SpaceSyncService;
 
@@ -33,13 +32,11 @@ async fn off_main_thread<T: Send + 'static>(
 }
 
 fn statuses(
-    db: &DbPool,
     devices: &DeviceService,
     space_sync: &SpaceSyncService,
     peer_device_id: &str,
 ) -> Result<Vec<ChannelStatus>, String> {
-    let mut conn = db.get()?;
-    devices.channel_statuses(&mut conn, peer_device_id, |kind| {
+    devices.channel_statuses(peer_device_id, |kind| {
         space_sync.has_session_on(peer_device_id, kind)
     })
 }
@@ -159,63 +156,38 @@ pub fn device_paired_devices(devices: Devices) -> Result<Vec<Device>, String> {
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub fn device_save_paired_device(
-    db: State<DbPool>,
+pub fn device_update_paired_device(
     devices: Devices,
-    peer_device_id: String,
-    display_name: String,
-    bluetooth_address: Option<String>,
-    via_bluetooth: bool,
-    request_id: Option<String>,
-    endpoint_id: Option<String>,
+    input: UpdatePairedDeviceInput,
 ) -> Result<Device, String> {
-    let mut conn = db.get()?;
-    devices.save_paired_device(
-        &mut conn,
-        &peer_device_id,
-        &display_name,
-        bluetooth_address,
-        via_bluetooth,
-        request_id,
-        endpoint_id,
-    )
+    devices.update_paired_device(input)
 }
 
 #[tauri::command]
-pub fn device_unpair(
-    db: State<DbPool>,
-    devices: Devices,
-    peer_device_id: String,
-) -> Result<(), String> {
-    let mut conn = db.get()?;
-    devices.unpair(&mut conn, &peer_device_id)
+pub fn device_unpair(devices: Devices, peer_device_id: String) -> Result<(), String> {
+    devices.unpair(&peer_device_id)
 }
 
 #[tauri::command]
 pub fn device_update_last_seen(
-    db: State<DbPool>,
     devices: Devices,
     peer_device_id: String,
     last_seen_at: String,
 ) -> Result<(), String> {
-    let mut conn = db.get()?;
-    devices.update_last_seen(&mut conn, &peer_device_id, &last_seen_at)
+    devices.update_last_seen(&peer_device_id, &last_seen_at)
 }
 
 #[tauri::command]
-pub fn device_channel_statuses(
-    db: State<DbPool>,
+pub fn device_list_channel_statuses(
     devices: Devices,
     space_sync: SpaceSync,
     peer_device_id: String,
 ) -> Result<Vec<ChannelStatus>, String> {
-    statuses(&db, &devices, &space_sync, &peer_device_id)
+    statuses(&devices, &space_sync, &peer_device_id)
 }
 
 #[tauri::command]
 pub async fn device_set_channel_enabled(
-    db: State<'_, DbPool>,
     devices: Devices<'_>,
     space_sync: SpaceSync<'_>,
     peer_device_id: String,
@@ -225,20 +197,16 @@ pub async fn device_set_channel_enabled(
     devices
         .set_channel_enabled(&peer_device_id, kind, enabled)
         .await?;
-    statuses(&db, &devices, &space_sync, &peer_device_id)
+    statuses(&devices, &space_sync, &peer_device_id)
 }
 
 #[tauri::command]
 pub fn device_set_primary_channel(
-    db: State<DbPool>,
     devices: Devices,
     space_sync: SpaceSync,
     peer_device_id: String,
     primary: Option<ChannelKind>,
 ) -> Result<Vec<ChannelStatus>, String> {
-    {
-        let mut conn = db.get()?;
-        devices.set_primary_channel(&mut conn, &peer_device_id, primary)?;
-    }
-    statuses(&db, &devices, &space_sync, &peer_device_id)
+    devices.set_primary_channel(&peer_device_id, primary)?;
+    statuses(&devices, &space_sync, &peer_device_id)
 }

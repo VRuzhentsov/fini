@@ -13,7 +13,8 @@ a code example only when a rule is ambiguous without one.
 
 **Use object-oriented programming (OOP) as the default.** Put domain behavior
 on its owning object: Rust structs or enums with `impl`, or TypeScript classes.
-Put parsing and conversion on the value type or its codec, even when pure.
+Put domain parsing and conversion on the value type or its codec, even when
+pure. Keep storage conversion in the repository layer.
 Use existing owners before adding types. Check each free helper against the
 limited exceptions in `architecture/code-design.md` during code review.
 
@@ -98,9 +99,11 @@ blocks. The exception: a submodule that owns a part of the type has its own
 `multiple_inherent_impl` checks the crate, and `npm run lint:rust`
 checks each file, also for the types that have a lifetime.
 
-**Implement `Repository` for each repository.** Each `struct …Repository`
-has an `impl Repository for` in its file (`docs/db.md`, "The Repository
-trait"). `npm run lint:rust` checks it.
+**Compose repositories from data sources.** Each concrete repository holds
+the `SpaceDocDataSource` and/or `DbDataSource` ports that it needs, with its
+own constructor. `LoroSpaceDocDataSource` and `DieselDbDataSource` are the
+adapters. Use the composition rules in [`db.md`](db.md#the-parts), not a shared
+`Repository` trait.
 
 **Obey the added clippy lints.** `src-tauri/Cargo.toml`, `[lints.clippy]`,
 adds lints to the default clippy set: no `dbg!`, `todo!` or `unimplemented!`;
@@ -109,6 +112,12 @@ a `// SAFETY:` comment on each `unsafe` block; no `print!`/`println!`
 outside the CLI; and one inherent `impl` block for each type. Do not disable
 a lint for a crate or a module. Put each `#[allow]` on the smallest item,
 with a `reason = "..."` of one line.
+
+**Keep argument counts within Clippy's limit.** Pass related inputs as one
+object, or use methods on the object that owns them. Never bypass
+`clippy::too_many_arguments` with `allow`, `expect`, conditional attributes,
+compiler flags, or a higher configured limit. This rule also applies to
+constructors and Tauri commands.
 
 **Obey the ESLint rule sets.** `eslint.config.js` uses the recommended rule
 sets of ESLint, typescript-eslint and eslint-plugin-vue. It turns off only the
@@ -237,8 +246,8 @@ Keep the parent responsible for form/lifecycle orchestration and pass narrow sta
 - Each new name, comment and log message passes the STE check in `naming.md`.
 - No function has more than 300 lines of code, and no file more than 2500
   lines (`npm run lint`, and clippy for Rust).
-- Each Rust type has one inherent `impl` block, and each repository
-  implements `Repository` (`npm run lint`, and clippy).
+- Each Rust type has one inherent `impl` block. Each repository holds its
+  data-source ports and has its own constructor ([`db.md`](db.md#the-parts)).
 - No value from a closed set (state, kind, colour, problem code) is written as
   a string literal; it goes through its named const.
 - Derived state is computed when it is read, not stored.

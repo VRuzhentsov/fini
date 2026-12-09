@@ -3,6 +3,7 @@
 //! change, and the UI (D9), subscribe. The publisher does not know its
 //! subscribers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 use crate::models::Event;
@@ -13,17 +14,24 @@ const CAPACITY: usize = 256;
 
 pub struct EventBus {
     sender: broadcast::Sender<Event>,
+    notification_order: AtomicU64,
 }
 
 impl Default for EventBus {
     fn default() -> Self {
         Self {
             sender: broadcast::channel(CAPACITY).0,
+            notification_order: AtomicU64::new(1),
         }
     }
 }
 
 impl EventBus {
+    /// Order normal notification edits and accepted backup rows on this bus.
+    pub(crate) fn create_notification_order(&self) -> u64 {
+        self.notification_order.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Tells every subscriber about `event`. With no subscriber, the event
     /// goes nowhere, which is correct: nobody waits for it.
     pub fn publish(&self, event: Event) {

@@ -1,12 +1,12 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
-use diesel::prelude::*;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::models::checklist;
 use crate::models::{QuestOccurrence, OCCURRENCE_COMPLETED};
-use crate::schema::quests;
+
 use crate::services::db::utc_now;
 
 pub const ENERGY_SMALL: i64 = 1;
@@ -118,9 +118,7 @@ where
         .transpose()
 }
 
-#[derive(Queryable, Selectable, Serialize, Deserialize, Clone, Debug)]
-#[diesel(table_name = quests)]
-#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Quest {
     pub id: String,
     pub space_id: String,
@@ -150,21 +148,52 @@ pub struct Quest {
     pub focus_enter_count: i64,
     pub created_at: String,
     pub updated_at: String,
-    /// When true, `description` is authored/rendered as a checklist (task-list text,
-    /// `- [ ] text <!--k=id-->` lines) instead of prose — issue #128. There is no separate
-    /// checklist content column: the description field itself holds that task-list text, and a
-    /// checklist quest simply parses/renders that same field as a task list.
+    /// Computed from task-list lines in `description`; never an independent document field.
     #[serde(default)]
     pub is_checklist: bool,
-    /// Device-local convergence bookkeeping for the per-item checklist merge when
-    /// `is_checklist` — the last `description` value both sides last agreed on. Never included
-    /// in sync payloads.
-    #[serde(skip_serializing, default)]
-    pub checklist_base: Option<String>,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+    /// The new quest id after a move. This deletion record is for sync only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
-#[derive(Deserialize, Insertable)]
-#[diesel(table_name = quests)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListQuestsInput {
+    pub filter: QuestFilter,
+    pub order_by: QuestOrder,
+    pub page: Option<crate::models::Page>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuestFilter {
+    pub space_ids: Vec<String>,
+    pub quest_ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub deleted: Deleted,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Deleted {
+    #[default]
+    Exclude,
+    Only,
+    Include,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestOrder {
+    #[default]
+    List,
+    Rank,
+}
+
+#[derive(Deserialize)]
 pub struct CreateQuestInput {
     #[serde(default = "default_space_id")]
     pub space_id: String,
@@ -280,8 +309,7 @@ impl QuestUpdatePatch {
     }
 }
 
-#[derive(Deserialize, AsChangeset)]
-#[diesel(table_name = quests)]
+#[derive(Deserialize)]
 pub struct UpdateQuestInput {
     pub space_id: Option<String>,
     pub title: Option<String>,
@@ -658,7 +686,7 @@ impl<'q> RepeatingQuest<'q> {
             }
             if let Some(description) = &mark.description {
                 quest.description = Some(description.clone());
-                quest.checklist_base = mark.checklist_base.clone();
+                quest.is_checklist = !checklist::parse(description).is_empty();
             }
             if let Some(energy) = mark.energy {
                 quest.energy = energy;
@@ -764,17 +792,11 @@ impl EditScope {
 #[derive(Default)]
 pub(crate) struct UpdateQuestInputBuilder {
     status: Option<String>,
-    repeat_rule: Option<String>,
 }
 
 impl UpdateQuestInputBuilder {
     pub(crate) fn status(mut self, status: &str) -> Self {
         self.status = Some(status.to_string());
-        self
-    }
-
-    pub(crate) fn repeat_rule(mut self, repeat_rule: String) -> Self {
-        self.repeat_rule = Some(repeat_rule);
         self
     }
 
@@ -788,7 +810,7 @@ impl UpdateQuestInputBuilder {
             priority: None,
             due: None,
             due_time: None,
-            repeat_rule: self.repeat_rule,
+            repeat_rule: None,
             is_checklist: None,
         }
     }

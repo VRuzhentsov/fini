@@ -11,7 +11,7 @@ import {
   PaperAirplaneIcon,
   XMarkIcon,
 } from "@heroicons/vue/24/outline";
-import { serializeChecklist, type ChecklistItem } from "../../utils/checklist";
+import { ChecklistMode, serializeChecklist, type ChecklistItem } from "../../utils/checklist";
 import ChecklistEditor from "../ChecklistEditor.vue";
 import QuestMetadataButton from "../QuestMetadataButton.vue";
 import ReminderMenu from "../QuestsView/ReminderMenu.vue";
@@ -74,7 +74,7 @@ function defaultSpaceId() {
 
 onMounted(async () => {
   if (!spaceStore.spaces.length) {
-    await spaceStore.fetchSpaces();
+    await spaceStore.listSpaces();
   }
   if (!spaceStore.spaces.some((space) => space.id === selectedSpaceId.value)) {
     selectedSpaceId.value = defaultSpaceId();
@@ -104,6 +104,7 @@ const draftQuest = computed<Quest>(() => ({
   due_time: dueTime.value,
   repeat_rule: repeatRule.value,
   completed_at: null,
+  deleted_at: null,
   order_rank: "",
   focus_enter_count: 0,
   created_at: "",
@@ -205,11 +206,6 @@ function toggleChecklistMode() {
   if (isChecklistMode.value) metadataExpanded.value = true;
 }
 
-function onToggleChecklistItem(itemId: string, checked: boolean) {
-  const item = checklistItems.value.find((it) => it.id === itemId);
-  if (item) item.checked = checked;
-}
-
 async function onSubmit() {
   const value = title.value.trim();
   if (!value || isSubmitting.value) return;
@@ -288,11 +284,10 @@ async function onSubmit() {
           v-if="renderFlags.checklistEditor"
           ref="checklistEditorRef"
           v-model:items="checklistItems"
-          mode="draft"
+          :mode="ChecklistMode.Draft"
           data-testid="new-quest-checklist"
           add-item-test-id="new-quest-checklist-item-input"
           :disabled="isSubmitting"
-          @toggle-item="onToggleChecklistItem"
         />
       </div>
 

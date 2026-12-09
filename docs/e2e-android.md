@@ -142,9 +142,17 @@ the release.
 |---|---|
 | emulator output | `RUN_ROOT/emulator-<port>.log` |
 | logcat of each phone | `<run folder>/test-devices/<slug>.logcat.txt` |
+| Bluetooth packets from netsim | `RUN_ROOT/android*/netsimd/` (packet files or `netsim_artifacts_*.zip`) |
 | step times | the test annotations in the Playwright report |
 
 `RUN_ROOT` is `tmp/fini-e2e-multi-device/` by default.
+
+Virtual phones record Bluetooth packets from startup. Both phones give netsim
+the same artifact folder below `RUN_ROOT`, so CI uploads the packet files with
+the phone logs. The emulator output includes the netsim log. Keep these files
+when a Bluetooth test fails: a UI timeout alone does not show where packets
+stopped. Packet capture does not replace the pairing and channel checks.
+CI leaves temporary phone disk images (`*.qcow2`) out of the upload.
 
 Environment variables: `FINI_E2E_AVD` (default `fini-e2e`),
 `FINI_E2E_EMULATOR_GPU` (default `angle_indirect`; `swiftshader_indirect`

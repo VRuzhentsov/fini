@@ -1,31 +1,40 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use crate::models::*;
 
+use crate::repositories::{
+    LocalWrite, LoroSpaceDocDataSource, QuestRepository, SpaceDocDataSource, SpaceRepository,
+};
+use crate::schema::{focus_history, notification_snoozes, quests, reminders, spaces};
+use crate::services::db::space_docs_import::{
+    list_old_occurrences, list_old_quests, list_old_spaces,
+};
+use crate::services::db::utc_now;
+#[cfg(feature = "ui-plane")]
+use crate::services::{
+    event_bus_service::EventBus, reminder::ReminderService, space_sync_service::SpaceSyncService,
+};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{Double, Text};
 use diesel::sqlite::SqliteConnection;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "ui-plane", test))]
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "ui-plane")]
+use std::sync::Arc;
+#[cfg(feature = "ui-plane")]
 use tauri::{AppHandle, State};
-#[cfg(any(feature = "ui-plane", test))]
+#[cfg(feature = "ui-plane")]
 use tauri_plugin_fs::{FilePath, FsExt};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 
-use crate::models::{ChecklistActivity, Quest, QuestOccurrence, Rank, Space};
-use crate::schema::{checklist_activity, quest_occurrences, quests, spaces};
-use crate::services::db::utc_now;
-#[cfg(any(feature = "ui-plane", test))]
-use crate::services::db::DbPool;
-
 const MANIFEST_NAME: &str = "manifest.json";
 const BACKUP_DB_NAME: &str = "fini-backup.sqlite";
+const SNAPSHOT_NAME: &str = "snapshot.bin";
 const BACKUP_FORMAT: &str = "fini-backup";
-/// 3: a repeating quest is one quest with its occurrence marks (ADR-0012).
-const BACKUP_VERSION: u32 = 3;
+const BACKUP_VERSION: u32 = 4;
 const BUILTIN_SPACE_IDS: [&str; 3] = ["1", "2", "3"];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -38,51 +47,39 @@ pub struct BackupManifest {
     pub spaces: Vec<ManifestSpace>,
     pub counts: ManifestCounts,
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ManifestSpace {
     pub id: String,
     pub name: String,
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ManifestCounts {
     pub spaces: usize,
     pub quests: usize,
     pub quest_occurrences: usize,
 }
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupExportResult {
     pub path: String,
     pub manifest: BackupManifest,
 }
-
-#[cfg(feature = "cli-plane")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupArchiveInspection {
     pub valid: bool,
     pub manifest: BackupManifest,
     pub contents: BackupArchiveContents,
 }
-
-#[cfg(feature = "cli-plane")]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupArchiveContents {
     pub spaces: Vec<ManifestSpace>,
     pub counts: ManifestCounts,
 }
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupImportPreflight {
     pub manifest: BackupManifest,
     pub required_space_mappings: Vec<BackupSpaceMappingRequest>,
     pub conflicts: Vec<BackupConflict>,
 }
-
-/// A read-only archive recovery plan. This describes whether a later import could proceed;
-/// it never applies an archive or starts recovery.
-#[cfg(any(feature = "cli-plane", test))]
 #[derive(Debug, Serialize)]
 pub struct BackupImportDryRunPlan {
     pub dry_run: bool,
@@ -92,15 +89,12 @@ pub struct BackupImportDryRunPlan {
     pub required_space_mappings: Vec<BackupSpaceMappingRequest>,
     pub conflicts: Vec<BackupConflict>,
 }
-
-#[cfg(any(feature = "cli-plane", test))]
 impl BackupImportDryRunPlan {
     pub fn from_preflight(preflight: BackupImportPreflight) -> Self {
-        let ready_to_apply =
-            preflight.required_space_mappings.is_empty() && preflight.conflicts.is_empty();
         Self {
             dry_run: true,
-            ready_to_apply,
+            ready_to_apply: preflight.required_space_mappings.is_empty()
+                && preflight.conflicts.is_empty(),
             no_apply_or_recovery_action_occurred: true,
             manifest: preflight.manifest,
             required_space_mappings: preflight.required_space_mappings,
@@ -108,13 +102,11 @@ impl BackupImportDryRunPlan {
         }
     }
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BackupSpaceMappingRequest {
     pub backup_space_id: String,
     pub backup_space_name: String,
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BackupConflict {
     pub entity_type: String,
@@ -125,21 +117,25 @@ pub struct BackupConflict {
     pub local: serde_json::Value,
     pub backup: serde_json::Value,
 }
-
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackupSpaceMappingInput {
     pub backup_space_id: String,
     pub mode: String,
     pub local_space_id: Option<String>,
 }
-
 #[derive(Debug, Deserialize, Clone)]
 pub struct BackupConflictResolutionInput {
     pub entity_type: String,
     pub id: String,
     pub resolution: String,
 }
-
+#[cfg(feature = "ui-plane")]
+#[derive(Debug, Deserialize)]
+pub struct BackupImportInput {
+    pub path: String,
+    pub mappings: Vec<BackupSpaceMappingInput>,
+    pub resolutions: Vec<BackupConflictResolutionInput>,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupImportResult {
     pub imported: bool,
@@ -148,51 +144,34 @@ pub struct BackupImportResult {
     pub quest_occurrences: usize,
 }
 
-#[derive(QueryableByName)]
-struct TableNameRow {
-    #[diesel(sql_type = Text)]
-    name: String,
-}
-
-#[derive(QueryableByName)]
-struct ColumnNameRow {
-    #[diesel(sql_type = Text)]
-    name: String,
-}
-
-/// A quest of a backup from before rank keys, with its decimal `order_rank`.
-#[derive(QueryableByName)]
-struct LegacyRankRow {
-    #[diesel(sql_type = Text)]
-    id: String,
-    #[diesel(sql_type = Double)]
-    order_rank: f64,
-}
-
-#[cfg(any(feature = "ui-plane", test))]
+#[cfg(feature = "ui-plane")]
 #[tauri::command]
 pub fn backup_export(
     app: AppHandle,
-    state: State<DbPool>,
+    spaces: State<Arc<SpaceRepository>>,
     path: String,
     space_ids: Vec<String>,
 ) -> Result<BackupExportResult, String> {
-    let file_path: FilePath = path.parse().unwrap();
-    let mut conn = state.get()?;
-    match file_path {
-        FilePath::Path(p) => export_backup(&mut conn, &p, &space_ids),
+    match path
+        .parse::<FilePath>()
+        .map_err(|error| error.to_string())?
+    {
+        FilePath::Path(path) => export_backup(&spaces, &path, &space_ids),
         FilePath::Url(url) => {
-            let temp = temp_zip_path("export")?;
-            let result = export_backup(&mut conn, &temp, &space_ids)?;
-            let mut opts = tauri_plugin_fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            let mut dst = app
+            let temp = ArchiveFolder::new("export-uri")?;
+            let path = temp.0.join("backup.zip");
+            let result = export_backup(&spaces, &path, &space_ids)?;
+            let mut options = tauri_plugin_fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            let mut output = app
                 .fs()
-                .open(FilePath::Url(url.clone()), opts)
-                .map_err(|e| e.to_string())?;
-            std::io::copy(&mut File::open(&temp).map_err(|e| e.to_string())?, &mut dst)
-                .map_err(|e| e.to_string())?;
-            fs::remove_file(&temp).ok();
+                .open(FilePath::Url(url.clone()), options)
+                .map_err(|error| error.to_string())?;
+            std::io::copy(
+                &mut File::open(path).map_err(|error| error.to_string())?,
+                &mut output,
+            )
+            .map_err(|error| error.to_string())?;
             Ok(BackupExportResult {
                 path: url.to_string(),
                 manifest: result.manifest,
@@ -200,106 +179,136 @@ pub fn backup_export(
         }
     }
 }
-
-#[cfg(any(feature = "ui-plane", test))]
+#[cfg(feature = "ui-plane")]
 #[tauri::command]
-pub fn backup_preflight_import(
+pub fn backup_compare_import(
     app: AppHandle,
-    state: State<DbPool>,
+    spaces: State<Arc<SpaceRepository>>,
+    quests: State<Arc<QuestRepository>>,
     path: String,
     mappings: Vec<BackupSpaceMappingInput>,
 ) -> Result<BackupImportPreflight, String> {
-    let file_path: FilePath = path.parse().unwrap();
-    let mut conn = state.get()?;
-    match file_path {
-        FilePath::Path(p) => preflight_import(&mut conn, &p, &mappings),
-        FilePath::Url(url) => {
-            let temp = copy_content_uri_to_temp(&app, FilePath::Url(url))?;
-            let result = preflight_import(&mut conn, &temp, &mappings);
-            fs::remove_file(&temp).ok();
-            result
-        }
-    }
+    let (path, _folder) = open_archive_path(&app, &path)?;
+    compare_import(&spaces, &quests, &path, &mappings)
 }
-
-#[cfg(any(feature = "ui-plane", test))]
+#[cfg(feature = "ui-plane")]
 #[tauri::command]
-pub fn backup_apply_import(
+pub fn backup_import(
     app: AppHandle,
-    state: State<DbPool>,
-    path: String,
-    mappings: Vec<BackupSpaceMappingInput>,
-    resolutions: Vec<BackupConflictResolutionInput>,
+    spaces: State<Arc<SpaceRepository>>,
+    quests: State<Arc<QuestRepository>>,
+    space_sync: State<Arc<SpaceSyncService>>,
+    bus: State<Arc<EventBus>>,
+    notifications: State<Arc<ReminderService>>,
+    input: BackupImportInput,
 ) -> Result<BackupImportResult, String> {
-    let file_path: FilePath = path.parse().unwrap();
-    let mut conn = state.get()?;
-    match file_path {
-        FilePath::Path(p) => apply_import(&mut conn, &p, &mappings, &resolutions),
+    let (path, _folder) = open_archive_path(&app, &input.path)?;
+    let before = spaces
+        .list()?
+        .into_iter()
+        .map(|space| space.id)
+        .collect::<HashSet<_>>();
+    let result = space_sync.import_local(|| {
+        notifications.import_notifications(&bus, || {
+            import_backup_data(&spaces, &quests, &path, &input.mappings, &input.resolutions)
+        })
+    });
+    let after = spaces
+        .list()?
+        .into_iter()
+        .map(|space| space.id)
+        .collect::<HashSet<_>>();
+    // SpaceSync already publishes a full read when space membership changes.
+    if result.is_ok() && before == after {
+        bus.publish(Event::SpaceDataChanged);
+    }
+    result
+}
+#[cfg(feature = "ui-plane")]
+fn open_archive_path(
+    app: &AppHandle,
+    path: &str,
+) -> Result<(PathBuf, Option<ArchiveFolder>), String> {
+    match path
+        .parse::<FilePath>()
+        .map_err(|error| error.to_string())?
+    {
+        FilePath::Path(path) => Ok((path, None)),
         FilePath::Url(url) => {
-            let temp = copy_content_uri_to_temp(&app, FilePath::Url(url))?;
-            let result = apply_import(&mut conn, &temp, &mappings, &resolutions);
-            fs::remove_file(&temp).ok();
-            result
+            let folder = ArchiveFolder::new("import-uri")?;
+            let path = folder.0.join("backup.zip");
+            let mut options = tauri_plugin_fs::OpenOptions::new();
+            options.read(true);
+            let mut input = app
+                .fs()
+                .open(FilePath::Url(url), options)
+                .map_err(|error| error.to_string())?;
+            std::io::copy(
+                &mut input,
+                &mut File::create(&path).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok((path, Some(folder)))
         }
     }
-}
-
-#[cfg(any(feature = "ui-plane", test))]
-fn copy_content_uri_to_temp(app: &AppHandle, file_path: FilePath) -> Result<PathBuf, String> {
-    let mut opts = tauri_plugin_fs::OpenOptions::new();
-    opts.read(true);
-    let mut src = app.fs().open(file_path, opts).map_err(|e| e.to_string())?;
-    let temp_path = std::env::temp_dir().join(format!("fini-backup-import-{}.zip", Uuid::new_v4()));
-    let mut dest = File::create(&temp_path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut src, &mut dest).map_err(|e| e.to_string())?;
-    Ok(temp_path)
-}
-
-fn temp_zip_path(label: &str) -> Result<PathBuf, String> {
-    Ok(std::env::temp_dir().join(format!("fini-backup-{label}-{}.zip", Uuid::new_v4())))
 }
 
 pub fn export_backup(
-    conn: &mut SqliteConnection,
+    repository: &SpaceRepository,
     output_path: &Path,
-    space_ids: &[String],
+    ids: &[String],
 ) -> Result<BackupExportResult, String> {
-    if space_ids.is_empty() {
+    if ids.is_empty() {
         return Err("select at least one space to export".to_string());
     }
-
-    let selected: HashSet<&str> = space_ids.iter().map(String::as_str).collect();
-    let selected_spaces = spaces::table
-        .filter(spaces::id.eq_any(space_ids))
-        .select(Space::as_select())
-        .order(spaces::item_order.asc())
-        .load::<Space>(conn)
-        .map_err(|e| e.to_string())?;
-
+    let selected = ids.iter().collect::<HashSet<_>>();
+    let mut selected_spaces = repository
+        .list()?
+        .into_iter()
+        .filter(|space| selected.contains(&space.id))
+        .collect::<Vec<_>>();
     if selected_spaces.len() != selected.len() {
         return Err("one or more selected spaces were not found".to_string());
     }
-
-    let selected_quests = quests::table
-        .filter(quests::space_id.eq_any(space_ids))
-        .select(Quest::as_select())
-        .load::<Quest>(conn)
-        .map_err(|e| e.to_string())?;
-    let selected_quest_ids = selected_quests
-        .iter()
-        .map(|quest| quest.id.clone())
-        .collect::<Vec<_>>();
-    let selected_occurrences = quest_occurrences::table
-        .filter(quest_occurrences::quest_id.eq_any(&selected_quest_ids))
-        .select(QuestOccurrence::as_select())
-        .load::<QuestOccurrence>(conn)
-        .map_err(|e| e.to_string())?;
-    let selected_checklist_activity = checklist_activity::table
-        .filter(checklist_activity::quest_id.eq_any(&selected_quest_ids))
-        .select(ChecklistActivity::as_select())
-        .load::<ChecklistActivity>(conn)
-        .map_err(|e| e.to_string())?;
-
+    let mut snapshots = BTreeMap::new();
+    let mut quest_ids = HashSet::new();
+    let mut quest_count = 0;
+    let mut mark_count = 0;
+    for space in &mut selected_spaces {
+        // The adapter rejects snapshots that would omit pending dependency bytes.
+        let bytes = repository.export_snapshot(&space.id)?;
+        let (captured, quests, marks) = repository.import_snapshot(&space.id, &bytes)?;
+        // Document metadata must describe these bytes, not an earlier list read.
+        // The order is device data and is not part of the snapshot.
+        space.name = captured.name;
+        space.created_at = captured.created_at;
+        quest_count += quests.len();
+        mark_count += marks.len();
+        quest_ids.extend(quests.into_iter().map(|quest| quest.id));
+        snapshots.insert(space.id.clone(), bytes);
+    }
+    let (local_reminders, local_focus, local_snoozes) = repository.local_data().read(|db| {
+        let reminders = db
+            .list_reminders()?
+            .into_iter()
+            .filter(|row| quest_ids.contains(&row.quest_id))
+            .collect::<Vec<_>>();
+        let reminder_ids = reminders
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<HashSet<_>>();
+        Ok((
+            reminders,
+            db.list_focus_history()?
+                .into_iter()
+                .filter(|row| quest_ids.contains(&row.quest_id))
+                .collect::<Vec<_>>(),
+            db.list_snoozes()?
+                .into_iter()
+                .filter(|row| reminder_ids.contains(&row.reminder_id))
+                .collect::<Vec<_>>(),
+        ))
+    })?;
     let manifest = BackupManifest {
         format: BACKUP_FORMAT.to_string(),
         version: BACKUP_VERSION,
@@ -309,6 +318,9 @@ pub fn export_backup(
             "spaces".to_string(),
             "quests".to_string(),
             "quest_occurrences".to_string(),
+            "reminders".to_string(),
+            "focus_history".to_string(),
+            "notification_snoozes".to_string(),
         ],
         spaces: selected_spaces
             .iter()
@@ -319,231 +331,309 @@ pub fn export_backup(
             .collect(),
         counts: ManifestCounts {
             spaces: selected_spaces.len(),
-            quests: selected_quests.len(),
-            quest_occurrences: selected_occurrences.len(),
+            quests: quest_count,
+            quest_occurrences: mark_count,
         },
     };
-
-    let temp_dir = create_temp_dir("export")?;
-    let backup_db_path = temp_dir.join(BACKUP_DB_NAME);
-    let mut backup_conn = SqliteConnection::establish(path_str(&backup_db_path)?)
-        .map_err(|e| format!("failed to create backup database: {e}"))?;
-    create_backup_schema(&mut backup_conn)?;
-
-    for space in &selected_spaces {
-        insert_space(&mut backup_conn, space).map_err(|e| e.to_string())?;
-    }
-    for quest in &selected_quests {
-        insert_quest(&mut backup_conn, quest).map_err(|e| e.to_string())?;
-    }
-    for occurrence in &selected_occurrences {
-        insert_occurrence(&mut backup_conn, occurrence).map_err(|e| e.to_string())?;
-    }
-    for activity in &selected_checklist_activity {
-        insert_checklist_activity(&mut backup_conn, activity).map_err(|e| e.to_string())?;
-    }
-
-    write_zip(output_path, &manifest, &backup_db_path)?;
-    let _ = fs::remove_dir_all(&temp_dir);
-
+    let folder = ArchiveFolder::new("export")?;
+    let db_path = folder.0.join(BACKUP_DB_NAME);
+    let mut conn =
+        SqliteConnection::establish(path_str(&db_path)?).map_err(|error| error.to_string())?;
+    create_backup_schema(&mut conn)?;
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        for row in &selected_spaces {
+            diesel::insert_into(spaces::table)
+                .values((
+                    spaces::id.eq(&row.id),
+                    spaces::name.eq(&row.name),
+                    spaces::item_order.eq(row.item_order),
+                    spaces::created_at.eq(&row.created_at),
+                ))
+                .execute(conn)?;
+        }
+        for row in &local_reminders {
+            diesel::insert_into(reminders::table)
+                .values((
+                    reminders::id.eq(&row.id),
+                    reminders::quest_id.eq(&row.quest_id),
+                    reminders::kind.eq(&row.kind),
+                    reminders::mm_offset.eq(row.mm_offset),
+                    reminders::due_at_utc.eq(&row.due_at_utc),
+                    reminders::created_at.eq(&row.created_at),
+                    reminders::scheduled_notification_id.eq::<Option<String>>(None),
+                ))
+                .execute(conn)?;
+        }
+        for row in &local_focus {
+            diesel::insert_into(focus_history::table)
+                .values((
+                    focus_history::id.eq(&row.id),
+                    focus_history::quest_id.eq(&row.quest_id),
+                    focus_history::space_id.eq(&row.space_id),
+                    focus_history::trigger.eq(&row.trigger),
+                    focus_history::created_at.eq(&row.created_at),
+                ))
+                .execute(conn)?;
+        }
+        for row in &local_snoozes {
+            diesel::insert_into(notification_snoozes::table)
+                .values((
+                    notification_snoozes::reminder_id.eq(&row.reminder_id),
+                    notification_snoozes::fire_at_utc.eq(&row.fire_at_utc),
+                    notification_snoozes::created_at.eq(&row.created_at),
+                ))
+                .execute(conn)?;
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    drop(conn);
+    export_zip(output_path, &manifest, &db_path, &snapshots)?;
     Ok(BackupExportResult {
         path: output_path.to_string_lossy().to_string(),
         manifest,
     })
 }
 
-pub fn preflight_import(
-    conn: &mut SqliteConnection,
+pub fn compare_import(
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
     path: &Path,
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<BackupImportPreflight, String> {
-    with_extracted_backup(path, |extracted| {
-        let mut backup_conn = SqliteConnection::establish(path_str(&extracted.db_path)?)
-            .map_err(|e| format!("failed to open backup database: {e}"))?;
-        validate_backup_schema(&mut backup_conn)?;
-        migrate_backup_schema(&mut backup_conn)?;
-        validate_manifest(&extracted.manifest)?;
-
-        let backup_spaces = load_backup_spaces(&mut backup_conn)?;
-        let space_map = resolve_space_map(conn, &backup_spaces, mappings)?;
-        let required_space_mappings = required_space_mappings(conn, &backup_spaces, mappings)?;
-        let conflicts = collect_conflicts(conn, &mut backup_conn, &space_map)?;
-
-        Ok(BackupImportPreflight {
-            manifest: extracted.manifest.clone(),
-            required_space_mappings,
-            conflicts,
+    let archive = open_zip(path)?;
+    let local = spaces.list()?;
+    let map = space_map(&local, &archive.spaces, mappings)?;
+    let required = archive
+        .spaces
+        .iter()
+        .filter(|space| !map.contains_key(&space.id))
+        .map(|space| BackupSpaceMappingRequest {
+            backup_space_id: space.id.clone(),
+            backup_space_name: space.name.clone(),
         })
+        .collect();
+    let conflicts = list_conflicts(quests, &archive, &map)?;
+    Ok(BackupImportPreflight {
+        manifest: archive.manifest,
+        required_space_mappings: required,
+        conflicts,
     })
 }
 
-/// Read and validate a backup archive without accessing a local Fini database.
-#[cfg(feature = "cli-plane")]
-pub fn inspect_backup(path: &Path) -> Result<BackupArchiveInspection, String> {
-    let extracted = extract_backup(path)?;
-    let result = (|| {
-        let mut backup_conn = SqliteConnection::establish(path_str(&extracted.db_path)?)
-            .map_err(|e| format!("failed to open backup database: {e}"))?;
-        validate_backup_schema(&mut backup_conn)?;
-        migrate_backup_schema(&mut backup_conn)?;
-        validate_manifest(&extracted.manifest)?;
-
-        let spaces = load_backup_spaces(&mut backup_conn)?;
-        let quests = load_backup_quests(&mut backup_conn)?;
-        let occurrences = load_backup_occurrences(&mut backup_conn)?;
-        Ok(BackupArchiveInspection {
-            valid: true,
-            manifest: extracted.manifest,
-            contents: BackupArchiveContents {
-                spaces: spaces
-                    .iter()
-                    .map(|space| ManifestSpace {
-                        id: space.id.clone(),
-                        name: space.name.clone(),
-                    })
-                    .collect(),
-                counts: ManifestCounts {
-                    spaces: spaces.len(),
-                    quests: quests.len(),
-                    quest_occurrences: occurrences.len(),
-                },
+/// Archive inspection uses isolated docs and never opens a live Fini database.
+pub fn open_backup(path: &Path) -> Result<BackupArchiveInspection, String> {
+    let archive = open_zip(path)?;
+    Ok(BackupArchiveInspection {
+        valid: true,
+        manifest: archive.manifest.clone(),
+        contents: BackupArchiveContents {
+            spaces: archive
+                .spaces
+                .iter()
+                .map(|space| ManifestSpace {
+                    id: space.id.clone(),
+                    name: space.name.clone(),
+                })
+                .collect(),
+            counts: ManifestCounts {
+                spaces: archive.spaces.len(),
+                quests: archive.quests.len(),
+                quest_occurrences: archive.marks.len(),
             },
-        })
-    })();
-    let _ = fs::remove_dir_all(&extracted.temp_dir);
-    result
+        },
+    })
 }
 
-pub fn apply_import(
-    conn: &mut SqliteConnection,
+pub fn import_backup(
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
     path: &Path,
     mappings: &[BackupSpaceMappingInput],
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<BackupImportResult, String> {
-    let preflight = preflight_import(conn, path, mappings)?;
-    if !preflight.required_space_mappings.is_empty() {
+    import_backup_data(spaces, quests, path, mappings, resolutions).map(|(result, _, _)| result)
+}
+
+pub(crate) fn import_backup_data(
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
+    path: &Path,
+    mappings: &[BackupSpaceMappingInput],
+    resolutions: &[BackupConflictResolutionInput],
+) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
+    let archive = open_zip(path)?;
+    let local_spaces = spaces.list()?;
+    let map = space_map(&local_spaces, &archive.spaces, mappings)?;
+    if archive
+        .spaces
+        .iter()
+        .any(|space| !map.contains_key(&space.id))
+    {
         return Err("resolve all backup space mappings before import".to_string());
     }
-
-    let resolution_map: HashMap<(String, String), String> = resolutions
-        .iter()
-        .map(|resolution| {
-            (
-                (resolution.entity_type.clone(), resolution.id.clone()),
-                resolution.resolution.clone(),
+    let conflicts = list_conflicts(quests, &archive, &map)?;
+    let mut choices = HashMap::new();
+    for choice in resolutions {
+        if !matches!(choice.resolution.as_str(), "local" | "backup") {
+            return Err("invalid backup conflict resolution".to_string());
+        }
+        if choices
+            .insert(
+                (choice.entity_type.as_str(), choice.id.as_str()),
+                choice.resolution.as_str(),
             )
-        })
-        .collect();
-    for conflict in &preflight.conflicts {
-        let key = (conflict.entity_type.clone(), conflict.id.clone());
-        if !matches!(
-            resolution_map.get(&key).map(String::as_str),
-            Some("local" | "backup")
-        ) {
+            .is_some()
+        {
+            return Err("duplicate backup conflict resolution".to_string());
+        }
+    }
+    for conflict in &conflicts {
+        if !choices.contains_key(&(conflict.entity_type.as_str(), conflict.id.as_str())) {
             return Err("resolve every backup conflict before import".to_string());
         }
     }
-
-    with_extracted_backup(path, |extracted| {
-        let mut backup_conn = SqliteConnection::establish(path_str(&extracted.db_path)?)
-            .map_err(|e| format!("failed to open backup database: {e}"))?;
-        validate_backup_schema(&mut backup_conn)?;
-        migrate_backup_schema(&mut backup_conn)?;
-        validate_manifest(&extracted.manifest)?;
-
-        let backup_spaces = load_backup_spaces(&mut backup_conn)?;
-        let backup_quests = load_backup_quests(&mut backup_conn)?;
-        let backup_occurrences = load_backup_occurrences(&mut backup_conn)?;
-        let backup_checklist_activity = load_backup_checklist_activity(&mut backup_conn)?;
-        let space_map = resolve_space_map(conn, &backup_spaces, mappings)?;
-        let backup_space_by_id: HashMap<&str, &Space> = backup_spaces
+    let keep_local = |kind: &str, id: &str| {
+        choices
+            .get(&(kind, id))
+            .is_some_and(|choice| *choice == "local")
+    };
+    let selected = Archive::selected_quests(&archive.quests);
+    let mut skipped_moved_ids = HashSet::new();
+    // Reject moved-id restoration before creating spaces or writing archive values.
+    for source in &selected {
+        let Some(local) = quests.find_stored_record(&source.id)? else {
+            continue;
+        };
+        if local.moved_to.is_none() {
+            continue;
+        }
+        if keep_local("quest", &source.id) {
+            skipped_moved_ids.insert(source.id.clone());
+        } else if source.moved_to.is_none() {
+            return Err(format!(
+                "cannot restore moved quest {} from a backup; keep the local quest to skip it",
+                source.id
+            ));
+        }
+    }
+    for source in &archive.spaces {
+        let target = &map[&source.id];
+        if !local_spaces.iter().any(|space| &space.id == target) {
+            let mut space = source.clone();
+            space.id = target.clone();
+            spaces.create_space(&space)?;
+        }
+    }
+    let mut imported_ids = HashSet::new();
+    for source in &selected {
+        if keep_local("quest", &source.id) {
+            continue;
+        }
+        let mut quest = source.clone();
+        quest.space_id = map[&quest.space_id].clone();
+        quests.import_quest(&quest)?;
+        imported_ids.insert(quest.id.clone());
+    }
+    let mut imported_marks = 0;
+    for (space_id, mark) in &archive.marks {
+        if !selected
             .iter()
-            .map(|space| (space.id.as_str(), space))
-            .collect();
-        let quest_import_action_by_id = backup_quests
+            .any(|quest| quest.id == mark.quest_id && &quest.space_id == space_id)
+            || skipped_moved_ids.contains(&mark.quest_id)
+            || keep_local("quest_occurrence", &mark.sync_id())
+        {
+            continue;
+        }
+        quests.import_occurrence(mark)?;
+        if selected
             .iter()
-            .map(|quest| {
-                let mapped = mapped_quest(quest, &space_map);
-                let action = conflict_action(&resolution_map, "quest", &mapped.id);
-                (mapped.id, action)
-            })
-            .collect::<HashMap<_, _>>();
-
-        conn.transaction::<_, diesel::result::Error, _>(|tx| {
-            for (backup_space_id, local_space_id) in &space_map {
-                if backup_space_id != local_space_id {
-                    continue;
-                }
-                let exists = local_space_exists(tx, local_space_id)?;
-                if !exists {
-                    if let Some(space) = backup_space_by_id.get(backup_space_id.as_str()) {
-                        insert_space(tx, space)?;
-                    }
-                }
+            .any(|quest| quest.id == mark.quest_id && quest.moved_to.is_none())
+        {
+            imported_marks += 1;
+        }
+    }
+    let reminder_ids = archive
+        .local_reminders
+        .iter()
+        .filter(|row| imported_ids.contains(&row.quest_id))
+        .map(|row| row.id.as_str())
+        .collect::<HashSet<_>>();
+    let snoozes = archive
+        .local_snoozes
+        .iter()
+        .filter(|row| reminder_ids.contains(row.reminder_id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut reminder_quest_ids = archive
+        .local_reminders
+        .iter()
+        .filter(|row| imported_ids.contains(&row.quest_id))
+        .map(|row| row.quest_id.clone())
+        .collect::<Vec<_>>();
+    reminder_quest_ids.sort();
+    reminder_quest_ids.dedup();
+    // All current document writes are durable before this single local-data transaction.
+    spaces.local_data().write_transaction(|db| {
+        let current_reminders = db.list_reminders()?;
+        for source in &archive.local_reminders {
+            if !imported_ids.contains(&source.quest_id) {
+                continue;
             }
-
-            for quest in &backup_quests {
-                let mapped = mapped_quest(quest, &space_map);
-                let action = conflict_action(&resolution_map, "quest", &mapped.id);
-                upsert_quest_for_import(tx, &mapped, action)?;
+            let mut row = source.clone();
+            row.scheduled_notification_id = current_reminders
+                .iter()
+                .find(|current| current.id == row.id)
+                .and_then(|current| current.scheduled_notification_id.clone());
+            db.write(LocalWrite::Reminder(row))?;
+        }
+        for source in &archive.local_focus {
+            if !imported_ids.contains(&source.quest_id) {
+                continue;
             }
-
-            for occurrence in &backup_occurrences {
-                let action =
-                    conflict_action(&resolution_map, "quest_occurrence", &occurrence.sync_id());
-                upsert_occurrence_for_import(tx, occurrence, action)?;
+            let mut row = source.clone();
+            if let Some(space) = map.get(&row.space_id) {
+                row.space_id = space.clone();
             }
-
-            for quest in &backup_quests {
-                let mapped = mapped_quest(quest, &space_map);
-                if matches!(
-                    quest_import_action_by_id.get(&mapped.id),
-                    Some(ConflictAction::KeepLocal)
-                ) {
-                    continue;
-                }
-                delete_checklist_activity_for_quest(tx, &mapped.id)?;
-            }
-
-            for activity in &backup_checklist_activity {
-                if matches!(
-                    quest_import_action_by_id.get(&activity.quest_id),
-                    Some(ConflictAction::KeepLocal)
-                ) {
-                    continue;
-                }
-                insert_checklist_activity_for_import(tx, activity)?;
-            }
-
-            Ok(())
-        })
-        .map_err(|e| e.to_string())
+            db.write(LocalWrite::FocusHistory(row))?;
+        }
+        for row in &snoozes {
+            db.write(LocalWrite::Snooze(row.clone()))?;
+        }
+        Ok(())
     })?;
-    Ok(BackupImportResult {
-        imported: true,
-        spaces: preflight.manifest.counts.spaces,
-        quests: preflight.manifest.counts.quests,
-        quest_occurrences: preflight.manifest.counts.quest_occurrences,
-    })
+    Ok((
+        BackupImportResult {
+            imported: true,
+            spaces: archive.spaces.len(),
+            quests: selected
+                .iter()
+                .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
+                .count(),
+            quest_occurrences: imported_marks,
+        },
+        reminder_quest_ids,
+        snoozes,
+    ))
 }
 
-#[cfg(feature = "cli-plane")]
 pub fn import_cli(
-    conn: &mut SqliteConnection,
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
     path: &Path,
     force: bool,
 ) -> Result<BackupImportResult, String> {
-    let preflight = preflight_import(conn, path, &[])?;
-    let mappings: Vec<BackupSpaceMappingInput> = preflight
+    let preflight = compare_import(spaces, quests, path, &[])?;
+    let mappings = preflight
         .required_space_mappings
         .iter()
-        .map(|mapping| BackupSpaceMappingInput {
-            backup_space_id: mapping.backup_space_id.clone(),
+        .map(|space| BackupSpaceMappingInput {
+            backup_space_id: space.backup_space_id.clone(),
             mode: "create_new".to_string(),
             local_space_id: None,
         })
-        .collect();
-    let preflight = preflight_import(conn, path, &mappings)?;
+        .collect::<Vec<_>>();
+    let preflight = compare_import(spaces, quests, path, &mappings)?;
     if !force && !preflight.conflicts.is_empty() {
         return Err(format!(
             "backup import has {} conflict(s); rerun with --force to use backup versions",
@@ -559,689 +649,429 @@ pub fn import_cli(
             resolution: "backup".to_string(),
         })
         .collect::<Vec<_>>();
-    apply_import(conn, path, &mappings, &resolutions)
+    import_backup(spaces, quests, path, &mappings, &resolutions)
 }
 
-struct ExtractedBackup {
-    temp_dir: PathBuf,
-    db_path: PathBuf,
+struct ArchiveFolder(PathBuf);
+impl ArchiveFolder {
+    fn new(label: &str) -> Result<Self, String> {
+        let path = std::env::temp_dir().join(format!("fini-backup-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+        Ok(Self(path))
+    }
+}
+impl Drop for ArchiveFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct Archive {
+    _folder: ArchiveFolder,
     manifest: BackupManifest,
+    spaces: Vec<Space>,
+    quests: Vec<Quest>,
+    marks: Vec<(String, QuestOccurrence)>,
+    local_reminders: Vec<Reminder>,
+    local_focus: Vec<FocusHistoryEntry>,
+    local_snoozes: Vec<NotificationSnooze>,
+}
+impl Archive {
+    fn selected_quests(quests: &[Quest]) -> Vec<Quest> {
+        let mut selected = BTreeMap::<String, Quest>::new();
+        for quest in quests {
+            if selected.get(&quest.id).is_none_or(|old| {
+                (
+                    quest.moved_to.is_none(),
+                    quest.deleted_at.is_some(),
+                    quest.space_id.as_bytes(),
+                ) < (
+                    old.moved_to.is_none(),
+                    old.deleted_at.is_some(),
+                    old.space_id.as_bytes(),
+                )
+            }) {
+                selected.insert(quest.id.clone(), quest.clone());
+            }
+        }
+        selected.into_values().collect()
+    }
 }
 
-fn with_extracted_backup<T>(
-    path: &Path,
-    operation: impl FnOnce(&ExtractedBackup) -> Result<T, String>,
-) -> Result<T, String> {
-    let extracted = extract_backup(path)?;
-    let result = operation(&extracted);
-    let _ = fs::remove_dir_all(&extracted.temp_dir);
-    result
-}
-
-fn create_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
-    conn.batch_execute(
-        "
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE spaces (
-            id TEXT PRIMARY KEY NOT NULL,
-            name TEXT NOT NULL,
-            item_order INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE quests (
-            id TEXT PRIMARY KEY NOT NULL,
-            space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE SET DEFAULT,
-            title TEXT NOT NULL,
-            description TEXT,
-            status TEXT NOT NULL DEFAULT 'active',
-            energy INTEGER NOT NULL DEFAULT 2 CHECK (energy IN (1, 2, 3)),
-            priority INTEGER NOT NULL DEFAULT 2 CHECK (priority IN (1, 2, 3)),
-            due TEXT,
-            due_time TEXT,
-            repeat_rule TEXT,
-            completed_at TEXT,
-            order_rank TEXT NOT NULL DEFAULT 'a0',
-            focus_enter_count INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            is_checklist BOOLEAN NOT NULL DEFAULT 0,
-            checklist_base TEXT
-        );
-        CREATE TABLE quest_occurrences (
-            quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
-            period_key TEXT NOT NULL,
-            status TEXT CHECK (status IN ('completed', 'abandoned')),
-            closed_at TEXT,
-            title TEXT,
-            description TEXT,
-            energy INTEGER CHECK (energy IN (1, 2, 3)),
-            priority INTEGER CHECK (priority IN (1, 2, 3)),
-            due_time TEXT,
-            checklist_base TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (quest_id, period_key)
-        );
-        CREATE TABLE checklist_activity (
-            id TEXT PRIMARY KEY NOT NULL,
-            quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            origin_device_id TEXT
-        );
-        CREATE INDEX idx_checklist_activity_quest_id ON checklist_activity (quest_id);
-        ",
-    )
-    .map_err(|e| e.to_string())
-}
-
-fn validate_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
-    let rows = diesel::sql_query(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('spaces', 'quests', 'quest_occurrences')",
-    )
-    .load::<TableNameRow>(conn)
-    .map_err(|e| format!("failed to inspect backup schema: {e}"))?;
-    let names: HashSet<String> = rows.into_iter().map(|row| row.name).collect();
-    for required in ["spaces", "quests", "quest_occurrences"] {
-        if !names.contains(required) {
-            return Err(format!(
-                "backup database is missing required table {required}"
-            ));
+fn open_zip(path: &Path) -> Result<Archive, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut names = HashSet::new();
+    for index in 0..zip.len() {
+        let file = zip.by_index(index).map_err(|error| error.to_string())?;
+        if file.is_dir()
+            || file.enclosed_name().is_none()
+            || file.name().contains('\\')
+            || file
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            || !names.insert(file.name().to_string())
+        {
+            return Err("backup has an unsafe or duplicate entry".to_string());
         }
     }
-    Ok(())
-}
-
-fn migrate_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
-    ensure_backup_column(
-        conn,
-        "quests",
-        "is_checklist",
-        "ALTER TABLE quests ADD COLUMN is_checklist BOOLEAN NOT NULL DEFAULT 0",
-    )?;
-    ensure_backup_column(
-        conn,
-        "quests",
-        "checklist_base",
-        "ALTER TABLE quests ADD COLUMN checklist_base TEXT",
-    )?;
-    ensure_checklist_activity_table(conn)?;
-    ensure_backup_rank_keys(conn)
-}
-
-/// A backup from before rank keys has a decimal `order_rank`. Each value
-/// becomes its rank key (`Rank::from_legacy`), as migration
-/// `quest_rank_key` does for the database. A rank key starts with a
-/// letter, so SQLite keeps it as text also in a `REAL` column.
-fn ensure_backup_rank_keys(conn: &mut SqliteConnection) -> Result<(), String> {
-    let rows = diesel::sql_query(
-        "SELECT id, CAST(order_rank AS REAL) AS order_rank FROM quests
-         WHERE typeof(order_rank) IN ('real', 'integer')",
-    )
-    .load::<LegacyRankRow>(conn)
-    .map_err(|e| format!("failed to read the backup quest order: {e}"))?;
-    for row in rows {
-        diesel::update(quests::table.find(&row.id))
-            .set(quests::order_rank.eq(Rank::from_legacy(row.order_rank)))
-            .execute(conn)
-            .map_err(|e| format!("failed to migrate the backup quest order: {e}"))?;
+    let manifest: BackupManifest = {
+        let mut file = zip
+            .by_name(MANIFEST_NAME)
+            .map_err(|error| error.to_string())?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|error| error.to_string())?;
+        serde_json::from_str(&text).map_err(|error| format!("invalid manifest.json: {error}"))?
+    };
+    validate_manifest(&manifest)?;
+    let mut expected = HashSet::from([MANIFEST_NAME.to_string(), BACKUP_DB_NAME.to_string()]);
+    if manifest.version == BACKUP_VERSION {
+        for space in &manifest.spaces {
+            expected.insert(format!("spaces/{}/{SNAPSHOT_NAME}", space.id));
+        }
     }
-    Ok(())
-}
-
-fn ensure_checklist_activity_table(conn: &mut SqliteConnection) -> Result<(), String> {
-    conn.batch_execute(
-        "
-        CREATE TABLE IF NOT EXISTS checklist_activity (
-            id TEXT PRIMARY KEY NOT NULL,
-            quest_id TEXT NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            origin_device_id TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_checklist_activity_quest_id ON checklist_activity (quest_id);
-        ",
-    )
-    .map_err(|e| format!("failed to migrate backup schema for checklist_activity: {e}"))
-}
-
-fn ensure_backup_column(
-    conn: &mut SqliteConnection,
-    table: &str,
-    column: &str,
-    migration: &str,
-) -> Result<(), String> {
-    let rows = diesel::sql_query(format!("SELECT name FROM pragma_table_info('{table}')"))
-        .load::<ColumnNameRow>(conn)
-        .map_err(|e| format!("failed to inspect backup schema columns for {table}: {e}"))?;
-    if rows.iter().any(|row| row.name == column) {
-        return Ok(());
+    if names != expected {
+        return Err("backup has missing or undeclared entries".to_string());
     }
-    conn.batch_execute(migration)
-        .map_err(|e| format!("failed to migrate backup schema for {table}.{column}: {e}"))
+    let folder = ArchiveFolder::new("import")?;
+    let db_path = folder.0.join(BACKUP_DB_NAME);
+    {
+        let mut input = zip
+            .by_name(BACKUP_DB_NAME)
+            .map_err(|error| error.to_string())?;
+        let mut output = File::create(&db_path).map_err(|error| error.to_string())?;
+        std::io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
+    }
+    let mut conn =
+        SqliteConnection::establish(path_str(&db_path)?).map_err(|error| error.to_string())?;
+    let mut archive = Archive {
+        _folder: folder,
+        manifest,
+        spaces: Vec::new(),
+        quests: Vec::new(),
+        marks: Vec::new(),
+        local_reminders: Vec::new(),
+        local_focus: Vec::new(),
+        local_snoozes: Vec::new(),
+    };
+    if archive.manifest.version == 3 {
+        migrate_backup_schema(&mut conn)?;
+        archive.spaces = list_old_spaces(&mut conn)?;
+        archive.quests = list_old_quests(&mut conn)?;
+        for mark in list_old_occurrences(&mut conn)? {
+            let space = archive
+                .quests
+                .iter()
+                .find(|quest| quest.id == mark.quest_id)
+                .ok_or("archive occurrence has no quest")?
+                .space_id
+                .clone();
+            archive.marks.push((space, mark));
+        }
+    } else {
+        let decoder = LoroSpaceDocDataSource::new(&archive._folder.0)?;
+        let rows = spaces::table
+            .select(Space::as_select())
+            .load::<Space>(&mut conn)
+            .map_err(|error| error.to_string())?;
+        for declared in &archive.manifest.spaces {
+            let mut file = zip
+                .by_name(&format!("spaces/{}/{SNAPSHOT_NAME}", declared.id))
+                .map_err(|error| error.to_string())?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            let (mut space, quests, marks) = decoder.import_snapshot(&declared.id, &bytes)?;
+            let row = rows
+                .iter()
+                .find(|row| row.id == declared.id)
+                .ok_or("archive local space row is missing")?;
+            if space.name != declared.name {
+                return Err("archive space name does not match manifest".to_string());
+            }
+            space.item_order = row.item_order;
+            archive.spaces.push(space);
+            archive.quests.extend(quests);
+            archive
+                .marks
+                .extend(marks.into_iter().map(|mark| (declared.id.clone(), mark)));
+        }
+        if rows.len() != archive.spaces.len() {
+            return Err("archive has undeclared local space rows".to_string());
+        }
+        archive.local_reminders = reminders::table
+            .select(Reminder::as_select())
+            .load(&mut conn)
+            .map_err(|error| error.to_string())?;
+        archive.local_focus = focus_history::table
+            .select(FocusHistoryEntry::as_select())
+            .load(&mut conn)
+            .map_err(|error| error.to_string())?;
+        archive.local_snoozes = notification_snoozes::table
+            .select(NotificationSnooze::as_select())
+            .load(&mut conn)
+            .map_err(|error| error.to_string())?;
+    }
+    let ids = archive
+        .spaces
+        .iter()
+        .map(|space| space.id.as_str())
+        .collect::<HashSet<_>>();
+    if ids
+        != archive
+            .manifest
+            .spaces
+            .iter()
+            .map(|space| space.id.as_str())
+            .collect::<HashSet<_>>()
+        || archive.spaces.len() != archive.manifest.counts.spaces
+        || archive.quests.len() != archive.manifest.counts.quests
+        || archive.marks.len() != archive.manifest.counts.quest_occurrences
+    {
+        return Err("archive contents do not match manifest counts or spaces".to_string());
+    }
+    let quest_ids = archive
+        .quests
+        .iter()
+        .map(|quest| quest.id.as_str())
+        .collect::<HashSet<_>>();
+    if archive
+        .local_reminders
+        .iter()
+        .any(|row| !quest_ids.contains(row.quest_id.as_str()))
+        || archive
+            .local_focus
+            .iter()
+            .any(|row| !quest_ids.contains(row.quest_id.as_str()))
+    {
+        return Err("archive local row has no quest".to_string());
+    }
+    let reminder_ids = archive
+        .local_reminders
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<HashSet<_>>();
+    if archive
+        .local_snoozes
+        .iter()
+        .any(|row| !reminder_ids.contains(row.reminder_id.as_str()))
+    {
+        return Err("archive snooze has no reminder".to_string());
+    }
+    Ok(archive)
 }
 
 fn validate_manifest(manifest: &BackupManifest) -> Result<(), String> {
-    if manifest.format != BACKUP_FORMAT {
-        return Err("unsupported backup format".to_string());
+    if manifest.format != BACKUP_FORMAT || !matches!(manifest.version, 3 | BACKUP_VERSION) {
+        return Err("unsupported backup format or version".to_string());
     }
-    if manifest.version != BACKUP_VERSION {
-        return Err("unsupported backup version".to_string());
+    let mut ids = HashSet::new();
+    for space in &manifest.spaces {
+        let mut parts = Path::new(&space.id).components();
+        if space.id.is_empty()
+            || space.id.contains('\\')
+            || !matches!(parts.next(), Some(Component::Normal(_)))
+            || parts.next().is_some()
+            || !ids.insert(&space.id)
+        {
+            return Err("invalid or duplicate manifest space id".to_string());
+        }
     }
     Ok(())
 }
-
-fn write_zip(output_path: &Path, manifest: &BackupManifest, db_path: &Path) -> Result<(), String> {
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create backup directory: {e}"))?;
+fn export_zip(
+    path: &Path,
+    manifest: &BackupManifest,
+    db_path: &Path,
+    snapshots: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-
-    let file =
-        File::create(output_path).map_err(|e| format!("failed to create backup zip: {e}"))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    zip.start_file(MANIFEST_NAME, options)
-        .map_err(|e| e.to_string())?;
-    let manifest_text = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    zip.write_all(&manifest_text).map_err(|e| e.to_string())?;
-
-    zip.start_file(BACKUP_DB_NAME, options)
-        .map_err(|e| e.to_string())?;
-    let mut db_file = File::open(db_path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut db_file, &mut zip).map_err(|e| e.to_string())?;
-    zip.finish().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn extract_backup(path: &Path) -> Result<ExtractedBackup, String> {
-    let file = File::open(path).map_err(|e| format!("failed to open backup: {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|_| "backup must be a zip file".to_string())?;
-    if archive.len() != 2 {
-        return Err(
-            "backup zip must contain exactly manifest.json and fini-backup.sqlite".to_string(),
-        );
-    }
-    let mut names = Vec::new();
-    for index in 0..archive.len() {
-        let file = archive.by_index(index).map_err(|e| e.to_string())?;
-        names.push(file.name().to_string());
-    }
-    names.sort();
-    if names != [BACKUP_DB_NAME.to_string(), MANIFEST_NAME.to_string()] {
-        return Err(
-            "backup zip must contain exactly manifest.json and fini-backup.sqlite".to_string(),
-        );
-    }
-
-    let mut manifest_file = archive.by_name(MANIFEST_NAME).map_err(|e| e.to_string())?;
-    let mut manifest_text = String::new();
-    manifest_file
-        .read_to_string(&mut manifest_text)
-        .map_err(|e| e.to_string())?;
-    let manifest: BackupManifest =
-        serde_json::from_str(&manifest_text).map_err(|e| format!("invalid manifest.json: {e}"))?;
-    drop(manifest_file);
-
-    let temp_dir = create_temp_dir("import")?;
-    let db_path = temp_dir.join(BACKUP_DB_NAME);
-    let extraction: Result<(), String> = (|| {
-        let mut db_file = archive.by_name(BACKUP_DB_NAME).map_err(|e| e.to_string())?;
-        let mut out = File::create(&db_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut db_file, &mut out).map_err(|e| e.to_string())?;
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut zip =
+            zip::ZipWriter::new(File::create(&temporary).map_err(|error| error.to_string())?);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(MANIFEST_NAME, options)
+            .map_err(|error| error.to_string())?;
+        zip.write_all(&serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        zip.start_file(BACKUP_DB_NAME, options)
+            .map_err(|error| error.to_string())?;
+        std::io::copy(
+            &mut File::open(db_path).map_err(|error| error.to_string())?,
+            &mut zip,
+        )
+        .map_err(|error| error.to_string())?;
+        for (id, bytes) in snapshots {
+            zip.start_file(format!("spaces/{id}/{SNAPSHOT_NAME}"), options)
+                .map_err(|error| error.to_string())?;
+            zip.write_all(bytes).map_err(|error| error.to_string())?;
+        }
+        zip.finish()
+            .map_err(|error| error.to_string())?
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
         Ok(())
     })();
-    if extraction.is_err() {
-        let _ = fs::remove_dir_all(&temp_dir);
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
     }
-    extraction?;
-
-    Ok(ExtractedBackup {
-        temp_dir,
-        db_path,
-        manifest,
-    })
+    result
 }
 
-fn load_backup_spaces(conn: &mut SqliteConnection) -> Result<Vec<Space>, String> {
-    spaces::table
-        .select(Space::as_select())
-        .order(spaces::item_order.asc())
-        .load(conn)
-        .map_err(|e| e.to_string())
-}
-
-fn load_backup_occurrences(conn: &mut SqliteConnection) -> Result<Vec<QuestOccurrence>, String> {
-    quest_occurrences::table
-        .select(QuestOccurrence::as_select())
-        .load(conn)
-        .map_err(|e| e.to_string())
-}
-
-fn load_backup_quests(conn: &mut SqliteConnection) -> Result<Vec<Quest>, String> {
-    quests::table
-        .select(Quest::as_select())
-        .load(conn)
-        .map_err(|e| e.to_string())
-}
-
-fn load_backup_checklist_activity(
-    conn: &mut SqliteConnection,
-) -> Result<Vec<ChecklistActivity>, String> {
-    checklist_activity::table
-        .select(ChecklistActivity::as_select())
-        .load(conn)
-        .map_err(|e| e.to_string())
-}
-
-fn load_checklist_activity_for_quest(
-    conn: &mut SqliteConnection,
-    quest_id: &str,
-) -> Result<Vec<ChecklistActivity>, String> {
-    checklist_activity::table
-        .filter(checklist_activity::quest_id.eq(quest_id))
-        .order(checklist_activity::id.asc())
-        .select(ChecklistActivity::as_select())
-        .load(conn)
-        .map_err(|e| e.to_string())
-}
-
-fn load_backup_checklist_activity_for_quest(
-    conn: &mut SqliteConnection,
-    quest_id: &str,
-) -> Result<Vec<ChecklistActivity>, String> {
-    load_checklist_activity_for_quest(conn, quest_id)
-}
-
-fn required_space_mappings(
-    conn: &mut SqliteConnection,
-    backup_spaces: &[Space],
-    mappings: &[BackupSpaceMappingInput],
-) -> Result<Vec<BackupSpaceMappingRequest>, String> {
-    let mapped: HashSet<&str> = mappings
-        .iter()
-        .map(|m| m.backup_space_id.as_str())
-        .collect();
-    let mut required = Vec::new();
-    for space in backup_spaces {
-        if is_builtin_space(&space.id)
-            || local_space_exists(conn, &space.id).map_err(|e| e.to_string())?
-        {
-            continue;
-        }
-        if mapped.contains(space.id.as_str()) {
-            continue;
-        }
-        required.push(BackupSpaceMappingRequest {
-            backup_space_id: space.id.clone(),
-            backup_space_name: space.name.clone(),
-        });
-    }
-    Ok(required)
-}
-
-fn resolve_space_map(
-    conn: &mut SqliteConnection,
-    backup_spaces: &[Space],
+fn space_map(
+    local: &[Space],
+    backup: &[Space],
     mappings: &[BackupSpaceMappingInput],
 ) -> Result<HashMap<String, String>, String> {
-    let mapping_by_backup: HashMap<&str, &BackupSpaceMappingInput> = mappings
-        .iter()
-        .map(|mapping| (mapping.backup_space_id.as_str(), mapping))
-        .collect();
+    let mut choices = HashMap::new();
+    for mapping in mappings {
+        if choices
+            .insert(mapping.backup_space_id.as_str(), mapping)
+            .is_some()
+        {
+            return Err("duplicate backup space mapping".to_string());
+        }
+    }
     let mut result = HashMap::new();
-    for space in backup_spaces {
-        if is_builtin_space(&space.id)
-            || local_space_exists(conn, &space.id).map_err(|e| e.to_string())?
+    for space in backup {
+        if BUILTIN_SPACE_IDS.contains(&space.id.as_str())
+            || local.iter().any(|row| row.id == space.id)
         {
             result.insert(space.id.clone(), space.id.clone());
             continue;
         }
-        let Some(mapping) = mapping_by_backup.get(space.id.as_str()) else {
+        let Some(mapping) = choices.get(space.id.as_str()) else {
             continue;
         };
-        match mapping.mode.as_str() {
-            "create_new" => {
-                result.insert(space.id.clone(), space.id.clone());
-            }
+        let destination = match mapping.mode.as_str() {
+            "create_new" => space.id.clone(),
             "use_existing" => {
-                let local_space_id = mapping
+                let id = mapping
                     .local_space_id
                     .as_deref()
-                    .ok_or_else(|| "existing local space id is required".to_string())?;
-                if !local_space_exists(conn, local_space_id).map_err(|e| e.to_string())? {
+                    .ok_or("existing local space id is required")?;
+                if !local.iter().any(|space| space.id == id) {
                     return Err("selected local space does not exist".to_string());
                 }
-                result.insert(space.id.clone(), local_space_id.to_string());
+                id.to_string()
             }
             _ => return Err("invalid backup space mapping mode".to_string()),
+        };
+        result.insert(space.id.clone(), destination);
+    }
+    Ok(result)
+}
+fn list_conflicts(
+    quests: &QuestRepository,
+    archive: &Archive,
+    map: &HashMap<String, String>,
+) -> Result<Vec<BackupConflict>, String> {
+    let mut result = Vec::new();
+    let selected = Archive::selected_quests(&archive.quests);
+    for source in &selected {
+        let Some(destination) = map.get(&source.space_id) else {
+            continue;
+        };
+        let mut backup = source.clone();
+        backup.space_id = destination.clone();
+        if let Some(local) = quests.find_stored_record(&backup.id)? {
+            if local != backup {
+                result.push(BackupConflict {
+                    entity_type: "quest".to_string(),
+                    id: backup.id.clone(),
+                    title: backup.title.clone(),
+                    local_summary: match &local.moved_to {
+                        Some(id) => format!("{} (moved to {})", local.title, id),
+                        None => format!("{} ({})", local.title, local.status),
+                    },
+                    backup_summary: format!("{} ({})", backup.title, backup.status),
+                    local: serde_json::to_value(local).map_err(|error| error.to_string())?,
+                    backup: serde_json::to_value(backup).map_err(|error| error.to_string())?,
+                });
+            }
+        }
+    }
+    for (space, backup) in &archive.marks {
+        if !selected
+            .iter()
+            .any(|quest| quest.id == backup.quest_id && &quest.space_id == space)
+            || !map.contains_key(space)
+        {
+            continue;
+        }
+        if let Some(local) = quests.find_occurrence(&backup.quest_id, &backup.period_key)? {
+            if local != *backup {
+                result.push(BackupConflict {
+                    entity_type: "quest_occurrence".to_string(),
+                    id: backup.sync_id(),
+                    title: backup.period_key.clone(),
+                    local_summary: local.status.clone().unwrap_or_else(|| "open".to_string()),
+                    backup_summary: backup.status.clone().unwrap_or_else(|| "open".to_string()),
+                    local: serde_json::to_value(local).map_err(|error| error.to_string())?,
+                    backup: serde_json::to_value(backup).map_err(|error| error.to_string())?,
+                });
+            }
         }
     }
     Ok(result)
 }
 
-fn collect_conflicts(
-    conn: &mut SqliteConnection,
-    backup_conn: &mut SqliteConnection,
-    space_map: &HashMap<String, String>,
-) -> Result<Vec<BackupConflict>, String> {
-    let mut conflicts = Vec::new();
-
-    for backup in load_backup_occurrences(backup_conn)? {
-        if let Some(local) = quest_occurrences::table
-            .find((&backup.quest_id, &backup.period_key))
-            .select(QuestOccurrence::as_select())
-            .first::<QuestOccurrence>(conn)
-            .optional()
-            .map_err(|e| e.to_string())?
-        {
-            if occurrence_value(&local)? != occurrence_value(&backup)? {
-                let summary = |mark: &QuestOccurrence| {
-                    format!(
-                        "{} ({})",
-                        mark.period_key,
-                        mark.status.as_deref().unwrap_or("open")
-                    )
-                };
-                conflicts.push(BackupConflict {
-                    entity_type: "quest_occurrence".to_string(),
-                    id: backup.sync_id(),
-                    title: backup.period_key.clone(),
-                    local_summary: summary(&local),
-                    backup_summary: summary(&backup),
-                    local: occurrence_value(&local)?,
-                    backup: occurrence_value(&backup)?,
-                });
-            }
+fn create_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
+    conn.batch_execute("CREATE TABLE spaces (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, item_order INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE reminders (id TEXT PRIMARY KEY NOT NULL, quest_id TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('relative','absolute')), mm_offset INTEGER, due_at_utc TEXT, created_at TEXT NOT NULL, scheduled_notification_id TEXT);
+        CREATE TABLE focus_history (id TEXT PRIMARY KEY NOT NULL, quest_id TEXT NOT NULL, space_id TEXT NOT NULL, trigger TEXT NOT NULL CHECK(trigger IN ('manual','reminder','restore','system')), created_at TEXT NOT NULL);
+        CREATE TABLE notification_snoozes (reminder_id TEXT PRIMARY KEY NOT NULL, fire_at_utc TEXT NOT NULL, created_at TEXT NOT NULL);")
+        .map_err(|error| error.to_string())
+}
+#[derive(QueryableByName)]
+struct ColumnNameRow {
+    #[diesel(sql_type = Text)]
+    name: String,
+}
+#[derive(QueryableByName)]
+struct LegacyRankRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Double)]
+    order_rank: f64,
+}
+/// Normalize only the extracted historical archive. Never run the live migration source here.
+fn migrate_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
+    for (table, column, definition) in [
+        ("quests", "is_checklist", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("quests", "checklist_base", "TEXT"),
+        ("quest_occurrences", "checklist_base", "TEXT"),
+    ] {
+        let columns = diesel::sql_query(format!("SELECT name FROM pragma_table_info('{table}')"))
+            .load::<ColumnNameRow>(conn)
+            .map_err(|error| error.to_string())?;
+        if columns.is_empty() {
+            return Err(format!("backup database is missing required table {table}"));
         }
-    }
-
-    for backup in load_backup_quests(backup_conn)? {
-        let mapped = mapped_quest(&backup, space_map);
-        let backup_checklist_activity =
-            load_backup_checklist_activity_for_quest(backup_conn, &backup.id)?;
-        if let Some(local) = quests::table
-            .find(&mapped.id)
-            .select(Quest::as_select())
-            .first::<Quest>(conn)
-            .optional()
-            .map_err(|e| e.to_string())?
-        {
-            let local_checklist_activity = load_checklist_activity_for_quest(conn, &mapped.id)?;
-            if quest_value(&local)? != quest_value(&mapped)? {
-                conflicts.push(BackupConflict {
-                    entity_type: "quest".to_string(),
-                    id: mapped.id.clone(),
-                    title: mapped.title.clone(),
-                    local_summary: format!("{} ({})", local.title, local.status),
-                    backup_summary: format!("{} ({})", mapped.title, mapped.status),
-                    local: quest_value(&local)?,
-                    backup: quest_value(&mapped)?,
-                });
-            } else if checklist_activity_value(&local_checklist_activity)?
-                != checklist_activity_value(&backup_checklist_activity)?
-            {
-                conflicts.push(BackupConflict {
-                    entity_type: "quest".to_string(),
-                    id: mapped.id.clone(),
-                    title: mapped.title.clone(),
-                    local_summary: format!(
-                        "{} checklist activity row(s)",
-                        local_checklist_activity.len()
-                    ),
-                    backup_summary: format!(
-                        "{} checklist activity row(s)",
-                        backup_checklist_activity.len()
-                    ),
-                    local: checklist_activity_value(&local_checklist_activity)?,
-                    backup: checklist_activity_value(&backup_checklist_activity)?,
-                });
-            }
-        }
-    }
-
-    Ok(conflicts)
-}
-
-fn insert_space(
-    conn: &mut SqliteConnection,
-    space: &Space,
-) -> Result<usize, diesel::result::Error> {
-    diesel::insert_into(spaces::table)
-        .values((
-            spaces::id.eq(&space.id),
-            spaces::name.eq(&space.name),
-            spaces::item_order.eq(space.item_order),
-            spaces::created_at.eq(&space.created_at),
-        ))
-        .execute(conn)
-}
-
-fn insert_occurrence(
-    conn: &mut SqliteConnection,
-    occurrence: &QuestOccurrence,
-) -> Result<usize, diesel::result::Error> {
-    diesel::insert_into(quest_occurrences::table)
-        .values(occurrence)
-        .execute(conn)
-}
-
-fn insert_quest(
-    conn: &mut SqliteConnection,
-    quest: &Quest,
-) -> Result<usize, diesel::result::Error> {
-    diesel::insert_into(quests::table)
-        .values((
-            quests::id.eq(&quest.id),
-            quests::space_id.eq(&quest.space_id),
-            quests::title.eq(&quest.title),
-            quests::description.eq(&quest.description),
-            quests::status.eq(&quest.status),
-            quests::energy.eq(&quest.energy),
-            quests::priority.eq(quest.priority),
-            quests::due.eq(&quest.due),
-            quests::due_time.eq(&quest.due_time),
-            quests::repeat_rule.eq(&quest.repeat_rule),
-            quests::completed_at.eq(&quest.completed_at),
-            quests::order_rank.eq(&quest.order_rank),
-            quests::focus_enter_count.eq(quest.focus_enter_count),
-            quests::created_at.eq(&quest.created_at),
-            quests::updated_at.eq(&quest.updated_at),
-            quests::is_checklist.eq(quest.is_checklist),
-            quests::checklist_base.eq(&quest.checklist_base),
-        ))
-        .execute(conn)
-}
-
-fn insert_checklist_activity(
-    conn: &mut SqliteConnection,
-    activity: &ChecklistActivity,
-) -> Result<usize, diesel::result::Error> {
-    diesel::insert_into(checklist_activity::table)
-        .values((
-            checklist_activity::id.eq(&activity.id),
-            checklist_activity::quest_id.eq(&activity.quest_id),
-            checklist_activity::kind.eq(&activity.kind),
-            checklist_activity::detail.eq(&activity.detail),
-            checklist_activity::created_at.eq(&activity.created_at),
-            checklist_activity::origin_device_id.eq(&activity.origin_device_id),
-        ))
-        .execute(conn)
-}
-
-fn insert_checklist_activity_for_import(
-    conn: &mut SqliteConnection,
-    activity: &ChecklistActivity,
-) -> Result<(), diesel::result::Error> {
-    diesel::insert_or_ignore_into(checklist_activity::table)
-        .values((
-            checklist_activity::id.eq(&activity.id),
-            checklist_activity::quest_id.eq(&activity.quest_id),
-            checklist_activity::kind.eq(&activity.kind),
-            checklist_activity::detail.eq(&activity.detail),
-            checklist_activity::created_at.eq(&activity.created_at),
-            checklist_activity::origin_device_id.eq(&activity.origin_device_id),
-        ))
-        .execute(conn)?;
-    Ok(())
-}
-
-fn delete_checklist_activity_for_quest(
-    conn: &mut SqliteConnection,
-    quest_id: &str,
-) -> Result<usize, diesel::result::Error> {
-    diesel::delete(checklist_activity::table.filter(checklist_activity::quest_id.eq(quest_id)))
-        .execute(conn)
-}
-
-fn upsert_occurrence_for_import(
-    conn: &mut SqliteConnection,
-    occurrence: &QuestOccurrence,
-    action: ConflictAction,
-) -> Result<(), diesel::result::Error> {
-    if matches!(action, ConflictAction::KeepLocal) {
-        return Ok(());
-    }
-    diesel::insert_into(quest_occurrences::table)
-        .values(occurrence)
-        .on_conflict((quest_occurrences::quest_id, quest_occurrences::period_key))
-        .do_update()
-        .set(occurrence)
-        .execute(conn)?;
-    Ok(())
-}
-
-fn upsert_quest_for_import(
-    conn: &mut SqliteConnection,
-    quest: &Quest,
-    action: ConflictAction,
-) -> Result<(), diesel::result::Error> {
-    if matches!(action, ConflictAction::KeepLocal) {
-        return Ok(());
-    }
-    let exists = quests::table
-        .find(&quest.id)
-        .select(quests::id)
-        .first::<String>(conn)
-        .optional()?
-        .is_some();
-    if exists {
-        // checklist_base is deliberately left out of this SET list: it's device-local per-item
-        // sync convergence bookkeeping, never part of a quest's own data (see its doc comment —
-        // "never included in sync payloads"). It's also excluded from quest_value()'s conflict
-        // comparison for the same reason, so a quest that round-trips through backup/import with
-        // no other changes never appears as a conflict at all — if this UPDATE still overwrote
-        // checklist_base from the backup, a stale backup could silently regress convergence
-        // bookkeeping for a quest that was never flagged as conflicting, causing the next sync
-        // merge to misjudge which side already agreed on what.
-        diesel::update(quests::table.find(&quest.id))
-            .set((
-                quests::space_id.eq(&quest.space_id),
-                quests::title.eq(&quest.title),
-                quests::description.eq(&quest.description),
-                quests::status.eq(&quest.status),
-                quests::energy.eq(&quest.energy),
-                quests::priority.eq(quest.priority),
-                quests::due.eq(&quest.due),
-                quests::due_time.eq(&quest.due_time),
-                quests::repeat_rule.eq(&quest.repeat_rule),
-                quests::completed_at.eq(&quest.completed_at),
-                quests::order_rank.eq(&quest.order_rank),
-                quests::focus_enter_count.eq(quest.focus_enter_count),
-                quests::created_at.eq(&quest.created_at),
-                quests::updated_at.eq(&quest.updated_at),
-                quests::is_checklist.eq(quest.is_checklist),
+        if !columns.iter().any(|row| row.name == column) {
+            conn.batch_execute(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))
-            .execute(conn)?;
-    } else {
-        insert_quest(conn, quest)?;
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    let rows = diesel::sql_query("SELECT id, CAST(order_rank AS REAL) AS order_rank FROM quests WHERE typeof(order_rank) IN ('real', 'integer')").load::<LegacyRankRow>(conn).map_err(|error| error.to_string())?;
+    for row in rows {
+        diesel::update(quests::table.find(row.id))
+            .set(quests::order_rank.eq(Rank::from_legacy(row.order_rank)))
+            .execute(conn)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
-
-#[derive(Clone, Copy)]
-enum ConflictAction {
-    KeepLocal,
-    UseBackup,
-}
-
-fn conflict_action(
-    resolution_map: &HashMap<(String, String), String>,
-    entity_type: &str,
-    id: &str,
-) -> ConflictAction {
-    match resolution_map
-        .get(&(entity_type.to_string(), id.to_string()))
-        .map(String::as_str)
-    {
-        Some("local") => ConflictAction::KeepLocal,
-        _ => ConflictAction::UseBackup,
-    }
-}
-
-fn local_space_exists(
-    conn: &mut SqliteConnection,
-    id: &str,
-) -> Result<bool, diesel::result::Error> {
-    spaces::table
-        .find(id)
-        .select(spaces::id)
-        .first::<String>(conn)
-        .optional()
-        .map(|row| row.is_some())
-}
-
-fn mapped_quest(quest: &Quest, space_map: &HashMap<String, String>) -> Quest {
-    Quest {
-        id: quest.id.clone(),
-        space_id: space_map
-            .get(&quest.space_id)
-            .cloned()
-            .unwrap_or_else(|| quest.space_id.clone()),
-        title: quest.title.clone(),
-        description: quest.description.clone(),
-        status: quest.status.clone(),
-        energy: quest.energy,
-        priority: quest.priority,
-        due: quest.due.clone(),
-        due_time: quest.due_time.clone(),
-        repeat_rule: quest.repeat_rule.clone(),
-        completed_at: quest.completed_at.clone(),
-        order_rank: quest.order_rank.clone(),
-        focus_enter_count: quest.focus_enter_count,
-        created_at: quest.created_at.clone(),
-        updated_at: quest.updated_at.clone(),
-        is_checklist: quest.is_checklist,
-        checklist_base: quest.checklist_base.clone(),
-    }
-}
-
-fn occurrence_value(occurrence: &QuestOccurrence) -> Result<serde_json::Value, String> {
-    serde_json::to_value(occurrence).map_err(|e| e.to_string())
-}
-
-fn quest_value(quest: &Quest) -> Result<serde_json::Value, String> {
-    serde_json::to_value(quest).map_err(|e| e.to_string())
-}
-
-fn checklist_activity_value(activity: &[ChecklistActivity]) -> Result<serde_json::Value, String> {
-    serde_json::to_value(activity).map_err(|e| e.to_string())
-}
-
-fn is_builtin_space(id: &str) -> bool {
-    BUILTIN_SPACE_IDS.contains(&id)
-}
-
-fn create_temp_dir(label: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("fini-backup-{label}-{}", Uuid::new_v4()));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create temp directory: {e}"))?;
-    Ok(dir)
-}
-
 fn path_str(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "path must be valid UTF-8".to_string())
@@ -1250,587 +1080,109 @@ fn path_str(path: &Path) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::db::{open_db_at_path, temp_db_path};
-    use std::sync::Mutex;
+    use crate::repositories::{DbDataSource, DbSession, DieselDbDataSource};
+    use crate::services::db::DbPool;
+    use std::sync::{Arc, Mutex};
 
-    /// Every test in this module extracts backups through `create_temp_dir("import")`, which
-    /// writes into the process-wide `fini-backup-import-*` namespace under the OS temp dir.
-    /// Several tests assert on that namespace's before/after contents to prove cleanup happened;
-    /// without serializing the module, one test's in-flight temp dir is indistinguishable from
-    /// another concurrently-running test's leak, causing spurious failures.
-    static TEMP_DIR_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_temp_dir_namespace() -> std::sync::MutexGuard<'static, ()> {
-        TEMP_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    /// Change the doc after the repository reads metadata, before it exports bytes.
+    struct RenameDbDataSource {
+        db: Arc<dyn DbDataSource>,
+        docs: Arc<dyn SpaceDocDataSource>,
+        space: Mutex<Option<Space>>,
     }
 
-    fn backup_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("fini-{label}-{}.zip", Uuid::new_v4()))
-    }
-
-    fn seed_custom_space(conn: &mut SqliteConnection, id: &str, name: &str) {
-        diesel::insert_into(spaces::table)
-            .values((
-                spaces::id.eq(id),
-                spaces::name.eq(name),
-                spaces::item_order.eq(10_i64),
-            ))
-            .execute(conn)
-            .expect("insert custom space");
-    }
-
-    #[test]
-    fn dry_run_plan_reports_unresolved_conflicts_without_selecting_a_resolution() {
-        let _guard = lock_temp_dir_namespace();
-        let plan = BackupImportDryRunPlan::from_preflight(BackupImportPreflight {
-            manifest: BackupManifest {
-                format: BACKUP_FORMAT.to_string(),
-                version: BACKUP_VERSION,
-                app_version: "test".to_string(),
-                exported_at: "2026-01-01T00:00:00Z".to_string(),
-                domains: vec!["quests".to_string()],
-                spaces: vec![],
-                counts: ManifestCounts {
-                    spaces: 0,
-                    quest_occurrences: 0,
-                    quests: 1,
-                },
-            },
-            required_space_mappings: vec![],
-            conflicts: vec![BackupConflict {
-                entity_type: "quest".to_string(),
-                id: "conflicting-quest".to_string(),
-                title: "Conflicting quest".to_string(),
-                local_summary: "Local title (active)".to_string(),
-                backup_summary: "Backup title (active)".to_string(),
-                local: serde_json::json!({ "title": "Local title" }),
-                backup: serde_json::json!({ "title": "Backup title" }),
-            }],
-        });
-
-        let value = serde_json::to_value(plan).expect("serialize dry run plan");
-        assert_eq!(value["dry_run"], true);
-        assert_eq!(value["ready_to_apply"], false);
-        assert_eq!(value["no_apply_or_recovery_action_occurred"], true);
-        assert_eq!(value["conflicts"][0]["id"], "conflicting-quest");
-        assert!(
-            value["conflicts"][0].get("resolution").is_none(),
-            "a dry run must report conflicts without choosing a resolution"
-        );
-    }
-
-    #[test]
-    fn export_creates_zip_with_exact_required_files() {
-        let _guard = lock_temp_dir_namespace();
-        let db_path = temp_db_path("backup-export-exact-files");
-        let mut conn = open_db_at_path(&db_path);
-        let out_path = backup_path("backup-export-exact-files");
-
-        export_backup(&mut conn, &out_path, &["1".to_string()]).expect("export backup");
-
-        let file = File::open(&out_path).expect("open zip");
-        let mut archive = zip::ZipArchive::new(file).expect("read zip");
-        let mut names = Vec::new();
-        for index in 0..archive.len() {
-            names.push(
-                archive
-                    .by_index(index)
-                    .expect("zip file")
-                    .name()
-                    .to_string(),
-            );
+    impl DbDataSource for RenameDbDataSource {
+        fn read_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.db.read_session(work)?;
+            if let Some(space) = self.space.lock().unwrap().take() {
+                self.docs.update_space(&space)?;
+            }
+            Ok(())
         }
-        names.sort();
-        assert_eq!(
-            names,
-            [BACKUP_DB_NAME.to_string(), MANIFEST_NAME.to_string()]
-        );
 
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(db_path);
+        fn write_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.db.write_session(work)
+        }
     }
 
     #[test]
-    fn import_preflight_requires_missing_custom_space_mapping() {
-        let _guard = lock_temp_dir_namespace();
-        let source_db_path = temp_db_path("backup-source-custom-space");
-        let mut source = open_db_at_path(&source_db_path);
-        seed_custom_space(&mut source, "space-custom", "Custom");
-        let out_path = backup_path("backup-source-custom-space");
-        export_backup(&mut source, &out_path, &["space-custom".to_string()]).expect("export");
-
-        let target_db_path = temp_db_path("backup-target-custom-space");
-        let mut target = open_db_at_path(&target_db_path);
-        let preflight = preflight_import(&mut target, &out_path, &[]).expect("preflight");
-
-        assert_eq!(preflight.required_space_mappings.len(), 1);
-        assert_eq!(
-            preflight.required_space_mappings[0].backup_space_id,
-            "space-custom"
-        );
-
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(source_db_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn backup_roundtrip_preserves_checklist_activity() {
-        let _guard = lock_temp_dir_namespace();
-        let source_db_path = temp_db_path("backup-source-checklist-activity");
-        let mut source = open_db_at_path(&source_db_path);
-        source
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'checklist-quest', '1', 'Packed list',
-                    '- [x] Charger <!--k=item-1-->', 'completed', 2, 2,
-                    NULL, NULL, NULL, '2026-01-02T00:00:00Z', 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 1,
-                    '- [x] Charger <!--k=item-1-->'
-                );
-                INSERT INTO checklist_activity (
-                    id, quest_id, kind, detail, created_at, origin_device_id
-                ) VALUES (
-                    'activity-completed', 'checklist-quest', 'completed_snapshot',
-                    'Checklist at completion: 1/1 checked', '2026-01-02T00:00:00Z', NULL
-                ), (
-                    'activity-edit', 'checklist-quest', 'post_completion_edit',
-                    'Renamed item to "USB-C charger"', '2026-01-03T00:00:00Z', 'peer-device'
-                );
-                "#,
-            )
-            .expect("seed source checklist activity");
-
-        let out_path = backup_path("backup-checklist-activity");
-        export_backup(&mut source, &out_path, &["1".to_string()]).expect("export");
-
-        let target_db_path = temp_db_path("backup-target-checklist-activity");
-        let mut target = open_db_at_path(&target_db_path);
-        apply_import(&mut target, &out_path, &[], &[]).expect("import");
-
-        let imported_activity = checklist_activity::table
-            .filter(checklist_activity::quest_id.eq("checklist-quest"))
-            .order(checklist_activity::created_at.asc())
-            .select(ChecklistActivity::as_select())
-            .load::<ChecklistActivity>(&mut target)
-            .expect("load imported checklist activity");
-        assert_eq!(imported_activity.len(), 2);
-        assert_eq!(imported_activity[0].id, "activity-completed");
-        assert_eq!(imported_activity[0].kind, "completed_snapshot");
-        assert_eq!(imported_activity[1].id, "activity-edit");
-        assert_eq!(imported_activity[1].kind, "post_completion_edit");
-        assert_eq!(
-            imported_activity[1].origin_device_id.as_deref(),
-            Some("peer-device")
-        );
-
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(source_db_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn import_backup_resolution_replaces_local_checklist_activity() {
-        let _guard = lock_temp_dir_namespace();
-        let source_db_path = temp_db_path("backup-source-replace-checklist-activity");
-        let mut source = open_db_at_path(&source_db_path);
-        source
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'replace-activity-quest', '1', 'Backup title',
-                    '- [x] Backup item <!--k=item-1-->', 'completed', 2, 2,
-                    NULL, NULL, NULL, '2026-01-02T00:00:00Z', 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 1,
-                    '- [x] Backup item <!--k=item-1-->'
-                );
-                INSERT INTO checklist_activity (
-                    id, quest_id, kind, detail, created_at, origin_device_id
-                ) VALUES (
-                    'shared-activity', 'replace-activity-quest', 'completed_snapshot',
-                    'Backup snapshot', '2026-01-02T00:00:00Z', 'backup-device'
-                );
-                "#,
-            )
-            .expect("seed backup checklist activity");
-
-        let out_path = backup_path("backup-replace-checklist-activity");
-        export_backup(&mut source, &out_path, &["1".to_string()]).expect("export");
-
-        let target_db_path = temp_db_path("backup-target-replace-checklist-activity");
-        let mut target = open_db_at_path(&target_db_path);
-        target
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'replace-activity-quest', '1', 'Local title',
-                    '- [x] Local item <!--k=item-1-->', 'completed', 2, 2,
-                    NULL, NULL, NULL, '2026-01-02T00:00:00Z', 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-03T00:00:00Z', 1,
-                    '- [x] Local item <!--k=item-1-->'
-                );
-                INSERT INTO checklist_activity (
-                    id, quest_id, kind, detail, created_at, origin_device_id
-                ) VALUES (
-                    'shared-activity', 'replace-activity-quest', 'completed_snapshot',
-                    'Stale local snapshot', '2026-01-02T00:00:00Z', 'local-device'
-                ), (
-                    'local-only-activity', 'replace-activity-quest', 'post_completion_edit',
-                    'Local-only edit', '2026-01-03T00:00:00Z', 'local-device'
-                );
-                "#,
-            )
-            .expect("seed target stale checklist activity");
-
-        apply_import(
-            &mut target,
-            &out_path,
-            &[],
-            &[BackupConflictResolutionInput {
-                entity_type: "quest".to_string(),
-                id: "replace-activity-quest".to_string(),
-                resolution: "backup".to_string(),
-            }],
-        )
-        .expect("import backup version");
-
-        let imported_activity = checklist_activity::table
-            .filter(checklist_activity::quest_id.eq("replace-activity-quest"))
-            .order(checklist_activity::created_at.asc())
-            .select(ChecklistActivity::as_select())
-            .load::<ChecklistActivity>(&mut target)
-            .expect("load replaced checklist activity");
-        assert_eq!(imported_activity.len(), 1);
-        assert_eq!(imported_activity[0].id, "shared-activity");
-        assert_eq!(imported_activity[0].detail, "Backup snapshot");
-        assert_eq!(
-            imported_activity[0].origin_device_id.as_deref(),
-            Some("backup-device")
-        );
-
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(source_db_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn import_preserves_local_checklist_base_for_a_non_conflicting_quest() {
-        let _guard = lock_temp_dir_namespace();
-        let source_db_path = temp_db_path("backup-source-checklist-base");
-        let mut source = open_db_at_path(&source_db_path);
-        source
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'base-quest', '1', 'Pack bag',
-                    '- [ ] headphones <!--k=a1-->', 'active', 2, 2,
-                    NULL, NULL, NULL, NULL, 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
-                    'stale-backup-base'
-                );
-                "#,
-            )
-            .expect("seed source quest");
-
-        let out_path = backup_path("backup-checklist-base");
-        export_backup(&mut source, &out_path, &["1".to_string()]).expect("export");
-
-        let target_db_path = temp_db_path("backup-target-checklist-base");
-        let mut target = open_db_at_path(&target_db_path);
-        target
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'base-quest', '1', 'Pack bag',
-                    '- [ ] headphones <!--k=a1-->', 'active', 2, 2,
-                    NULL, NULL, NULL, NULL, 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1,
-                    'current-local-base'
-                );
-                "#,
-            )
-            .expect("seed target quest with an identical quest but a different local base");
-
-        let preflight = preflight_import(&mut target, &out_path, &[]).expect("preflight");
-        assert!(
-            preflight.conflicts.is_empty(),
-            "checklist_base must not be part of conflict detection — it's device-local \
-             bookkeeping, not quest data — got: {:?}",
-            preflight.conflicts
-        );
-
-        apply_import(&mut target, &out_path, &[], &[])
-            .expect("import with no conflicts to resolve");
-
-        let imported: Quest = quests::table
-            .find("base-quest")
-            .select(Quest::as_select())
-            .first(&mut target)
-            .expect("load imported quest");
-        assert_eq!(
-            imported.checklist_base.as_deref(),
-            Some("current-local-base"),
-            "a non-conflicting quest's import must not overwrite the local checklist_base with a \
-             stale backup value — that would desync the next per-item sync merge's convergence \
-             bookkeeping"
-        );
-
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(source_db_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn preflight_reports_checklist_activity_conflicts_before_import() {
-        let _guard = lock_temp_dir_namespace();
-        let source_db_path = temp_db_path("backup-source-activity-conflict");
-        let mut source = open_db_at_path(&source_db_path);
-        source
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'activity-conflict-quest', '1', 'Packed list',
-                    '- [x] Charger <!--k=item-1-->', 'completed', 2, 2,
-                    NULL, NULL, NULL, '2026-01-02T00:00:00Z', 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 1,
-                    '- [x] Charger <!--k=item-1-->'
-                );
-                INSERT INTO checklist_activity (
-                    id, quest_id, kind, detail, created_at, origin_device_id
-                ) VALUES (
-                    'backup-activity', 'activity-conflict-quest', 'completed_snapshot',
-                    'Backup snapshot', '2026-01-02T00:00:00Z', 'backup-device'
-                );
-                "#,
-            )
-            .expect("seed backup checklist activity");
-
-        let out_path = backup_path("backup-activity-conflict");
-        export_backup(&mut source, &out_path, &["1".to_string()]).expect("export");
-
-        let target_db_path = temp_db_path("backup-target-activity-conflict");
-        let mut target = open_db_at_path(&target_db_path);
-        target
-            .batch_execute(
-                r#"
-                INSERT INTO quests (
-                    id, space_id, title, description, status, energy, priority,
-                    due, due_time, repeat_rule, completed_at, order_rank, focus_enter_count,
-                    created_at, updated_at, is_checklist, checklist_base
-                ) VALUES (
-                    'activity-conflict-quest', '1', 'Packed list',
-                    '- [x] Charger <!--k=item-1-->', 'completed', 2, 2,
-                    NULL, NULL, NULL, '2026-01-02T00:00:00Z', 0, 0,
-                    '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 1,
-                    '- [x] Charger <!--k=item-1-->'
-                );
-                INSERT INTO checklist_activity (
-                    id, quest_id, kind, detail, created_at, origin_device_id
-                ) VALUES (
-                    'local-activity', 'activity-conflict-quest', 'completed_snapshot',
-                    'Local snapshot', '2026-01-02T00:00:00Z', 'local-device'
-                );
-                "#,
-            )
-            .expect("seed local checklist activity");
-
-        let preflight = preflight_import(&mut target, &out_path, &[]).expect("preflight");
-        assert_eq!(preflight.conflicts.len(), 1);
-        assert_eq!(preflight.conflicts[0].entity_type, "quest");
-        assert_eq!(preflight.conflicts[0].id, "activity-conflict-quest");
-        assert_eq!(preflight.conflicts[0].local[0]["id"], "local-activity");
-        assert_eq!(preflight.conflicts[0].backup[0]["id"], "backup-activity");
-
-        let error = apply_import(&mut target, &out_path, &[], &[])
-            .expect_err("activity conflict must require explicit resolution");
-        assert_eq!(error, "resolve every backup conflict before import");
-
-        apply_import(
-            &mut target,
-            &out_path,
-            &[],
-            &[BackupConflictResolutionInput {
-                entity_type: "quest".to_string(),
-                id: "activity-conflict-quest".to_string(),
-                resolution: "local".to_string(),
-            }],
-        )
-        .expect("keep local activity");
-
-        let retained_activity = checklist_activity::table
-            .filter(checklist_activity::quest_id.eq("activity-conflict-quest"))
-            .select(ChecklistActivity::as_select())
-            .load::<ChecklistActivity>(&mut target)
-            .expect("load retained checklist activity");
-        assert_eq!(retained_activity.len(), 1);
-        assert_eq!(retained_activity[0].id, "local-activity");
-        assert_eq!(retained_activity[0].detail, "Local snapshot");
-
-        let _ = fs::remove_file(out_path);
-        let _ = fs::remove_file(source_db_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn import_preflight_removes_temp_dir_when_schema_validation_fails() {
-        let _guard = lock_temp_dir_namespace();
-        let backup_database_path = temp_db_path("backup-invalid-schema");
-        let backup_conn =
-            SqliteConnection::establish(path_str(&backup_database_path).expect("path"))
-                .expect("create empty backup database");
-        drop(backup_conn);
-        let backup_path = backup_path("backup-invalid-schema");
-        let manifest = BackupManifest {
-            format: BACKUP_FORMAT.to_string(),
-            version: BACKUP_VERSION,
-            app_version: "test".to_string(),
-            exported_at: "2026-01-01T00:00:00Z".to_string(),
-            domains: vec![],
-            spaces: vec![],
-            counts: ManifestCounts {
-                spaces: 0,
-                quest_occurrences: 0,
-                quests: 0,
-            },
+    fn export_uses_captured_metadata_when_a_space_changes_after_list() {
+        let folder = ArchiveFolder::new("captured-metadata-test").unwrap();
+        let docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&folder.0).unwrap());
+        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+            &folder.0.join("source.db"),
+        )));
+        let spaces = SpaceRepository::new(docs.clone(), db.clone());
+        let original = Space {
+            id: "captured-space".to_string(),
+            name: "Before".to_string(),
+            item_order: 17,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
         };
-        write_zip(&backup_path, &manifest, &backup_database_path).expect("write backup archive");
-
-        let target_db_path = temp_db_path("backup-invalid-schema-target");
-        let mut target = open_db_at_path(&target_db_path);
-        let before: HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .expect("read temp directory")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("fini-backup-import-"))
-            })
-            .collect();
-
-        let error = preflight_import(&mut target, &backup_path, &[])
-            .expect_err("an empty database must fail schema validation");
-        assert_eq!(error, "backup database is missing required table spaces");
-
-        let after: HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .expect("read temp directory")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("fini-backup-import-"))
-            })
-            .collect();
-        assert!(
-            after.is_subset(&before),
-            "failed preflight must not leave a new import temp directory"
-        );
-
-        let _ = fs::remove_file(backup_path);
-        let _ = fs::remove_file(backup_database_path);
-        let _ = fs::remove_file(target_db_path);
-    }
-
-    #[test]
-    fn extract_backup_removes_temp_dir_when_database_copy_fails() {
-        let _guard = lock_temp_dir_namespace();
-        let backup_path = backup_path("backup-corrupt-database");
-        let manifest = BackupManifest {
-            format: BACKUP_FORMAT.to_string(),
-            version: BACKUP_VERSION,
-            app_version: "test".to_string(),
-            exported_at: "2026-01-01T00:00:00Z".to_string(),
-            domains: vec![],
-            spaces: vec![],
-            counts: ManifestCounts {
-                spaces: 0,
-                quest_occurrences: 0,
-                quests: 0,
-            },
+        spaces.create_space(&original).unwrap();
+        let captured = Space {
+            name: "Captured".to_string(),
+            created_at: "2026-02-01T00:00:00Z".to_string(),
+            ..original.clone()
         };
-        let file = File::create(&backup_path).expect("create corrupt backup archive");
-        let mut archive = zip::ZipWriter::new(file);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        archive
-            .start_file(MANIFEST_NAME, options)
-            .expect("add manifest to archive");
-        archive
-            .write_all(&serde_json::to_vec(&manifest).expect("serialize manifest"))
-            .expect("write manifest to archive");
-        archive
-            .start_file(BACKUP_DB_NAME, options)
-            .expect("add database to archive");
-        archive
-            .write_all(b"database bytes that will fail CRC validation")
-            .expect("write database to archive");
-        archive.finish().expect("finish archive");
-
-        let mut bytes = fs::read(&backup_path).expect("read backup archive");
-        let database_offset = bytes
-            .windows(b"database bytes that will fail CRC validation".len())
-            .position(|window| window == b"database bytes that will fail CRC validation")
-            .expect("find stored database bytes");
-        bytes[database_offset] ^= 1;
-        fs::write(&backup_path, bytes).expect("corrupt database bytes");
-
-        let before: HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .expect("read temp directory")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("fini-backup-import-"))
-            })
-            .collect();
-
-        assert!(
-            extract_backup(&backup_path).is_err(),
-            "copy must fail on bad CRC"
+        let racing = SpaceRepository::new(
+            docs.clone(),
+            Arc::new(RenameDbDataSource {
+                db,
+                docs: docs.clone(),
+                space: Mutex::new(Some(captured.clone())),
+            }),
         );
+        let path = folder.0.join("backup.zip");
+        let exported = export_backup(&racing, &path, std::slice::from_ref(&original.id)).unwrap();
+        assert_eq!(exported.manifest.spaces[0].name, captured.name);
 
-        let after: HashSet<PathBuf> = fs::read_dir(std::env::temp_dir())
-            .expect("read temp directory")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("fini-backup-import-"))
-            })
-            .collect();
-        assert!(
-            after.is_subset(&before),
-            "failed extraction must not leave a new import temp directory"
-        );
+        // A later rename must not change any metadata in the archive.
+        docs.update_space(&Space {
+            name: "After".to_string(),
+            ..captured.clone()
+        })
+        .unwrap();
+        assert!(open_backup(&path).unwrap().valid);
+        let archive = open_zip(&path).unwrap();
+        assert_eq!(archive.spaces, vec![captured.clone()]);
+        let mut conn =
+            SqliteConnection::establish(path_str(&archive._folder.0.join(BACKUP_DB_NAME)).unwrap())
+                .unwrap();
+        let rows = spaces::table
+            .select(Space::as_select())
+            .load::<Space>(&mut conn)
+            .unwrap();
+        assert_eq!(rows, vec![captured.clone()]);
 
-        let _ = fs::remove_file(backup_path);
+        let target_folder = ArchiveFolder::new("captured-metadata-import-test").unwrap();
+        let target_docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&target_folder.0).unwrap());
+        let target_db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(
+            DbPool::open_for_test(&target_folder.0.join("target.db")),
+        ));
+        let target_spaces = SpaceRepository::new(target_docs.clone(), target_db.clone());
+        let target_quests = QuestRepository::new(target_docs, target_db);
+        let result = import_backup(
+            &target_spaces,
+            &target_quests,
+            &path,
+            &[BackupSpaceMappingInput {
+                backup_space_id: captured.id.clone(),
+                mode: "create_new".to_string(),
+                local_space_id: None,
+            }],
+            &[],
+        )
+        .unwrap();
+        assert!(result.imported);
+        assert_eq!(target_spaces.get(&captured.id).unwrap(), captured);
     }
 }

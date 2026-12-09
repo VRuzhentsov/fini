@@ -20,15 +20,15 @@ describe("DevicesSettingsSection", () => {
       incomingRequests: [],
       pairedDevices: [{ peer_device_id: "peer-1", display_name: "Pixel 8" }],
       getChannelStatuses: jest.fn().mockReturnValue([]),
-      refreshAllChannelStatuses: jest.fn().mockResolvedValue(undefined),
+      listAllChannelStatuses: jest.fn().mockResolvedValue(undefined),
     };
     (useDeviceStore as unknown as jest.Mock).mockReturnValue(store);
 
     const wrapper = mount(DevicesSettingsSection, { global: { stubs: { Teleport: true, RouterLink: true } } });
-    expect(store.refreshAllChannelStatuses).toHaveBeenCalledTimes(1);
+    expect(store.listAllChannelStatuses).toHaveBeenCalledTimes(1);
 
     jest.advanceTimersByTime(10_000);
-    expect(store.refreshAllChannelStatuses).toHaveBeenCalledTimes(1);
+    expect(store.listAllChannelStatuses).toHaveBeenCalledTimes(1);
     wrapper.unmount();
   });
 });
