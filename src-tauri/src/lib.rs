@@ -213,19 +213,19 @@ fn sync_native_theme(app: AppHandle, theme: String) {
 #[cfg(feature = "ui-plane")]
 const FINI_EVENT: &str = "fini-event";
 
-/// Send each event of the bus to the UI. A subscriber that lagged
-/// misses some events; the stores read the state again on the next one.
+/// Send each event of the bus to the UI. If events are lost, request a full
+/// data read: quest events that remain identify only some of the changes.
 #[cfg(feature = "ui-plane")]
 async fn receive_events(
     mut events: tokio::sync::broadcast::Receiver<models::Event>,
-    app: AppHandle,
+    mut emit: impl FnMut(models::Event),
 ) {
     loop {
         match events.recv().await {
-            Ok(event) => {
-                let _ = app.emit(FINI_EVENT, event);
+            Ok(event) => emit(event),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                emit(models::Event::SpaceDataChanged);
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
@@ -519,7 +519,10 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
     network.set_link_handlers(handlers.clone());
     bluetooth.set_link_handlers(handlers);
 
-    tauri::async_runtime::spawn(receive_events(bus.subscribe(), app_handle.clone()));
+    let event_app = app_handle.clone();
+    tauri::async_runtime::spawn(receive_events(bus.subscribe(), move |event| {
+        let _ = event_app.emit(FINI_EVENT, event);
+    }));
     let reminder_events = bus.subscribe();
     let reminder_app = app_handle.clone();
     let receiver = reminder_service.clone();
@@ -691,8 +694,62 @@ pub fn start() {
 }
 
 #[cfg(all(test, feature = "ui-plane"))]
-mod startup_recovery_tests {
-    use super::unsupported_schema_startup_recovery;
+mod tests {
+    use super::{receive_events, unsupported_schema_startup_recovery};
+    use crate::models::Event;
+
+    #[tokio::test]
+    async fn lost_quest_events_request_a_full_data_read() {
+        let capacity = 256;
+        let count = 300;
+        let (bus, events) = tokio::sync::broadcast::channel(capacity);
+        for id in 0..count {
+            bus.send(Event::QuestUpdated {
+                quest_id: id.to_string(),
+            })
+            .unwrap();
+        }
+        drop(bus);
+
+        let mut sent = Vec::new();
+        receive_events(events, |event| sent.push(event)).await;
+
+        assert!(matches!(sent.first(), Some(Event::SpaceDataChanged)));
+        assert_eq!(sent.len(), capacity + 1);
+        assert!(
+            matches!(sent.last(), Some(Event::QuestUpdated { quest_id }) if quest_id == &(count - 1).to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn received_quest_events_keep_their_order_without_a_full_data_read() {
+        let (bus, events) = tokio::sync::broadcast::channel(256);
+        for id in ["first", "second"] {
+            bus.send(Event::QuestUpdated {
+                quest_id: id.to_string(),
+            })
+            .unwrap();
+        }
+        drop(bus);
+
+        let mut sent = Vec::new();
+        receive_events(events, |event| sent.push(event)).await;
+
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(&sent[0], Event::QuestUpdated { quest_id } if quest_id == "first"));
+        assert!(matches!(&sent[1], Event::QuestUpdated { quest_id } if quest_id == "second"));
+    }
+
+    #[tokio::test]
+    async fn closed_event_bus_ends_without_a_full_data_read() {
+        let (bus, events) = tokio::sync::broadcast::channel(256);
+        drop(bus);
+
+        let mut sent = Vec::new();
+        receive_events(events, |event| sent.push(event)).await;
+
+        assert!(sent.is_empty());
+    }
 
     #[test]
     fn unsupported_schema_error_selects_update_required_recovery() {

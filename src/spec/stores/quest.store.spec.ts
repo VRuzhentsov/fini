@@ -41,6 +41,26 @@ beforeEach(() => {
 });
 
 describe("quest store description writes and events (ADR-0014 Step 8)", () => {
+  it("reads the full list after lost events even when only some quest IDs remain", async () => {
+    const store = useQuestStore();
+    store.quests = [baseQuest(), baseQuest({ id: "removed" })];
+    const rows = Array.from({ length: 300 }, (_, index) => baseQuest({
+      id: `quest-${index}`, title: `Changed quest ${index}`,
+    }));
+    jest.mocked(invoke).mockResolvedValueOnce(rows).mockResolvedValueOnce(null);
+
+    receiveEvent({ type: FiniEventType.SpaceDataChanged });
+    receiveEvent({ type: FiniEventType.QuestUpdated, questId: rows[rows.length - 1].id });
+    await flushPromises();
+
+    expect(store.quests).toEqual(rows);
+    expect(store.quests.some((quest) => quest.id === "removed")).toBe(false);
+    expect(jest.mocked(invoke).mock.calls).toEqual([
+      ["quest_list", { input: listInput }],
+      ["quest_find_focus"],
+    ]);
+  });
+
   it("keeps committed rows until an affected-quest read supplies the checked description", async () => {
     const store = useQuestStore();
     const original = baseQuest();
