@@ -257,7 +257,7 @@ pub fn export_backup(
         return Err("select at least one space to export".to_string());
     }
     let selected = ids.iter().collect::<HashSet<_>>();
-    let selected_spaces = repository
+    let mut selected_spaces = repository
         .list()?
         .into_iter()
         .filter(|space| selected.contains(&space.id))
@@ -269,10 +269,14 @@ pub fn export_backup(
     let mut quest_ids = HashSet::new();
     let mut quest_count = 0;
     let mut mark_count = 0;
-    for space in &selected_spaces {
+    for space in &mut selected_spaces {
         // The adapter rejects snapshots that would omit pending dependency bytes.
         let bytes = repository.export_snapshot(&space.id)?;
-        let (_, quests, marks) = repository.import_snapshot(&space.id, &bytes)?;
+        let (captured, quests, marks) = repository.import_snapshot(&space.id, &bytes)?;
+        // Document metadata must describe these bytes, not an earlier list read.
+        // The order is device data and is not part of the snapshot.
+        space.name = captured.name;
+        space.created_at = captured.created_at;
         quest_count += quests.len();
         mark_count += marks.len();
         quest_ids.extend(quests.into_iter().map(|quest| quest.id));
@@ -1040,4 +1044,114 @@ fn migrate_backup_schema(conn: &mut SqliteConnection) -> Result<(), String> {
 fn path_str(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "path must be valid UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repositories::{DbDataSource, DbSession, DieselDbDataSource};
+    use crate::services::db::DbPool;
+    use std::sync::{Arc, Mutex};
+
+    /// Change the doc after the repository reads metadata, before it exports bytes.
+    struct RenameDbDataSource {
+        db: Arc<dyn DbDataSource>,
+        docs: Arc<dyn SpaceDocDataSource>,
+        space: Mutex<Option<Space>>,
+    }
+
+    impl DbDataSource for RenameDbDataSource {
+        fn read_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.db.read_session(work)?;
+            if let Some(space) = self.space.lock().unwrap().take() {
+                self.docs.update_space(&space)?;
+            }
+            Ok(())
+        }
+
+        fn write_session(
+            &self,
+            work: &mut dyn FnMut(&mut dyn DbSession) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.db.write_session(work)
+        }
+    }
+
+    #[test]
+    fn export_uses_captured_metadata_when_a_space_changes_after_list() {
+        let folder = ArchiveFolder::new("captured-metadata-test").unwrap();
+        let docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&folder.0).unwrap());
+        let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(DbPool::open_for_test(
+            &folder.0.join("source.db"),
+        )));
+        let spaces = SpaceRepository::new(docs.clone(), db.clone());
+        let original = Space {
+            id: "captured-space".to_string(),
+            name: "Before".to_string(),
+            item_order: 17,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        spaces.create_space(&original).unwrap();
+        let captured = Space {
+            name: "Captured".to_string(),
+            created_at: "2026-02-01T00:00:00Z".to_string(),
+            ..original.clone()
+        };
+        let racing = SpaceRepository::new(
+            docs.clone(),
+            Arc::new(RenameDbDataSource {
+                db,
+                docs: docs.clone(),
+                space: Mutex::new(Some(captured.clone())),
+            }),
+        );
+        let path = folder.0.join("backup.zip");
+        let exported = export_backup(&racing, &path, &[original.id.clone()]).unwrap();
+        assert_eq!(exported.manifest.spaces[0].name, captured.name);
+
+        // A later rename must not change any metadata in the archive.
+        docs.update_space(&Space {
+            name: "After".to_string(),
+            ..captured.clone()
+        })
+        .unwrap();
+        assert!(open_backup(&path).unwrap().valid);
+        let archive = open_zip(&path).unwrap();
+        assert_eq!(archive.spaces, vec![captured.clone()]);
+        let mut conn =
+            SqliteConnection::establish(path_str(&archive._folder.0.join(BACKUP_DB_NAME)).unwrap())
+                .unwrap();
+        let rows = spaces::table
+            .select(Space::as_select())
+            .load::<Space>(&mut conn)
+            .unwrap();
+        assert_eq!(rows, vec![captured.clone()]);
+
+        let target_folder = ArchiveFolder::new("captured-metadata-import-test").unwrap();
+        let target_docs: Arc<dyn SpaceDocDataSource> =
+            Arc::new(LoroSpaceDocDataSource::new(&target_folder.0).unwrap());
+        let target_db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(
+            DbPool::open_for_test(&target_folder.0.join("target.db")),
+        ));
+        let target_spaces = SpaceRepository::new(target_docs.clone(), target_db.clone());
+        let target_quests = QuestRepository::new(target_docs, target_db);
+        let result = import_backup(
+            &target_spaces,
+            &target_quests,
+            &path,
+            &[BackupSpaceMappingInput {
+                backup_space_id: captured.id.clone(),
+                mode: "create_new".to_string(),
+                local_space_id: None,
+            }],
+            &[],
+        )
+        .unwrap();
+        assert!(result.imported);
+        assert_eq!(target_spaces.get(&captured.id).unwrap(), captured);
+    }
 }
