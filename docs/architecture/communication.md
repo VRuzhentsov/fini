@@ -68,6 +68,10 @@ the changed quest; they carry neither a display list nor a command to change
 screens. [`Event`](../../src-tauri/src/models/event.rs) defines the public
 contract. Captured reminders used for cancellation stay inside Rust.
 
+Notification order stays inside Rust too. It separates earlier queued edits
+from later edits when app backup import accepts local snoozes. Reminder import
+has its own fact because device data can change without a quest change.
+
 App writes, CLI imports and peer imports use the same selected-state contract.
 Events distinguish a new identity, a deletion, a restore and other changes.
 A moved-away source is deleted from the user's view. Purge means no stored copy

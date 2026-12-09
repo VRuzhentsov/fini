@@ -172,6 +172,11 @@ Device rows follow accepted quest ids and mapped space ids. Local notification
 ids stay local. Import results count choices, not raw archive records: all
 incoming spaces count, but moved-away records and their marks do not.
 
+App import preserves accepted future snoozes and schedules their saved fire
+times, including when document data stays unchanged. Earlier queued events
+cannot cancel those rows. Later normal edits retain their usual cancellation
+behavior. Import does not recreate a removed or replaced snooze.
+
 The CLI exports explicit `--space-id` selections or `--all-spaces`. It creates
 missing custom spaces with their backup ids and rejects conflicts unless
 `--force` selects backup values. Settings provides native document pickers,

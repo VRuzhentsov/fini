@@ -706,6 +706,7 @@ mod tests {
         for id in 0..count {
             bus.send(Event::QuestUpdated {
                 quest_id: id.to_string(),
+                notification_order: Some(1),
             })
             .unwrap();
         }
@@ -717,7 +718,7 @@ mod tests {
         assert!(matches!(sent.first(), Some(Event::SpaceDataChanged)));
         assert_eq!(sent.len(), capacity + 1);
         assert!(
-            matches!(sent.last(), Some(Event::QuestUpdated { quest_id }) if quest_id == &(count - 1).to_string())
+            matches!(sent.last(), Some(Event::QuestUpdated { quest_id, .. }) if quest_id == &(count - 1).to_string())
         );
     }
 
@@ -727,6 +728,7 @@ mod tests {
         for id in ["first", "second"] {
             bus.send(Event::QuestUpdated {
                 quest_id: id.to_string(),
+                notification_order: Some(1),
             })
             .unwrap();
         }
@@ -736,8 +738,8 @@ mod tests {
         receive_events(events, |event| sent.push(event)).await;
 
         assert_eq!(sent.len(), 2);
-        assert!(matches!(&sent[0], Event::QuestUpdated { quest_id } if quest_id == "first"));
-        assert!(matches!(&sent[1], Event::QuestUpdated { quest_id } if quest_id == "second"));
+        assert!(matches!(&sent[0], Event::QuestUpdated { quest_id, .. } if quest_id == "first"));
+        assert!(matches!(&sent[1], Event::QuestUpdated { quest_id, .. } if quest_id == "second"));
     }
 
     #[tokio::test]

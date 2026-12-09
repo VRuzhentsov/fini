@@ -156,6 +156,7 @@ export const FiniEventType = {
   QuestDeleted: "quest-deleted",
   QuestRestored: "quest-restored",
   QuestPurged: "quest-purged",
+  RemindersImported: "reminders-imported",
   SpaceMappingRequestsChanged: "space-mapping-requests-changed",
   SyncQueueChanged: "sync-queue-changed",
   DeviceHeard: "device-heard",
@@ -165,9 +166,10 @@ export const FiniEventType = {
 export type FiniEventType = (typeof FiniEventType)[keyof typeof FiniEventType];
 
 export type FiniEvent =
+  | { type: typeof FiniEventType.RemindersImported; questIds: string[] }
   | { type: typeof FiniEventType.QuestCreated | typeof FiniEventType.QuestUpdated | typeof FiniEventType.QuestDeleted | typeof FiniEventType.QuestRestored | typeof FiniEventType.QuestPurged; questId: string }
   | { type: typeof FiniEventType.SpaceUpdated; spaceId: string }
-  | { type: Exclude<FiniEventType, typeof FiniEventType.QuestCreated | typeof FiniEventType.QuestUpdated | typeof FiniEventType.QuestDeleted | typeof FiniEventType.QuestRestored | typeof FiniEventType.QuestPurged | typeof FiniEventType.SpaceUpdated>; peerDeviceId?: string; kind?: string; established?: boolean };
+  | { type: Exclude<FiniEventType, typeof FiniEventType.QuestCreated | typeof FiniEventType.QuestUpdated | typeof FiniEventType.QuestDeleted | typeof FiniEventType.QuestRestored | typeof FiniEventType.QuestPurged | typeof FiniEventType.SpaceUpdated | typeof FiniEventType.RemindersImported>; peerDeviceId?: string; kind?: string; established?: boolean };
 
 type Subscriber = (event: FiniEvent) => void;
 
