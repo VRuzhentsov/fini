@@ -24,6 +24,11 @@ use crate::repositories::ChannelRepository;
 pub trait DataLink: Send {
     fn kind(&self) -> ChannelKind;
     async fn send(&mut self, payload: Vec<u8>) -> Result<(), String>;
+    /// Moves the single writer out of a session link. Receiving stays independent.
+    /// Plain pairing links do not need this operation.
+    fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+        Err("this link has no independent sender".to_string())
+    }
     /// `None` means the link closed.
     async fn recv(&mut self) -> Option<Result<Vec<u8>, String>>;
     /// The peer's address, if the link has one: an IP address, or a
@@ -50,6 +55,17 @@ pub trait DataLink: Send {
     /// The application close code the peer closed the link with, if any.
     fn close_code(&self) -> Option<u32> {
         None
+    }
+}
+
+/// The single writer of a session link. Keep a send future until it completes.
+/// Canceling a partial send requires closing the session, not sending another frame.
+#[async_trait]
+pub trait DataLinkSender: Send {
+    async fn send(&mut self, payload: Vec<u8>) -> Result<(), String>;
+
+    async fn send_frame(&mut self, frame: &PeerFrame) -> Result<(), String> {
+        self.send(codec::encode_frame(frame)?).await
     }
 }
 
@@ -499,7 +515,7 @@ pub mod iroh_link {
     use iroh::endpoint::{Connection, RecvStream, SendStream};
     use std::time::Duration;
 
-    use super::{ChannelKind, DataLink};
+    use super::{ChannelKind, DataLink, DataLinkSender};
 
     /// The ALPN of the frames that come before a session: pairing, adding a
     /// channel, identifying a device.
@@ -545,7 +561,7 @@ pub mod iroh_link {
     pub struct IrohDataLink {
         kind: ChannelKind,
         connection: Option<Connection>,
-        send: Option<SendStream>,
+        send: Option<IrohDataLinkSender>,
         recv: RecvStream,
         buffer: Vec<u8>,
         peer_addr: Option<String>,
@@ -563,8 +579,12 @@ pub mod iroh_link {
             let peer_key = connection.remote_id().to_string();
             Self {
                 kind,
+                send: Some(IrohDataLinkSender {
+                    connection: connection.clone(),
+                    send: Some(send),
+                    partial: false,
+                }),
                 connection: Some(connection),
-                send: Some(send),
                 recv,
                 buffer: Vec::new(),
                 peer_addr,
@@ -605,7 +625,13 @@ pub mod iroh_link {
         /// everything sent on it. For one-shot senders that must not return
         /// before their frame is delivered.
         pub async fn finish(mut self) {
-            if let Some(mut send) = self.send.take() {
+            if let Some(mut sender) = self.send.take() {
+                if sender.partial {
+                    return;
+                }
+                let Some(mut send) = sender.send.take() else {
+                    return;
+                };
                 let _ = send.finish();
                 let _ = tokio::time::timeout(DRAIN_TIMEOUT, send.stopped()).await;
             }
@@ -671,15 +697,14 @@ pub mod iroh_link {
         }
 
         async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
-            if payload.len() > MAX_FRAME_LEN {
-                return Err(format!("frame is over the {MAX_FRAME_LEN}-byte limit"));
-            }
-            let send = self.send.as_mut().ok_or("link closed")?;
-            let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
-            let mut framed = Vec::with_capacity(4 + payload.len());
-            framed.extend_from_slice(&len.to_be_bytes());
-            framed.extend_from_slice(&payload);
-            send.write_all(&framed).await.map_err(|err| err.to_string())
+            self.send.as_mut().ok_or("link closed")?.send(payload).await
+        }
+
+        fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+            self.send
+                .take()
+                .map(|send| Box::new(send) as Box<dyn DataLinkSender>)
+                .ok_or_else(|| "link sender is already removed".to_string())
         }
 
         /// Cancel-safe: `RecvStream::read` is, and partial frames stay in
@@ -699,12 +724,47 @@ pub mod iroh_link {
         }
     }
 
-    impl Drop for IrohDataLink {
+    /// Owns the ordered writes and keeps the connection alive through the final drain.
+    struct IrohDataLinkSender {
+        connection: Connection,
+        send: Option<SendStream>,
+        partial: bool,
+    }
+
+    #[async_trait]
+    impl DataLinkSender for IrohDataLinkSender {
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            if self.partial {
+                return Err("a partial frame ended this sender".to_string());
+            }
+            if payload.len() > MAX_FRAME_LEN {
+                return Err(format!("frame is over the {MAX_FRAME_LEN}-byte limit"));
+            }
+            let send = self.send.as_mut().ok_or("link closed")?;
+            let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
+            let mut framed = Vec::with_capacity(4 + payload.len());
+            framed.extend_from_slice(&len.to_be_bytes());
+            framed.extend_from_slice(&payload);
+            self.partial = true;
+            let result = send.write_all(&framed).await.map_err(|err| err.to_string());
+            if result.is_ok() {
+                self.partial = false;
+            }
+            result
+        }
+    }
+
+    impl Drop for IrohDataLinkSender {
         fn drop(&mut self) {
-            let (Some(connection), Some(mut send)) = (self.connection.take(), self.send.take())
-            else {
+            let Some(mut send) = self.send.take() else {
                 return;
             };
+            // A canceled write must not become a completed frame or precede another frame.
+            if self.partial {
+                let _ = send.reset(iroh::endpoint::VarInt::from_u32(0));
+                return;
+            }
+            let connection = self.connection.clone();
             let _ = send.finish();
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return;

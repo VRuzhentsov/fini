@@ -18,7 +18,7 @@ use crate::repositories::{
 };
 use crate::services::bluetooth_channel_service::BluetoothChannelService;
 use crate::services::channel_service::{
-    recv_frame, send_frame, ChannelKind, ChannelService, CustomSpaceDescriptor, DataLink,
+    recv_frame, ChannelKind, ChannelService, CustomSpaceDescriptor, DataLink, DataLinkSender,
     PeerFrame, SessionHandler,
 };
 use crate::services::db::utc_now;
@@ -90,12 +90,13 @@ pub const PEER_NOT_REACHABLE: &str = "The other device is not reachable right no
 pub enum SessionCommand {
     /// A frame for the peer.
     Forward(PeerFrame),
-    /// End this session now, without a frame: its channel was switched off
-    /// or removed (ADR-0008 D15).
-    Close,
 }
 
-pub type SessionSender = mpsc::Sender<SessionCommand>;
+#[derive(Clone)]
+struct SessionSender {
+    frames: mpsc::Sender<SessionCommand>,
+    close: Arc<tokio::sync::Notify>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SpaceSyncStatus {
@@ -211,6 +212,22 @@ pub struct SpaceSyncService {
     edited_at: Mutex<Option<Instant>>,
     cli_rows: Mutex<Option<LocalRows>>,
     cli_before: Mutex<Option<state::SpaceState>>,
+}
+
+/// Releases the session claim when the exchange ends, including task cancellation.
+struct SessionGuard<'a> {
+    service: &'a SpaceSyncService,
+    peer_device_id: &'a str,
+    kind: ChannelKind,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.service.release_session(self.peer_device_id, self.kind);
+        // Durable document updates remain available for the next comparison.
+        self.service.wake_after(EXCHANGE_END_RECHECK);
+        self.service.wake_after(HELD_SESSION_RECONNECT);
+    }
 }
 
 impl SpaceSyncService {
@@ -429,8 +446,12 @@ impl SpaceSyncService {
         &self,
         peer_device_id: &str,
         kind: ChannelKind,
-        sender: SessionSender,
+        frames: mpsc::Sender<SessionCommand>,
     ) -> bool {
+        let sender = SessionSender {
+            frames,
+            close: Arc::new(tokio::sync::Notify::new()),
+        };
         let queued = {
             let Ok(mut sessions) = self.sessions.lock() else {
                 return false;
@@ -451,6 +472,7 @@ impl SpaceSyncService {
         for frame in queued {
             if !left_over.is_empty()
                 || sender
+                    .frames
                     .try_send(SessionCommand::Forward(frame.clone()))
                     .is_err()
             {
@@ -535,7 +557,12 @@ impl SpaceSyncService {
             .into_iter()
             .filter_map(|kind| sessions.running.get(&(peer_device_id.to_string(), kind)))
             .next()
-            .is_some_and(|sender| sender.try_send(SessionCommand::Forward(frame)).is_ok())
+            .is_some_and(|sender| {
+                sender
+                    .frames
+                    .try_send(SessionCommand::Forward(frame))
+                    .is_ok()
+            })
     }
 
     /// Sends a frame now or retains it in memory until a session can take it.
@@ -596,6 +623,7 @@ impl SpaceSyncService {
             let queue = sessions.pending_frames.entry(peer_device_id).or_default();
             while let Some(frame) = queue.first() {
                 if sender
+                    .frames
                     .try_send(SessionCommand::Forward(frame.clone()))
                     .is_err()
                 {
@@ -619,8 +647,8 @@ impl SpaceSyncService {
         })
     }
 
-    /// Ends a running session on this channel. `false` if none ran. A full
-    /// mailbox does not lose the close: it waits for the next free slot.
+    /// Ends a running session on this channel. `false` if none ran.
+    /// The close signal is independent of queued frames and blocked writes.
     pub fn close_session_on(&self, peer_device_id: &str, kind: ChannelKind) -> bool {
         let sender = match self.sessions.lock() {
             Ok(sessions) => match sessions.running.get(&(peer_device_id.to_string(), kind)) {
@@ -629,16 +657,11 @@ impl SpaceSyncService {
             },
             Err(_) => return false,
         };
-        match sender.try_send(SessionCommand::Close) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(close)) => {
-                tauri::async_runtime::spawn(async move {
-                    let _ = sender.send(close).await;
-                });
-                true
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        if sender.frames.is_closed() {
+            return false;
         }
+        sender.close.notify_one();
+        true
     }
 
     /// For the test switch (debug builds): ends every session on this
@@ -712,95 +735,125 @@ impl SpaceSyncService {
     async fn start_session(
         &self,
         mut link: Box<dyn DataLink>,
-        mut rx: mpsc::Receiver<SessionCommand>,
+        rx: mpsc::Receiver<SessionCommand>,
         peer_device_id: &str,
     ) -> Option<u32> {
         let mut close_code = None;
         let kind = link.kind();
+        let _session = SessionGuard {
+            service: self,
+            peer_device_id,
+            kind,
+        };
         let mut partial_updates = HashMap::new();
+        let close = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| {
+                sessions
+                    .running
+                    .get(&(peer_device_id.to_string(), kind))
+                    .map(|sender| sender.close.clone())
+            })
+            .unwrap_or_default();
 
-        // Our own Bluetooth address, for the peer's diagnostics, once for
-        // each Network session.
+        match link.remove_sender() {
+            Ok(mut sender) => {
+                // One writer future completes each frame before it reads the next queued frame.
+                let outbound = self.send_session_frames(sender.as_mut(), rx, peer_device_id, kind);
+                tokio::pin!(outbound);
+                let mut comparison = tokio::time::interval(COMPARE_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = close.notified() => {
+                            link.close(CLOSE_BYE, "bye");
+                            break;
+                        }
+                        result = &mut outbound => {
+                            if let Err(err) = result {
+                                log::info!("[exchange] {peer_device_id} {kind:?}: send error: {err}");
+                            }
+                            link.close(CLOSE_BYE, "bye");
+                            break;
+                        }
+                        _ = comparison.tick() => self.start_comparison(),
+                        inbound = recv_frame(link.as_mut()) => {
+                            let frame = match inbound {
+                                Some(Ok(frame)) => frame,
+                                Some(Err(err)) => {
+                                    let from = link.peer_addr().unwrap_or_else(|| "?".to_string());
+                                    log::info!("[exchange] {peer_device_id} {kind:?} from {from}: link error: {err}");
+                                    link.close(CLOSE_BYE, "bye");
+                                    break;
+                                }
+                                None => {
+                                    let why = link.close_reason().unwrap_or_default();
+                                    log::info!("[exchange] {peer_device_id} {kind:?}: peer closed the link {why}");
+                                    close_code = link.close_code();
+                                    break;
+                                }
+                            };
+                            if !self.channels.is_enabled(peer_device_id, kind) {
+                                link.close(CLOSE_BYE, "bye");
+                                break;
+                            }
+                            self.receive_frame(frame, peer_device_id, &mut partial_updates).await;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("[exchange] {peer_device_id} {kind:?}: sender error: {err}");
+                link.close(CLOSE_BYE, "bye");
+            }
+        }
+
+        close_code
+    }
+
+    async fn send_session_frames(
+        &self,
+        sender: &mut dyn DataLinkSender,
+        mut rx: mpsc::Receiver<SessionCommand>,
+        peer_device_id: &str,
+        kind: ChannelKind,
+    ) -> Result<(), String> {
+        // Keep the diagnostic address before queued session frames.
         if kind == ChannelKind::Network {
             if let Some(address) = crate::services::device_service::local_bluetooth_address().await
             {
-                let _ = send_frame(
-                    link.as_mut(),
-                    &PeerFrame::BluetoothAddressUpdate { address },
-                )
-                .await;
+                sender
+                    .send_frame(&PeerFrame::BluetoothAddressUpdate { address })
+                    .await?;
             }
         }
-
-        let mut comparison = tokio::time::interval(COMPARE_INTERVAL);
-
-        loop {
-            tokio::select! {
-                _ = comparison.tick() => self.start_comparison(),
-                inbound = recv_frame(link.as_mut()) => {
-                    let frame = match inbound {
-                        Some(Ok(frame)) => frame,
-                        Some(Err(err)) => {
-                            let from = link.peer_addr().unwrap_or_else(|| "?".to_string());
-                            log::info!("[exchange] {peer_device_id} {kind:?} from {from}: link error: {err}");
-                            break;
-                        }
-                        None => {
-                            let why = link.close_reason().unwrap_or_default();
-                            log::info!("[exchange] {peer_device_id} {kind:?}: peer closed the link {why}");
-                            close_code = link.close_code();
-                            break;
-                        }
-                    };
-                    if !self.channels.is_enabled(peer_device_id, kind) {
-                        link.close(CLOSE_BYE, "bye");
-                        break;
-                    }
-                    self.receive_frame(frame, link.as_mut(), peer_device_id, &mut partial_updates).await;
-                }
-                Some(command) = rx.recv() => {
-                    match command {
-                        SessionCommand::Forward(frame) => {
-                            // A queued frame cannot keep an ended local mapping alive.
-                            let allowed = self.channels.is_enabled(peer_device_id, kind) && match &frame {
-                                PeerFrame::SpaceVersionVector { space_id, .. }
-                                | PeerFrame::SpaceUpdates { space_id, .. } =>
-                                    self.mappings.is_active(peer_device_id, space_id).unwrap_or(false),
-                                PeerFrame::SpaceMappingUpdate { mapped_space_ids, .. } =>
-                                    mapped_space_ids.iter().all(|id|
-                                        self.mappings.is_active(peer_device_id, id).unwrap_or(false)),
-                                _ => true,
-                            };
-                            if !allowed { continue; }
-                            if send_frame(link.as_mut(), &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                        SessionCommand::Close => {
-                            log::info!("[exchange] {peer_device_id} {kind:?}: asked to close");
-                            // Switched off here: the peer sees the end at
-                            // once, in place of waiting for its idle timeout.
-                            if !self.channels.is_enabled(peer_device_id, kind) {
-                                link.close(CLOSE_BYE, "bye");
-                            }
-                            break;
-                        }
-                    }
-                }
+        while let Some(SessionCommand::Forward(frame)) = rx.recv().await {
+            // A queued frame cannot keep an ended local mapping alive.
+            let allowed = self.channels.is_enabled(peer_device_id, kind)
+                && match &frame {
+                    PeerFrame::SpaceVersionVector { space_id, .. }
+                    | PeerFrame::SpaceUpdates { space_id, .. } => self
+                        .mappings
+                        .is_active(peer_device_id, space_id)
+                        .unwrap_or(false),
+                    PeerFrame::SpaceMappingUpdate {
+                        mapped_space_ids, ..
+                    } => mapped_space_ids
+                        .iter()
+                        .all(|id| self.mappings.is_active(peer_device_id, id).unwrap_or(false)),
+                    _ => true,
+                };
+            if allowed {
+                sender.send_frame(&frame).await?;
             }
         }
-
-        self.release_session(peer_device_id, kind);
-        // Durable document updates remain available for the next comparison.
-        self.wake_after(EXCHANGE_END_RECHECK);
-        self.wake_after(HELD_SESSION_RECONNECT);
-        close_code
+        Ok(())
     }
 
     async fn receive_frame(
         &self,
         frame: PeerFrame,
-        _link: &mut dyn DataLink,
         peer_device_id: &str,
         partial_updates: &mut HashMap<String, IncomingSpaceUpdates>,
     ) {
@@ -1691,6 +1744,7 @@ mod tests {
     use crate::services::db::DbPool;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
     use uuid::Uuid;
 
     #[test]
@@ -1800,7 +1854,7 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Default, Clone)]
     struct Link {
         frames: Arc<Mutex<Vec<PeerFrame>>>,
         closed: Arc<Mutex<Option<u32>>>,
@@ -1818,6 +1872,9 @@ mod tests {
             );
             Ok(())
         }
+        fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+            Ok(Box::new(self.clone()))
+        }
         async fn recv(&mut self) -> Option<Result<Vec<u8>, String>> {
             None
         }
@@ -1826,6 +1883,324 @@ mod tests {
         }
         fn close(&mut self, code: u32, _reason: &str) {
             *self.closed.lock().unwrap() = Some(code);
+        }
+    }
+
+    #[async_trait]
+    impl DataLinkSender for Link {
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            DataLink::send(self, payload).await
+        }
+    }
+
+    struct PipeSender {
+        write: WriteHalf<DuplexStream>,
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+        fail: bool,
+    }
+
+    impl Drop for PipeSender {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[async_trait]
+    impl DataLinkSender for PipeSender {
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            self.started.notify_one();
+            if self.fail {
+                return Err("test write failed".to_string());
+            }
+            self.write
+                .write_all(&(payload.len() as u32).to_be_bytes())
+                .await
+                .map_err(|err| err.to_string())?;
+            self.write
+                .write_all(&payload)
+                .await
+                .map_err(|err| err.to_string())
+        }
+    }
+
+    struct PipeLink {
+        read: ReadHalf<DuplexStream>,
+        sender: Option<PipeSender>,
+        buffer: Vec<u8>,
+        closed: Arc<Mutex<Option<u32>>>,
+    }
+
+    impl PipeLink {
+        fn new(pipe: DuplexStream) -> Self {
+            let (read, write) = tokio::io::split(pipe);
+            Self {
+                read,
+                sender: Some(PipeSender {
+                    write,
+                    started: Arc::new(tokio::sync::Notify::new()),
+                    dropped: Arc::new(AtomicBool::new(false)),
+                    fail: false,
+                }),
+                buffer: Vec::new(),
+                closed: Arc::default(),
+            }
+        }
+
+        fn chunk(index: usize, value: u8) -> PeerFrame {
+            const CHUNK_LEN: usize = 128 * 1024;
+            PeerFrame::SpaceUpdates {
+                space_id: "1".to_string(),
+                updates: STANDARD.encode(vec![value; CHUNK_LEN]),
+                update_id: "test-update".to_string(),
+                offset: index * CHUNK_LEN,
+                total_len: 3 * CHUNK_LEN,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DataLink for PipeLink {
+        fn kind(&self) -> ChannelKind {
+            ChannelKind::Bluetooth
+        }
+
+        async fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
+            self.sender
+                .as_mut()
+                .ok_or("test sender removed")?
+                .send(payload)
+                .await
+        }
+
+        fn remove_sender(&mut self) -> Result<Box<dyn DataLinkSender>, String> {
+            Ok(Box::new(self.sender.take().ok_or("test sender removed")?))
+        }
+
+        async fn recv(&mut self) -> Option<Result<Vec<u8>, String>> {
+            loop {
+                if self.buffer.len() >= 4 {
+                    let len = u32::from_be_bytes(self.buffer[..4].try_into().unwrap()) as usize;
+                    if self.buffer.len() >= 4 + len {
+                        let frame = self.buffer[4..4 + len].to_vec();
+                        self.buffer.drain(..4 + len);
+                        return Some(Ok(frame));
+                    }
+                }
+                match self.read.read_buf(&mut self.buffer).await {
+                    Ok(0) => return None,
+                    Ok(_) => {}
+                    Err(err) => return Some(Err(err.to_string())),
+                }
+            }
+        }
+
+        fn close(&mut self, code: u32, _reason: &str) {
+            *self.closed.lock().unwrap() = Some(code);
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_receive_ordered_chunks_while_both_writes_exceed_pipe_capacity() {
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let mut queues = Vec::new();
+        for fixture in [&a, &b] {
+            fixture.map("1", None);
+            fixture
+                .service
+                .channels
+                .update("peer-a", ChannelKind::Bluetooth, true, None)
+                .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            assert!(fixture.service.try_claim_session(
+                "peer-a",
+                ChannelKind::Bluetooth,
+                tx.clone()
+            ));
+            queues.push((tx, rx));
+        }
+        let (a_tx, a_rx) = queues.remove(0);
+        let (b_tx, b_rx) = queues.remove(0);
+        // Every encoded chunk exceeds each byte pipe's capacity, in both directions.
+        let (a_pipe, b_pipe) = tokio::io::duplex(64);
+        let drive = async {
+            for index in 0..3 {
+                a_tx.send(SessionCommand::Forward(PipeLink::chunk(index, index as u8)))
+                    .await
+                    .unwrap();
+                b_tx.send(SessionCommand::Forward(PipeLink::chunk(
+                    index,
+                    10 + index as u8,
+                )))
+                .await
+                .unwrap();
+            }
+            for fixture in [&a, &b] {
+                loop {
+                    let wake = fixture.service.wake.notified();
+                    if !fixture
+                        .service
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .incoming_updates
+                        .is_empty()
+                    {
+                        break;
+                    }
+                    wake.await;
+                }
+            }
+            assert!(a.service.close_session_on("peer-a", ChannelKind::Bluetooth));
+            assert!(b.service.close_session_on("peer-a", ChannelKind::Bluetooth));
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                a.service
+                    .start_session(Box::new(PipeLink::new(a_pipe)), a_rx, "peer-a"),
+                b.service
+                    .start_session(Box::new(PipeLink::new(b_pipe)), b_rx, "peer-a"),
+                drive,
+            );
+        })
+        .await
+        .expect("both sessions must receive while their writes wait");
+        for (fixture, first) in [(&a, 10u8), (&b, 0u8)] {
+            let sessions = fixture.service.sessions.lock().unwrap();
+            assert!(sessions.running.is_empty());
+            assert_eq!(sessions.incoming_updates.len(), 1);
+            let expected: Vec<u8> = (first..first + 3)
+                .flat_map(|value| vec![value; 128 * 1024])
+                .collect();
+            assert_eq!(sessions.incoming_updates[0].2, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_close_signal_stops_a_blocked_write_with_a_full_mailbox() {
+        let f = Fixture::new();
+        f.map("1", None);
+        f.service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, true, None)
+            .unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        assert!(f
+            .service
+            .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
+        tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
+            .await
+            .unwrap();
+        let (pipe, _peer) = tokio::io::duplex(64);
+        let link = PipeLink::new(pipe);
+        let started = link.sender.as_ref().unwrap().started.clone();
+        let dropped = link.sender.as_ref().unwrap().dropped.clone();
+        let closed = link.closed.clone();
+        let close = async {
+            started.notified().await;
+            tx.try_send(SessionCommand::Forward(PipeLink::chunk(1, 2)))
+                .unwrap();
+            assert_eq!(tx.capacity(), 0);
+            assert!(f.service.close_session_on("peer-a", ChannelKind::Bluetooth));
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(f.service.start_session(Box::new(link), rx, "peer-a"), close);
+        })
+        .await
+        .expect("close must not wait for the byte pipe or mailbox");
+        assert_eq!(*closed.lock().unwrap(), Some(CLOSE_BYE));
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(f.service.session_count(), 0);
+        assert!(f
+            .service
+            .sessions
+            .lock()
+            .unwrap()
+            .incoming_updates
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn canceling_a_session_releases_its_blocked_writer_and_claim() {
+        let f = Fixture::new();
+        f.map("1", None);
+        f.service
+            .channels
+            .update("peer-a", ChannelKind::Bluetooth, true, None)
+            .unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        assert!(f
+            .service
+            .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
+        tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
+            .await
+            .unwrap();
+        let (pipe, _peer) = tokio::io::duplex(64);
+        let link = PipeLink::new(pipe);
+        let started = link.sender.as_ref().unwrap().started.clone();
+        let dropped = link.sender.as_ref().unwrap().dropped.clone();
+        let mut session = Box::pin(f.service.start_session(Box::new(link), rx, "peer-a"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = started.notified() => {},
+                _ = &mut session => panic!("the session must wait for the byte pipe"),
+            }
+        })
+        .await
+        .expect("the writer must start");
+        drop(session);
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(f.service.session_count(), 0);
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn session_errors_release_the_writer_and_session() {
+        for write_error in [false, true] {
+            let f = Fixture::new();
+            f.map("1", None);
+            f.service
+                .channels
+                .update("peer-a", ChannelKind::Bluetooth, true, None)
+                .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            assert!(f
+                .service
+                .try_claim_session("peer-a", ChannelKind::Bluetooth, tx.clone()));
+            tx.send(SessionCommand::Forward(PipeLink::chunk(0, 1)))
+                .await
+                .unwrap();
+            let (pipe, mut peer) = tokio::io::duplex(64);
+            let mut link = PipeLink::new(pipe);
+            link.sender.as_mut().unwrap().fail = write_error;
+            let started = link.sender.as_ref().unwrap().started.clone();
+            let dropped = link.sender.as_ref().unwrap().dropped.clone();
+            let closed = link.closed.clone();
+            let fail = async {
+                started.notified().await;
+                if !write_error {
+                    // Invalid JSON arrives while the outgoing partial frame is blocked.
+                    peer.write_all(&3u32.to_be_bytes()).await.unwrap();
+                    peer.write_all(b"bad").await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(f.service.start_session(Box::new(link), rx, "peer-a"), fail);
+            })
+            .await
+            .expect("a frame error must end the session");
+            assert_eq!(*closed.lock().unwrap(), Some(CLOSE_BYE));
+            assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(f.service.session_count(), 0);
+            assert!(f
+                .service
+                .sessions
+                .lock()
+                .unwrap()
+                .incoming_updates
+                .is_empty());
         }
     }
 
@@ -1900,9 +2275,8 @@ mod tests {
             offset: 0,
             total_len: updates.len(),
         };
-        let mut link = Link::default();
         f.service
-            .receive_frame(frame(), &mut link, "peer-a", &mut HashMap::new())
+            .receive_frame(frame(), "peer-a", &mut HashMap::new())
             .await;
         f.service.compare().unwrap();
         assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
@@ -1919,14 +2293,14 @@ mod tests {
         assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
         f.service.devices.update("peer-b", "Peer B", None).unwrap();
         f.service
-            .receive_frame(frame(), &mut link, "peer-b", &mut HashMap::new())
+            .receive_frame(frame(), "peer-b", &mut HashMap::new())
             .await;
         f.service.compare().unwrap();
         assert_eq!(f.service.docs.version_vector("1").unwrap(), initial);
         assert!(f.service.quests.find_stored(&quest.id).unwrap().is_none());
         let other_space = f.service.docs.version_vector("2").unwrap();
         f.service
-            .receive_frame(frame(), &mut link, "peer-a", &mut HashMap::new())
+            .receive_frame(frame(), "peer-a", &mut HashMap::new())
             .await;
         assert_eq!(f.service.sessions.lock().unwrap().incoming_updates.len(), 1);
         f.service.compare().unwrap();
