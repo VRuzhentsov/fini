@@ -127,6 +127,10 @@ stored quests, soft-deleted quests, moved-away deletion records and occurrence
 marks. Export fails if a document has unreadable records or pending dependency
 updates that its snapshot would omit.
 
+The manifest and archived space rows use metadata from the captured document
+snapshot. A concurrent rename cannot make these copies disagree. Space order
+comes from the device read; it is not part of the shared document.
+
 The backup carries selected space membership and order, reminders, Focus history
 and snoozes. Local rows must refer to quests and reminders in the archive.
 Operating-system notification ids are not portable. Settings, device identity,

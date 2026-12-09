@@ -49,6 +49,9 @@ between subscription and initialization. It reads stored state after events
 and keeps newer reads safe from older answers. Recently deleted reads deleted
 quests only while that view is open.
 
+The quest store reads the full selected list if the event bridge reports lost
+bus events. Remaining quest IDs cannot identify the missed changes.
+
 A move replaces the displayed identity without losing its position. Rank
 changes keep other occurrence fields unchanged. An editor owns unsaved text;
 events can update stored fields but cannot replace a local edit.
@@ -238,6 +241,10 @@ a new incoming session replaces the old one as a peer restart.
 for mapped spaces. It keeps at most one session per paired device and channel
 kind. A session stays on its channel until it ends; it does not move channels.
 Its task owns the link and serializes frames so writers cannot mix fragments.
+
+The session receives frames while an outgoing write waits for the peer to read.
+A close signal does not wait behind queued frames or blocked writes. Canceling
+a partial write ends that writer; it cannot start another frame.
 
 Traffic uses the first green channel, with the primary first. Changes remain
 in durable space documents when no channel is green. There is no per-peer
