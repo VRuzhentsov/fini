@@ -1110,7 +1110,7 @@ mod tests {
             }),
         );
         let path = folder.0.join("backup.zip");
-        let exported = export_backup(&racing, &path, &[original.id.clone()]).unwrap();
+        let exported = export_backup(&racing, &path, std::slice::from_ref(&original.id)).unwrap();
         assert_eq!(exported.manifest.spaces[0].name, captured.name);
 
         // A later rename must not change any metadata in the archive.
