@@ -258,12 +258,12 @@ jobs:
           fi
 
           nm -C "$desktop_binary" > "$symbols_file"
-          if ! grep -Eq '(^|[[:space:]])fini_lib::run$' "$symbols_file"; then
-            echo "Linux desktop binary is missing the GUI entrypoint fini_lib::run" >&2
+          if ! grep -Eq '(^|[[:space:]])fini_lib::start$' "$symbols_file"; then
+            echo "Linux desktop binary is missing the GUI entrypoint fini_lib::start" >&2
             exit 1
           fi
 
-          if grep -Fq 'fini_lib::run_cli' "$symbols_file" || grep -Fq 'fini_lib::services::cli::run' "$symbols_file"; then
+          if grep -Fq 'fini_lib::start_cli' "$symbols_file" || grep -Fq 'fini_lib::services::cli::start' "$symbols_file"; then
             echo "Linux desktop binary contains CLI symbols and may launch the CLI instead of the GUI" >&2
             exit 1
           fi
