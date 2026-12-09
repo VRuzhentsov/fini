@@ -24,6 +24,124 @@ describe("ChecklistEditor task lines (ADR-0014 D8)", () => {
     expect(wrapper.emitted("toggle-item")).toBeUndefined();
   });
 
+  it.each([ChecklistMode.Active, ChecklistMode.Compact])("keeps later ticks when an earlier saved list arrives in %s mode", async (mode) => {
+    const source = ["A", "B", "C"].map((text) => ({ text, checked: false }));
+    const wrapper = mount(ChecklistEditor, { props: { items: source, mode } });
+    const inputs = () => wrapper.findAll<HTMLInputElement>('input[type="checkbox"]');
+    await inputs()[0].setValue(true);
+    const first = wrapper.emitted("update:items")![0][0] as ChecklistItem[];
+    await inputs()[1].setValue(true);
+    const second = wrapper.emitted("update:items")![1][0] as ChecklistItem[];
+
+    await wrapper.setProps({ items: first });
+    expect(inputs().map((input) => input.element.checked)).toEqual([true, true, false]);
+    await inputs()[2].setValue(true);
+    const third = wrapper.emitted("update:items")![2][0] as ChecklistItem[];
+    expect(third).toEqual(source.map((item) => ({ ...item, checked: true })));
+    await wrapper.setProps({ items: second });
+    expect(inputs().map((input) => input.element.checked)).toEqual([true, true, true]);
+    await wrapper.setProps({ items: third });
+    await wrapper.setProps({ items: source });
+    expect(inputs().map((input) => input.element.checked)).toEqual([false, false, false]);
+    expect(wrapper.emitted("change")).toHaveLength(3);
+  });
+
+  it("keeps a rapid check, uncheck, and check until each saved list arrives", async () => {
+    const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Active } });
+    const input = wrapper.find<HTMLInputElement>('input[type="checkbox"]');
+    await input.setValue(true);
+    await input.setValue(false);
+    await input.setValue(true);
+    const changes = wrapper.emitted("update:items")!.map(([list]) => list as ChecklistItem[]);
+    for (const list of changes) {
+      await wrapper.setProps({ items: list.map((item) => ({ ...item })) });
+      expect(input.element.checked).toBe(true);
+    }
+    await wrapper.setProps({ items: items() });
+    expect(input.element.checked).toBe(false);
+    expect(wrapper.emitted("change")).toHaveLength(3);
+  });
+
+  it("keeps a pending uncheck when the parent repeats the initial saved list", async () => {
+    const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Active } });
+    const input = wrapper.find<HTMLInputElement>('input[type="checkbox"]');
+    await input.setValue(true);
+    const first = wrapper.emitted("update:items")![0][0] as ChecklistItem[];
+    await input.setValue(false);
+    await wrapper.setProps({ items: items() });
+    await wrapper.setProps({ items: first });
+    expect(input.element.checked).toBe(false);
+    const last = wrapper.emitted("update:items")![1][0] as ChecklistItem[];
+    await wrapper.setProps({ items: last });
+    await wrapper.setProps({ items: first });
+    expect(input.element.checked).toBe(true);
+  });
+
+  it("accepts a saved list that includes several local changes at once", async () => {
+    const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Active } });
+    const inputs = wrapper.findAll<HTMLInputElement>('input[type="checkbox"]');
+    await inputs[0].setValue(true);
+    await inputs[1].setValue(false);
+    const saved = wrapper.emitted("update:items")![1][0] as ChecklistItem[];
+    await wrapper.setProps({ items: saved });
+    await wrapper.setProps({ items: items() });
+    expect(inputs.map((input) => input.element.checked)).toEqual([false, true]);
+  });
+
+  it("keeps local edits when the parent repeats the unchanged saved list", async () => {
+    const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Active } });
+    const input = wrapper.find<HTMLInputElement>('input[type="checkbox"]');
+    await input.setValue(true);
+    await wrapper.setProps({ items: items() });
+    expect(input.element.checked).toBe(true);
+    const saved = wrapper.emitted("update:items")![0][0] as ChecklistItem[];
+    await wrapper.setProps({ items: saved });
+    await wrapper.setProps({ items: items() });
+    expect(input.element.checked).toBe(false);
+  });
+
+  it("accepts a different list from outside the editor and clears pending edits", async () => {
+    const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Active } });
+    await wrapper.find('input[type="checkbox"]').setValue(true);
+    const first = wrapper.emitted("update:items")![0][0] as ChecklistItem[];
+    await wrapper.findAll('input[type="checkbox"]')[1].setValue(false);
+    await wrapper.setProps({ items: [{ text: "changed outside", checked: false }] });
+    expect(wrapper.find<HTMLInputElement>('input[aria-label="Checklist item text"]').element.value).toBe("changed outside");
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(1);
+    await wrapper.setProps({ items: first });
+    expect(wrapper.findAll<HTMLInputElement>('input[type="checkbox"]').map((input) => input.element.checked))
+      .toEqual([true, true]);
+    expect(wrapper.emitted("change")).toHaveLength(2);
+  });
+
+  it("keeps text, add, and remove edits when earlier saved lists arrive", async () => {
+    const source = [{ text: "same", checked: false }, { text: "same", checked: true }];
+    const wrapper = mount(ChecklistEditor, { props: { items: source, mode: ChecklistMode.Active } });
+    await wrapper.find('input[aria-label="Checklist item text"]').setValue("changed");
+    const first = wrapper.emitted("update:items")![0][0] as ChecklistItem[];
+    await wrapper.findAll('button[aria-label="Remove item"]')[1].trigger("click");
+    const second = wrapper.emitted("update:items")![1][0] as ChecklistItem[];
+    const add = wrapper.find('input[placeholder="Add item"]');
+    await add.setValue("added");
+    await add.trigger("keydown", { key: "Enter" });
+    const third = wrapper.emitted("update:items")![2][0] as ChecklistItem[];
+    for (const list of [first, second]) {
+      await wrapper.setProps({ items: list });
+      expect(wrapper.findAll<HTMLInputElement>('input[aria-label="Checklist item text"]').map((input) => input.element.value))
+        .toEqual(["changed", "added"]);
+    }
+    await wrapper.findAll('input[type="checkbox"]')[1].setValue(true);
+    const last = [{ text: "changed", checked: false }, { text: "added", checked: true }];
+    expect(wrapper.emitted("update:items")![3]).toEqual([last]);
+    await wrapper.setProps({ items: third });
+    expect(wrapper.findAll<HTMLInputElement>('input[type="checkbox"]').map((input) => input.element.checked))
+      .toEqual([false, true]);
+    await wrapper.setProps({ items: last });
+    await wrapper.setProps({ items: [] });
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(source).toEqual([{ text: "same", checked: false }, { text: "same", checked: true }]);
+  });
+
   it("adds a plain task line on Enter and retains the preceding order", async () => {
     const wrapper = mount(ChecklistEditor, { props: { items: items(), mode: ChecklistMode.Draft } });
     const input = wrapper.find('input[placeholder="Add item"]');

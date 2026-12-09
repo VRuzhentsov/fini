@@ -14,7 +14,22 @@ const emit = defineEmits<{
 }>();
 const newText = ref("");
 const draftItems = ref<ChecklistItem[]>([]);
-watch(() => props.items, (items) => {
+const pendingItems: ChecklistItem[][] = [];
+function sameItems(left: ChecklistItem[], right: ChecklistItem[]) {
+  return left.length === right.length &&
+    left.every((item, index) => item.text === right[index].text && item.checked === right[index].checked);
+}
+watch(() => props.items, (items, previous) => {
+  if (previous && sameItems(previous, items)) return;
+  const savedIndex = pendingItems.findIndex((pending) => sameItems(pending, items));
+  if (savedIndex >= 0) {
+    // A saved list can arrive before the next local edit is saved.
+    pendingItems.splice(0, savedIndex + 1);
+    if (pendingItems.length > 0) return;
+  } else {
+    // A different list is a change from outside this editor.
+    pendingItems.length = 0;
+  }
   draftItems.value = items.map((item) => ({ ...item }));
 }, { immediate: true });
 const renderFlags = computed(() => ({
@@ -23,6 +38,7 @@ const renderFlags = computed(() => ({
 }));
 function updateItems(items: ChecklistItem[], checked = false) {
   draftItems.value = items;
+  pendingItems.push(items.map((item) => ({ ...item })));
   emit("update:items", items);
   emit("change", items, checked);
 }
