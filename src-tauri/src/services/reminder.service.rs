@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
 #[cfg(any(feature = "ui-plane", test))]
-use std::collections::HashSet;
+use crate::models::{NotificationSnooze, QuestOccurrence};
+#[cfg(any(feature = "ui-plane", test))]
+use std::collections::{HashMap, HashSet};
+#[cfg(any(feature = "ui-plane", test))]
+use std::sync::Mutex;
 #[cfg(all(any(feature = "ui-plane", test), not(mobile)))]
 use tauri::Manager;
 #[cfg(any(feature = "ui-plane", test))]
@@ -20,6 +24,42 @@ pub struct ReminderService {
     docs: Arc<dyn SpaceDocDataSource>,
     #[cfg(any(feature = "ui-plane", test))]
     pool: DbPool,
+    #[cfg(any(feature = "ui-plane", test))]
+    imported_notifications: Mutex<HashMap<String, ImportedNotifications>>,
+}
+
+/// Accepted device rows and the document state that gave them their target.
+#[cfg(any(feature = "ui-plane", test))]
+struct ImportedNotifications {
+    order: u64,
+    quest: Quest,
+    occurrences: Vec<QuestOccurrence>,
+    reminders: Vec<Reminder>,
+    snoozes: Vec<NotificationSnooze>,
+}
+
+#[cfg(any(feature = "ui-plane", test))]
+impl ImportedNotifications {
+    fn is_current(
+        &self,
+        quest: &Quest,
+        occurrences: &[QuestOccurrence],
+        reminders: &[Reminder],
+    ) -> bool {
+        self.quest == *quest
+            && self.occurrences.as_slice() == occurrences
+            && self.reminders.len() == reminders.len()
+            && self.reminders.iter().all(|saved| {
+                reminders.iter().any(|row| {
+                    saved.id == row.id
+                        && saved.quest_id == row.quest_id
+                        && saved.kind == row.kind
+                        && saved.mm_offset == row.mm_offset
+                        && saved.due_at_utc == row.due_at_utc
+                        && saved.created_at == row.created_at
+                })
+            })
+    }
 }
 
 impl ReminderService {
@@ -37,7 +77,117 @@ impl ReminderService {
             docs,
             #[cfg(any(feature = "ui-plane", test))]
             pool,
+            #[cfg(any(feature = "ui-plane", test))]
+            imported_notifications: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Exclude notification updates until the accepted import rows have an owner.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn import_notifications<T>(
+        &self,
+        bus: &crate::services::event_bus_service::EventBus,
+        write: impl FnOnce() -> Result<(T, Vec<String>, Vec<NotificationSnooze>), String>,
+    ) -> Result<T, String> {
+        let mut imports = self
+            .imported_notifications
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let (result, quest_ids, snoozes) = write()?;
+        let order = bus.create_notification_order();
+        for id in &quest_ids {
+            imports.remove(id);
+            let Some(quest) = self.quests.find_active(id)? else {
+                continue;
+            };
+            let reminders = self.reminders.stored_reminders(id)?;
+            let now = chrono::Utc::now();
+            let accepted = snoozes
+                .iter()
+                .filter(|row| {
+                    row.fire_at_utc
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .is_ok_and(|at| at > now)
+                        && reminders
+                            .iter()
+                            .any(|reminder| reminder.id == row.reminder_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if accepted.is_empty() {
+                continue;
+            }
+            imports.insert(
+                id.clone(),
+                ImportedNotifications {
+                    order,
+                    quest,
+                    occurrences: self.quests.occurrences(id)?,
+                    reminders,
+                    snoozes: accepted,
+                },
+            );
+        }
+        // The caller still holds SpaceSync's comparison lock. Publish before
+        // normal edits can follow, and before the scheduling lock is released.
+        if !quest_ids.is_empty() {
+            bus.publish(crate::models::Event::RemindersImported { quest_ids });
+        }
+        Ok(result)
+    }
+
+    /// A later edit cancels the imported snoozes. Older queued events keep the
+    /// accepted rows without writing them again.
+    #[cfg(any(feature = "ui-plane", test))]
+    fn imported_snoozes(
+        &self,
+        quest_id: &str,
+        imports: &mut HashMap<String, ImportedNotifications>,
+        notification_order: Option<u64>,
+    ) -> Result<Vec<NotificationSnooze>, String> {
+        use crate::schema::notification_snoozes;
+        use diesel::prelude::*;
+
+        let Some(imported) = imports.get(quest_id) else {
+            return Ok(Vec::new());
+        };
+        if notification_order.is_some_and(|order| order > imported.order) {
+            imports.remove(quest_id);
+            return Ok(Vec::new());
+        }
+        let quest = self.docs.get_quest(quest_id)?;
+        let is_current = match quest {
+            Some(quest) => imported.is_current(
+                &quest,
+                &self.quests.occurrences(quest_id)?,
+                &self.reminders.stored_reminders(quest_id)?,
+            ),
+            None => false,
+        };
+        if !is_current {
+            imports.remove(quest_id);
+            return Ok(Vec::new());
+        }
+        let rows = notification_snoozes::table
+            .select(NotificationSnooze::as_select())
+            .load::<NotificationSnooze>(&mut *self.pool.connection())
+            .map_err(|error| error.to_string())?;
+        let accepted = imported
+            .snoozes
+            .iter()
+            .filter(|saved| {
+                rows.iter().any(|row| {
+                    row.reminder_id == saved.reminder_id
+                        && row.fire_at_utc == saved.fire_at_utc
+                        && row.created_at == saved.created_at
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if accepted.is_empty() {
+            imports.remove(quest_id);
+        }
+        Ok(accepted)
     }
 
     /// The CLI changes rows only. A deleted stored key keeps its rows.
@@ -181,6 +331,14 @@ impl ReminderService {
         id: &str,
     ) -> Result<Option<(Reminder, Quest, crate::models::Space)>, String> {
         self.import_notification_data(app)?;
+        self.notification_data(id)
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn notification_data(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Reminder, Quest, crate::models::Space)>, String> {
         let reminder = self.reminders.get(id)?;
         let Some(stored) = self.docs.get_quest(&reminder.quest_id)? else {
             self.delete_quest_reminders(&reminder.quest_id)?;
@@ -280,6 +438,22 @@ impl ReminderService {
         quest_id: &str,
         captured: &[Reminder],
     ) -> Result<(), String> {
+        let mut imports = self
+            .imported_notifications
+            .lock()
+            .map_err(|error| error.to_string())?;
+        imports.remove(quest_id);
+        self.cancel_notification_rows(app, quest_id, captured, &HashSet::new())
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn cancel_notification_rows(
+        &self,
+        app: &AppHandle,
+        quest_id: &str,
+        captured: &[Reminder],
+        kept_ids: &HashSet<&str>,
+    ) -> Result<(), String> {
         // Timer ids survive a CLI removal of the corresponding reminder row.
         let mut ids: HashSet<String> = notification::cancel_quest_timers(app, quest_id)
             .into_iter()
@@ -292,9 +466,34 @@ impl ReminderService {
         }
         let mut conn = self.pool.connection();
         for id in ids {
-            notification::cancel_snooze(&mut conn, app, &id);
+            if !kept_ids.contains(id.as_str()) {
+                notification::cancel_snooze(&mut conn, app, &id);
+            }
         }
         rows.map(|_| ())
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn cancel_event_notifications(
+        &self,
+        app: &AppHandle,
+        quest_id: &str,
+        captured: &[Reminder],
+        notification_order: Option<u64>,
+    ) -> Result<(), String> {
+        let mut imports = self
+            .imported_notifications
+            .lock()
+            .map_err(|error| error.to_string())?;
+        // A queued deletion can precede a backup that restored the same id.
+        if !self
+            .imported_snoozes(quest_id, &mut imports, notification_order)?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        imports.remove(quest_id);
+        self.cancel_notification_rows(app, quest_id, captured, &HashSet::new())
     }
 
     #[cfg(any(feature = "ui-plane", test))]
@@ -312,15 +511,50 @@ impl ReminderService {
         self.delete_quest_reminders(quest_id)
     }
 
-    /// Schedule every current row, after cancelling all old timers and snoozes.
+    /// Schedule current rows. Keep accepted import snoozes while their target is unchanged.
     #[cfg(any(feature = "ui-plane", test))]
     pub fn schedule_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
-        self.cancel_quest_notifications(app, quest_id)?;
+        self.schedule_notification_rows(app, quest_id, None)
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    fn schedule_notification_rows(
+        &self,
+        app: &AppHandle,
+        quest_id: &str,
+        notification_order: Option<u64>,
+    ) -> Result<(), String> {
+        let mut imports = self
+            .imported_notifications
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let mut snoozes = Vec::new();
+        for row in self.imported_snoozes(quest_id, &mut imports, notification_order)? {
+            if let Some((reminder, quest, _)) = self.notification_data(&row.reminder_id)? {
+                snoozes.push((row, reminder, quest));
+            }
+        }
+        let kept_ids = snoozes
+            .iter()
+            .map(|(row, _, _)| row.reminder_id.as_str())
+            .collect();
+        self.cancel_notification_rows(app, quest_id, &[], &kept_ids)?;
+        for (row, reminder, quest) in &snoozes {
+            self.reminders
+                .set_scheduled_notification_id(&reminder.id, None)?;
+            notification::schedule_snooze(
+                app,
+                reminder.clone(),
+                quest.clone(),
+                row.fire_at_utc.clone(),
+            );
+        }
         let Some(quest) = self.reminder_target(quest_id)? else {
-            if self
-                .docs
-                .get_quest(quest_id)?
-                .is_none_or(|quest| quest.deleted_at.is_some())
+            if !snoozes.is_empty()
+                || self
+                    .docs
+                    .get_quest(quest_id)?
+                    .is_none_or(|quest| quest.deleted_at.is_some())
             {
                 return Ok(());
             }
@@ -329,6 +563,9 @@ impl ReminderService {
         let (_, space) = self.quests.get_quest_space(quest_id)?;
         self.update_due_reminder(quest_id)?;
         for reminder in self.reminders.list(quest_id)? {
+            if kept_ids.contains(reminder.id.as_str()) {
+                continue;
+            }
             self.cancel_scheduled(app, &reminder);
             let id = reminder
                 .moment(&quest)
@@ -487,6 +724,7 @@ impl ReminderService {
         let existing = self.get(id)?;
         self.cancel_scheduled(app, &existing);
         self.update(id, input)?;
+        self.cancel_quest_notifications(app, &existing.quest_id)?;
         self.schedule_reminders(app, &existing.quest_id)?;
         self.shown_reminder(self.reminders.get(id)?)
     }
@@ -511,20 +749,45 @@ impl ReminderService {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             let result = match events.recv().await {
+                Ok(Event::RemindersImported { quest_ids }) => {
+                    tokio::task::block_in_place(|| {
+                        for id in quest_ids {
+                            if let Err(error) = self.schedule_reminders(&app, &id) {
+                                log::warn!("[reminder] could not schedule imported reminders {id}: {error}");
+                            }
+                        }
+                        Ok(())
+                    })
+                }
                 Ok(
-                    Event::QuestCreated { quest_id }
-                    | Event::QuestUpdated { quest_id }
-                    | Event::QuestRestored { quest_id },
-                ) => tokio::task::block_in_place(|| self.schedule_reminders(&app, &quest_id)),
+                    Event::QuestCreated {
+                        quest_id,
+                        notification_order,
+                    }
+                    | Event::QuestUpdated {
+                        quest_id,
+                        notification_order,
+                    }
+                    | Event::QuestRestored {
+                        quest_id,
+                        notification_order,
+                    },
+                ) => tokio::task::block_in_place(|| {
+                    self.schedule_notification_rows(&app, &quest_id, notification_order)
+                }),
                 Ok(Event::QuestDeleted {
                     quest_id,
                     reminders,
+                    notification_order,
                 }) => tokio::task::block_in_place(|| {
-                    self.cancel_notifications(&app, &quest_id, &reminders)
+                    self.cancel_event_notifications(&app, &quest_id, &reminders, notification_order)
                 }),
-                Ok(Event::QuestPurged { quest_id }) => {
-                    tokio::task::block_in_place(|| self.cancel_quest_notifications(&app, &quest_id))
-                }
+                Ok(Event::QuestPurged {
+                    quest_id,
+                    notification_order,
+                }) => tokio::task::block_in_place(|| {
+                    self.cancel_event_notifications(&app, &quest_id, &[], notification_order)
+                }),
                 Ok(_) => continue,
                 Err(RecvError::Lagged(missed)) => {
                     log::warn!("[reminder] missed {missed} events");
@@ -587,4 +850,307 @@ pub fn reminder_delete(
     id: String,
 ) -> Result<(), String> {
     state.delete_reminder(&app, &id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CreateQuestInput, Event, Space};
+    use crate::repositories::{
+        DbDataSource, DieselDbDataSource, LocalWrite, LoroSpaceDocDataSource, SpaceRepository,
+    };
+    use crate::services::{
+        backup, event_bus_service::EventBus, space_sync_service::state::SpaceState,
+    };
+    use std::path::PathBuf;
+
+    struct Fixture {
+        folder: PathBuf,
+        docs: Arc<dyn SpaceDocDataSource>,
+        db: Arc<dyn DbDataSource>,
+        quests: Arc<QuestRepository>,
+        reminders: Arc<ReminderRepository>,
+        spaces: SpaceRepository,
+        service: ReminderService,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let folder =
+                std::env::temp_dir().join(format!("fini-import-snooze-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let pool = DbPool::open_for_test(&folder.join("fini.db"));
+            let db: Arc<dyn DbDataSource> = Arc::new(DieselDbDataSource::new(pool.clone()));
+            let docs: Arc<dyn SpaceDocDataSource> =
+                Arc::new(LoroSpaceDocDataSource::new(&folder).unwrap());
+            let spaces = SpaceRepository::new(docs.clone(), db.clone());
+            if docs
+                .list_spaces()
+                .unwrap()
+                .iter()
+                .all(|space| space.id != "1")
+            {
+                spaces
+                    .create_space(&Space {
+                        id: "1".to_string(),
+                        name: "Personal".to_string(),
+                        item_order: 0,
+                        created_at: "2020-01-01T00:00:00Z".to_string(),
+                    })
+                    .unwrap();
+            }
+            let quests = Arc::new(QuestRepository::new(docs.clone(), db.clone()));
+            let reminders = Arc::new(ReminderRepository::new(db.clone(), docs.clone()));
+            let service =
+                ReminderService::new(reminders.clone(), quests.clone(), docs.clone(), pool);
+            Self {
+                folder,
+                docs,
+                db,
+                quests,
+                reminders,
+                spaces,
+                service,
+            }
+        }
+
+        fn create(&self) -> Quest {
+            self.quests
+                .create(
+                    serde_json::from_str::<CreateQuestInput>(
+                        r#"{"title":"Past due","due":"2020-01-01","due_time":"00:00"}"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        }
+
+        fn snooze(&self, quest: &Quest, fire_at: &str) -> NotificationSnooze {
+            let reminder = self.reminders.update_due_reminder(&quest.id).unwrap();
+            let row = NotificationSnooze {
+                reminder_id: reminder.id,
+                fire_at_utc: fire_at.to_string(),
+                created_at: "2020-01-02T00:00:00Z".to_string(),
+            };
+            self.db
+                .write_transaction(|db| db.write(LocalWrite::Snooze(row.clone())))
+                .unwrap();
+            row
+        }
+
+        fn export(&self) -> PathBuf {
+            let path = self.folder.join("backup.zip");
+            backup::export_backup(&self.spaces, &path, &["1".to_string()]).unwrap();
+            path
+        }
+
+        fn accepted(&self, quest_id: &str, order: Option<u64>) -> Vec<NotificationSnooze> {
+            let mut imports = self.service.imported_notifications.lock().unwrap();
+            self.service
+                .imported_snoozes(quest_id, &mut imports, order)
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn backup_snooze_survives_earlier_queued_events_and_keeps_its_fire_time() {
+        let source = Fixture::new();
+        let quest = source.create();
+        let fire_at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let saved = source.snooze(&quest, &fire_at);
+        let path = source.export();
+        let target = Fixture::new();
+        assert!(target.docs.get_quest(&quest.id).unwrap().is_none());
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        let empty = SpaceState::default();
+        let mut old = empty.clone();
+        old.quests
+            .insert(quest.id.clone(), (quest.clone(), Vec::new()));
+        empty.publish(&old, &bus, false);
+        let mut updated = old.clone();
+        updated.quests.get_mut(&quest.id).unwrap().0.title = "Earlier edit".to_string();
+        old.publish(&updated, &bus, false);
+
+        target
+            .service
+            .import_notifications(&bus, || {
+                // Notification updates cannot run between the write and registration.
+                assert!(target.service.imported_notifications.try_lock().is_err());
+                backup::import_backup_data(&target.spaces, &target.quests, &path, &[], &[])
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let order = match events.try_recv().unwrap() {
+                Event::QuestCreated {
+                    notification_order, ..
+                }
+                | Event::QuestUpdated {
+                    notification_order, ..
+                } => notification_order,
+                event => panic!("expected a quest event, got {event:?}"),
+            };
+            let accepted = target.accepted(&quest.id, order);
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(accepted[0].fire_at_utc, saved.fire_at_utc);
+            assert_eq!(accepted[0].created_at, saved.created_at);
+        }
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::RemindersImported { quest_ids } if quest_ids == vec![quest.id.clone()])
+        );
+        let imported = SpaceState::get(target.docs.as_ref(), &target.reminders).unwrap();
+        updated.publish_import(&imported, &bus, false);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::QuestUpdated {
+                notification_order: None,
+                ..
+            }
+        ));
+        let accepted = target.accepted(&quest.id, None);
+        assert_eq!(accepted[0].fire_at_utc, fire_at);
+        let (reminder, target_quest, _) = target
+            .service
+            .notification_data(&saved.reminder_id)
+            .unwrap()
+            .unwrap();
+        assert!(reminder.moment(&target_quest).unwrap() < chrono::Utc::now());
+        assert_eq!(target_quest.id, quest.id);
+        assert_eq!(
+            target.db.read(|db| db.list_snoozes()).unwrap()[0].fire_at_utc,
+            fire_at
+        );
+
+        // A later normal event cancels import protection even if edits returned
+        // the document to exactly the imported values before the queue was read.
+        let later = bus.create_notification_order();
+        assert!(target.accepted(&quest.id, Some(later)).is_empty());
+        assert!(target.accepted(&quest.id, None).is_empty());
+    }
+
+    #[test]
+    fn backup_snooze_publishes_an_import_event_when_the_documents_stay_the_same() {
+        let source = Fixture::new();
+        let quest = source.create();
+        source.reminders.update_due_reminder(&quest.id).unwrap();
+        let path = source.export();
+        let target = Fixture::new();
+        backup::import_backup(&target.spaces, &target.quests, &path, &[], &[]).unwrap();
+        let before = SpaceState::get(target.docs.as_ref(), &target.reminders).unwrap();
+        let fire_at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        source.snooze(&quest, &fire_at);
+        source.export();
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        target
+            .service
+            .import_notifications(&bus, || {
+                backup::import_backup_data(&target.spaces, &target.quests, &path, &[], &[])
+            })
+            .unwrap();
+        let after = SpaceState::get(target.docs.as_ref(), &target.reminders).unwrap();
+        assert_eq!(before.quests, after.quests);
+        assert!(before.publish_import(&after, &bus, false).is_empty());
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::RemindersImported { quest_ids } if quest_ids == vec![quest.id.clone()])
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(target.accepted(&quest.id, None)[0].fire_at_utc, fire_at);
+    }
+
+    #[test]
+    fn backup_snooze_keeps_local_choices_and_rejects_invalid_fire_times() {
+        for fire_at in ["invalid", "2020-01-02T00:00:00Z"] {
+            let source = Fixture::new();
+            let quest = source.create();
+            source.snooze(&quest, fire_at);
+            let path = source.export();
+            let target = Fixture::new();
+            let bus = EventBus::default();
+            target
+                .service
+                .import_notifications(&bus, || {
+                    backup::import_backup_data(&target.spaces, &target.quests, &path, &[], &[])
+                })
+                .unwrap();
+            assert!(target.accepted(&quest.id, None).is_empty());
+        }
+
+        let source = Fixture::new();
+        let quest = source.create();
+        let fire_at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        source.snooze(&quest, &fire_at);
+        let path = source.export();
+        let target = Fixture::new();
+        let mut local = quest.clone();
+        local.title = "Keep local".to_string();
+        target.quests.import_quest(&local).unwrap();
+        let bus = EventBus::default();
+        target
+            .service
+            .import_notifications(&bus, || {
+                backup::import_backup_data(
+                    &target.spaces,
+                    &target.quests,
+                    &path,
+                    &[],
+                    &[backup::BackupConflictResolutionInput {
+                        entity_type: "quest".to_string(),
+                        id: quest.id.clone(),
+                        resolution: "local".to_string(),
+                    }],
+                )
+            })
+            .unwrap();
+        assert!(target.accepted(&quest.id, None).is_empty());
+        assert!(target.db.read(|db| db.list_snoozes()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_snooze_never_recreates_a_cancelled_row() {
+        let source = Fixture::new();
+        let quest = source.create();
+        let fire_at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let saved = source.snooze(&quest, &fire_at);
+        let path = source.export();
+        let target = Fixture::new();
+        let bus = EventBus::default();
+        target
+            .service
+            .import_notifications(&bus, || {
+                backup::import_backup_data(&target.spaces, &target.quests, &path, &[], &[])
+            })
+            .unwrap();
+        assert_eq!(target.accepted(&quest.id, None).len(), 1);
+        target
+            .db
+            .write_transaction(|db| db.write(LocalWrite::DeleteSnooze(saved.reminder_id)))
+            .unwrap();
+        assert!(target.accepted(&quest.id, None).is_empty());
+        assert!(target.db.read(|db| db.list_snoozes()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_backup_import_publishes_no_notification_event() {
+        let target = Fixture::new();
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        let result = target
+            .service
+            .import_notifications::<()>(&bus, || Err("import failed".to_string()));
+        assert_eq!(result.unwrap_err(), "import failed");
+        assert!(events.try_recv().is_err());
+        assert!(target
+            .service
+            .imported_notifications
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
 }

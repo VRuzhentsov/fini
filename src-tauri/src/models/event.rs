@@ -1,5 +1,7 @@
 //! Durable domain facts carried to backend subscribers and the UI.
 //! A quest event identifies the quest. Each subscriber reads the data it needs.
+//! Backend notification order separates normal edits from backup events (`None`).
+//! The order is not sent to the UI.
 
 use serde::Serialize;
 
@@ -50,26 +52,66 @@ pub enum Event {
         peer_device_id: String,
         kind: ChannelKind,
     },
+    /// Device reminders were imported, also when the quest data stayed the same.
+    #[serde(rename_all = "camelCase")]
+    RemindersImported { quest_ids: Vec<String> },
     /// A quest was created on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
-    QuestCreated { quest_id: String },
+    QuestCreated {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
     /// A quest or its days changed on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
-    QuestUpdated { quest_id: String },
+    QuestUpdated {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
     /// A quest was deleted on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
     QuestDeleted {
         quest_id: String,
         #[serde(skip)]
         reminders: Vec<Reminder>,
+        #[serde(skip)]
+        notification_order: Option<u64>,
     },
     /// A quest was restored on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
-    QuestRestored { quest_id: String },
+    QuestRestored {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
     /// No stored copy of a purged quest remains on this device.
     #[serde(rename_all = "camelCase")]
-    QuestPurged { quest_id: String },
+    QuestPurged {
+        quest_id: String,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
     /// The durable metadata of one space changed.
     #[serde(rename_all = "camelCase")]
     SpaceUpdated { space_id: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_event_keeps_its_ui_fields() {
+        for notification_order in [Some(1), None] {
+            let event = Event::QuestUpdated {
+                quest_id: "quest".to_string(),
+                notification_order,
+            };
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({"type": "quest-updated", "questId": "quest"}),
+            );
+        }
+    }
 }

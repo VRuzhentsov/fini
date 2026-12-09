@@ -1297,7 +1297,21 @@ impl SpaceSyncService {
         after: &state::SpaceState,
         space_deleted: bool,
     ) -> BTreeSet<String> {
-        let changed = before.publish(after, &self.bus, space_deleted);
+        self.publish_notification_changes(before, after, space_deleted, false)
+    }
+
+    fn publish_notification_changes(
+        &self,
+        before: &state::SpaceState,
+        after: &state::SpaceState,
+        space_deleted: bool,
+        imported: bool,
+    ) -> BTreeSet<String> {
+        let changed = if imported {
+            before.publish_import(after, &self.bus, space_deleted)
+        } else {
+            before.publish(after, &self.bus, space_deleted)
+        };
         if let Ok(mut baseline) = self.cli_before.lock() {
             if let Some(baseline) = baseline.as_mut() {
                 for id in &changed {
@@ -1344,6 +1358,24 @@ impl SpaceSyncService {
         space_deleted: bool,
         write: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        self.update_local_notifications(space_deleted, false, write)
+    }
+
+    /// Keep backup events separate from normal notification cancellation.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn import_local<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.update_local_notifications(false, true, write)
+    }
+
+    fn update_local_notifications<T>(
+        &self,
+        space_deleted: bool,
+        imported: bool,
+        write: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let _comparison = self
             .comparison_lock
             .lock()
@@ -1353,7 +1385,12 @@ impl SpaceSyncService {
         let result = write();
         let references_moved = self.quests.move_stored_quest_references()?;
         let after = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
-        self.publish_changes(&before, &after, space_deleted);
+        self.publish_notification_changes(
+            &before,
+            &after,
+            space_deleted,
+            imported && result.is_ok(),
+        );
         for (id, value) in &after.spaces {
             if before
                 .spaces

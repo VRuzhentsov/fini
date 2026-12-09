@@ -64,6 +64,30 @@ impl SpaceState {
     }
 
     pub fn publish(&self, after: &Self, bus: &EventBus, space_deleted: bool) -> BTreeSet<String> {
+        self.publish_notifications(
+            after,
+            bus,
+            space_deleted,
+            Some(bus.create_notification_order()),
+        )
+    }
+
+    pub fn publish_import(
+        &self,
+        after: &Self,
+        bus: &EventBus,
+        space_deleted: bool,
+    ) -> BTreeSet<String> {
+        self.publish_notifications(after, bus, space_deleted, None)
+    }
+
+    fn publish_notifications(
+        &self,
+        after: &Self,
+        bus: &EventBus,
+        space_deleted: bool,
+        notification_order: Option<u64>,
+    ) -> BTreeSet<String> {
         let ids: BTreeSet<_> = self
             .quests
             .keys()
@@ -89,23 +113,28 @@ impl SpaceState {
             let event = match (before, next) {
                 (_, Some((quest, _))) if quest.moved_to.is_some() => Event::QuestDeleted {
                     quest_id: quest_id.clone(),
+                    notification_order,
                     reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
                 },
                 (None, Some(_)) => Event::QuestCreated {
                     quest_id: quest_id.clone(),
+                    notification_order,
                 },
                 (Some(_), None) if space_deleted => Event::QuestDeleted {
                     quest_id: quest_id.clone(),
+                    notification_order,
                     reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
                 },
                 (Some(_), None) => Event::QuestPurged {
                     quest_id: quest_id.clone(),
+                    notification_order,
                 },
                 (Some((old, _)), Some((new, _)))
                     if old.deleted_at.is_none() && new.deleted_at.is_some() =>
                 {
                     Event::QuestDeleted {
                         quest_id: quest_id.clone(),
+                        notification_order,
                         reminders: self.reminders.get(&quest_id).cloned().unwrap_or_default(),
                     }
                 }
@@ -114,10 +143,12 @@ impl SpaceState {
                 {
                     Event::QuestRestored {
                         quest_id: quest_id.clone(),
+                        notification_order,
                     }
                 }
                 (Some(_), Some(_)) => Event::QuestUpdated {
                     quest_id: quest_id.clone(),
+                    notification_order,
                 },
                 (None, None) => continue,
             };

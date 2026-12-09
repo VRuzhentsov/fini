@@ -532,7 +532,7 @@ fn delete_snooze(app: &AppHandle, reminder_id: &str) {
     }
 }
 
-fn schedule_snooze(app: &AppHandle, reminder: Reminder, quest: Quest, fire_at: String) {
+pub(crate) fn schedule_snooze(app: &AppHandle, reminder: Reminder, quest: Quest, fire_at: String) {
     let Ok(at) = fire_at.parse::<chrono::DateTime<chrono::Utc>>() else {
         return;
     };

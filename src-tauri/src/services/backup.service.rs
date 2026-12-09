@@ -9,7 +9,9 @@ use crate::services::db::space_docs_import::{
 };
 use crate::services::db::utc_now;
 #[cfg(feature = "ui-plane")]
-use crate::services::{event_bus_service::EventBus, space_sync_service::SpaceSyncService};
+use crate::services::{
+    event_bus_service::EventBus, reminder::ReminderService, space_sync_service::SpaceSyncService,
+};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{Double, Text};
@@ -197,6 +199,7 @@ pub fn backup_import(
     quests: State<Arc<QuestRepository>>,
     space_sync: State<Arc<SpaceSyncService>>,
     bus: State<Arc<EventBus>>,
+    notifications: State<Arc<ReminderService>>,
     input: BackupImportInput,
 ) -> Result<BackupImportResult, String> {
     let (path, _folder) = open_archive_path(&app, &input.path)?;
@@ -205,8 +208,10 @@ pub fn backup_import(
         .into_iter()
         .map(|space| space.id)
         .collect::<HashSet<_>>();
-    let result = space_sync.update_local(false, || {
-        import_backup(&spaces, &quests, &path, &input.mappings, &input.resolutions)
+    let result = space_sync.import_local(|| {
+        notifications.import_notifications(&bus, || {
+            import_backup_data(&spaces, &quests, &path, &input.mappings, &input.resolutions)
+        })
     });
     let after = spaces
         .list()?
@@ -447,6 +452,16 @@ pub fn import_backup(
     mappings: &[BackupSpaceMappingInput],
     resolutions: &[BackupConflictResolutionInput],
 ) -> Result<BackupImportResult, String> {
+    import_backup_data(spaces, quests, path, mappings, resolutions).map(|(result, _, _)| result)
+}
+
+pub(crate) fn import_backup_data(
+    spaces: &SpaceRepository,
+    quests: &QuestRepository,
+    path: &Path,
+    mappings: &[BackupSpaceMappingInput],
+    resolutions: &[BackupConflictResolutionInput],
+) -> Result<(BackupImportResult, Vec<String>, Vec<NotificationSnooze>), String> {
     let archive = open_zip(path)?;
     let local_spaces = spaces.list()?;
     let map = space_map(&local_spaces, &archive.spaces, mappings)?;
@@ -538,6 +553,26 @@ pub fn import_backup(
             imported_marks += 1;
         }
     }
+    let reminder_ids = archive
+        .local_reminders
+        .iter()
+        .filter(|row| imported_ids.contains(&row.quest_id))
+        .map(|row| row.id.as_str())
+        .collect::<HashSet<_>>();
+    let snoozes = archive
+        .local_snoozes
+        .iter()
+        .filter(|row| reminder_ids.contains(row.reminder_id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut reminder_quest_ids = archive
+        .local_reminders
+        .iter()
+        .filter(|row| imported_ids.contains(&row.quest_id))
+        .map(|row| row.quest_id.clone())
+        .collect::<Vec<_>>();
+    reminder_quest_ids.sort();
+    reminder_quest_ids.dedup();
     // All current document writes are durable before this single local-data transaction.
     spaces.local_data().write_transaction(|db| {
         let current_reminders = db.list_reminders()?;
@@ -562,28 +597,24 @@ pub fn import_backup(
             }
             db.write(LocalWrite::FocusHistory(row))?;
         }
-        let reminder_ids = archive
-            .local_reminders
-            .iter()
-            .filter(|row| imported_ids.contains(&row.quest_id))
-            .map(|row| row.id.as_str())
-            .collect::<HashSet<_>>();
-        for row in &archive.local_snoozes {
-            if reminder_ids.contains(row.reminder_id.as_str()) {
-                db.write(LocalWrite::Snooze(row.clone()))?;
-            }
+        for row in &snoozes {
+            db.write(LocalWrite::Snooze(row.clone()))?;
         }
         Ok(())
     })?;
-    Ok(BackupImportResult {
-        imported: true,
-        spaces: archive.spaces.len(),
-        quests: selected
-            .iter()
-            .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
-            .count(),
-        quest_occurrences: imported_marks,
-    })
+    Ok((
+        BackupImportResult {
+            imported: true,
+            spaces: archive.spaces.len(),
+            quests: selected
+                .iter()
+                .filter(|quest| imported_ids.contains(&quest.id) && quest.moved_to.is_none())
+                .count(),
+            quest_occurrences: imported_marks,
+        },
+        reminder_quest_ids,
+        snoozes,
+    ))
 }
 
 pub fn import_cli(
