@@ -44,6 +44,9 @@ jobs:
               # pull request that changes only the gate reads as "no app
               # change" and skips every check -- including the gate it edits.
               - '.github/workflows/quality-gates.yml'
+              # Release workflow changes must run the required quality gates.
+              - '.github/workflows/release-tag.yml'
+              - '.github/workflows/release-dry-run.yml'
               - '.github/actions/**'
               - 'containers/**'
               - 'Makefile'
