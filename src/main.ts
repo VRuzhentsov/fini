@@ -25,10 +25,12 @@ const themeSourceRank: Record<ThemeSource, number> = {
 let currentThemeSource: ThemeSource = "bootstrap";
 
 // The longest time that one startup call can stop the mount. A normal answer
-// comes in less than 100 ms, also on a cold Android start. Tauri runs a command
-// without `async` on the main thread, so a long task there (for example the
-// Loro read in the setup hook) stops all these calls. Four calls come before
-// the mount, thus the mount comes after 6 s at most.
+// comes in less than 100 ms, also on a cold Android start. A long task on the
+// main thread (the event loop) stops all these calls: on Android each answer
+// goes to the webview through the event loop. The setup hook does not read the
+// Loro docs on the main thread now (see `ServiceStart` in src-tauri/src/lib.rs);
+// this timeout is for a different long task. Four calls come before the mount,
+// thus the mount comes after 6 s at most.
 const STARTUP_CALL_TIMEOUT_MS = 1500;
 
 const timedOut = Symbol("timed-out");

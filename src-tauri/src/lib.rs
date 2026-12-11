@@ -122,8 +122,10 @@ fn unsupported_schema_startup_recovery(error: String) -> Option<StartupRecovery>
     })
 }
 
+// The commands before the mount (startup_recovery, theme_hint,
+// sync_native_theme) use `async`, so that they do not use the main thread.
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn startup_recovery(
     state: tauri::State<StartupRecoveryState>,
 ) -> Result<Option<StartupRecovery>, String> {
@@ -176,7 +178,7 @@ fn set_theme_mode(
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn theme_hint(db: tauri::State<DbPool>) -> Result<String, String> {
     let mut conn = db.get()?;
     Ok(settings::theme_hint(&mut conn))
@@ -203,7 +205,7 @@ fn startup_auto_update_supported() -> bool {
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn sync_native_theme(app: AppHandle, theme: String) {
     settings::apply_native_theme(&app, &theme);
 }
@@ -383,8 +385,111 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
     builder
 }
 
+/// Runs one app command: the handler of `generate_handler!`.
 #[cfg(feature = "ui-plane")]
-fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+type RunCommand = std::sync::Arc<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync>;
+
+#[cfg(feature = "ui-plane")]
+fn run_command(run: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static) -> RunCommand {
+    std::sync::Arc::new(run)
+}
+
+/// The app commands that use only the database and the settings. They run at
+/// once, also while the services start.
+#[cfg(feature = "ui-plane")]
+const COMMANDS_BEFORE_SERVICE_START: &[&str] = &[
+    "startup_recovery",
+    "theme_hint",
+    "sync_native_theme",
+    "get_theme_mode",
+    "set_theme_mode",
+    "get_auto_update_enabled",
+    "set_auto_update_enabled",
+    "startup_auto_update_supported",
+];
+
+/// The start of the services that read the space docs. The setup hook starts
+/// them on a different thread, so that the event loop does not wait for the
+/// Loro read. On Android, each answer to a command goes to the webview through
+/// the event loop. The other app commands wait until the services started, so
+/// that they do not run before the services exist.
+#[cfg(feature = "ui-plane")]
+#[derive(Default)]
+struct ServiceStart(std::sync::Mutex<ServiceStartState>);
+
+#[cfg(feature = "ui-plane")]
+#[derive(Default)]
+struct ServiceStartState {
+    started: bool,
+    /// The commands that came before the services started, in sequence.
+    waiting: Vec<tauri::ipc::Invoke<tauri::Wry>>,
+    /// The webview started to load its page before the services started.
+    page_load_started: bool,
+}
+
+#[cfg(feature = "ui-plane")]
+impl ServiceStart {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ServiceStartState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Runs the command, or keeps it until the services started.
+#[cfg(feature = "ui-plane")]
+fn run_or_wait(run: &RunCommand, invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    if COMMANDS_BEFORE_SERVICE_START.contains(&invoke.message.command()) {
+        return run(invoke);
+    }
+    let webview = invoke.message.webview();
+    let start = webview.state::<ServiceStart>();
+    let mut state = start.lock();
+    if !state.started {
+        state.waiting.push(invoke);
+        return true;
+    }
+    drop(state);
+    run(invoke)
+}
+
+/// Records that the services started, and runs the commands that wait, on the
+/// main thread as Tauri runs a command that is not `async`.
+#[cfg(feature = "ui-plane")]
+fn finish_service_start(app: &AppHandle, run: RunCommand) {
+    let app = app.clone();
+    let main = app.clone();
+    let result = main.run_on_main_thread(move || {
+        let start = app.state::<ServiceStart>();
+        let mut state = start.lock();
+        state.started = true;
+        let page_load_started = state.page_load_started;
+        let waiting = std::mem::take(&mut state.waiting);
+        drop(state);
+        if page_load_started {
+            if let Some(space_sync) = app.try_state::<std::sync::Arc<SpaceSyncService>>() {
+                space_sync.record_activity_up();
+                space_sync.wake();
+            }
+        }
+        for invoke in waiting {
+            let resolver = invoke.resolver.clone();
+            let command = invoke.message.command().to_string();
+            if !run(invoke) {
+                resolver.reject(format!("Command {command} not found"));
+            }
+        }
+    });
+    if let Err(error) = result {
+        log::error!("[startup] cannot run the commands that wait for the services: {error}");
+    }
+}
+
+#[cfg(feature = "ui-plane")]
+fn start_services(
+    app: &mut tauri::App,
+    run: RunCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "android")]
     services::ble_plugin::install(app.handle());
     let app_handle = app.handle();
@@ -406,6 +511,8 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
             Some(recovery) => {
                 services::desktop_update::spawn_startup_auto_update(app_handle, true);
                 app.manage(StartupRecoveryState(std::sync::Mutex::new(Some(recovery))));
+                // No services start. The other commands fail as before.
+                finish_service_start(app_handle, run);
                 return Ok(());
             }
             None => return Err(std::io::Error::other(error).into()),
@@ -415,7 +522,35 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
     let data_dir = db_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let app_handle = app_handle.clone();
+    std::thread::Builder::new()
+        .name("fini-service-start".into())
+        .spawn(move || {
+            let started_at = std::time::Instant::now();
+            if let Err(error) = start_data_services(&app_handle, pool, &data_dir) {
+                // As a setup hook error before: the app does not start.
+                log::error!("[startup] the services did not start: {error}");
+                std::process::exit(1);
+            }
+            log::info!(
+                "[startup] the services started in {} ms",
+                started_at.elapsed().as_millis()
+            );
+            finish_service_start(&app_handle, run);
+        })?;
+    Ok(())
+}
+
+/// Reads the space docs and starts the services that use them. This runs on
+/// its own thread (see `ServiceStart`).
+#[cfg(feature = "ui-plane")]
+fn start_data_services(
+    app_handle: &AppHandle,
+    pool: DbPool,
+    data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let docs: std::sync::Arc<dyn SpaceDocDataSource> =
         std::sync::Arc::new(LoroSpaceDocDataSource::new(data_dir)?);
     let local: std::sync::Arc<dyn DbDataSource> =
@@ -432,18 +567,18 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         docs.clone(),
         pool.clone(),
     ));
-    app.manage(docs.clone());
-    app.manage(local);
-    app.manage(quests.clone());
-    app.manage(spaces.clone());
-    app.manage(reminders.clone());
-    app.manage(paired_devices.clone());
-    app.manage(channels.clone());
-    app.manage(mappings.clone());
-    app.manage(reminder_service.clone());
-    app.manage(SchedulerState::new());
+    app_handle.manage(docs.clone());
+    app_handle.manage(local);
+    app_handle.manage(quests.clone());
+    app_handle.manage(spaces.clone());
+    app_handle.manage(reminders.clone());
+    app_handle.manage(paired_devices.clone());
+    app_handle.manage(channels.clone());
+    app_handle.manage(mappings.clone());
+    app_handle.manage(reminder_service.clone());
+    app_handle.manage(SchedulerState::new());
     #[cfg(feature = "devtools")]
-    app.manage(NotificationObserverState::new());
+    app_handle.manage(NotificationObserverState::new());
 
     setup_notifications(app_handle);
 
@@ -574,11 +709,11 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
     // held connections come up while the frontend still loads.
     space_sync.start();
     space_sync.wake();
-    app.manage(bus);
-    app.manage(network);
-    app.manage(bluetooth);
-    app.manage(space_sync);
-    app.manage(devices);
+    app_handle.manage(bus);
+    app_handle.manage(network);
+    app_handle.manage(bluetooth);
+    app_handle.manage(space_sync);
+    app_handle.manage(devices);
     Ok(())
 }
 
@@ -587,20 +722,7 @@ fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
 pub fn start() {
     // Install the shared TLS provider before channels or webviews start.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    app_builder()
-        .setup(start_services)
-        // The webview starts to load: on Android the Activity is up, so
-        // Bluetooth and the foreground service may start now, not when the
-        // frontend mounts.
-        .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Started {
-                if let Some(space_sync) = webview.try_state::<std::sync::Arc<SpaceSyncService>>() {
-                    space_sync.record_activity_up();
-                    space_sync.wake();
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
+    let run = run_command(tauri::generate_handler![
             space_list,
             backup_export,
             backup_compare_import,
@@ -674,7 +796,32 @@ pub fn start() {
             e2e_receive_notification_action,
             #[cfg(feature = "devtools")]
             channel_set_test_switch,
-        ])
+    ]);
+    let start_run = run.clone();
+    app_builder()
+        .manage(ServiceStart::default())
+        .setup(move |app| start_services(app, start_run))
+        // The webview starts to load: on Android the Activity is up, so
+        // Bluetooth and the foreground service may start now, not when the
+        // frontend mounts. Before the services started, the service start
+        // records it.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                {
+                    let start = webview.state::<ServiceStart>();
+                    let mut state = start.lock();
+                    if !state.started {
+                        state.page_load_started = true;
+                        return;
+                    }
+                }
+                if let Some(space_sync) = webview.try_state::<std::sync::Arc<SpaceSyncService>>() {
+                    space_sync.record_activity_up();
+                    space_sync.wake();
+                }
+            }
+        })
+        .invoke_handler(move |invoke| run_or_wait(&run, invoke))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
