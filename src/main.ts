@@ -24,13 +24,8 @@ const themeSourceRank: Record<ThemeSource, number> = {
 
 let currentThemeSource: ThemeSource = "bootstrap";
 
-// The longest time that one startup call can stop the mount. A normal answer
-// comes in less than 100 ms, also on a cold Android start. A long task on the
-// main thread (the event loop) stops all these calls: on Android each answer
-// goes to the webview through the event loop. The setup hook does not read the
-// Loro docs on the main thread now (see `ServiceStart` in src-tauri/src/lib.rs);
-// this timeout is for a different long task. Four calls come before the mount,
-// thus the mount comes after 6 s at most.
+// Limit each wait while JavaScript timers can run. The native call can answer
+// later. Four startup calls come before the mount; record their times separately.
 const STARTUP_CALL_TIMEOUT_MS = 1500;
 
 const timedOut = Symbol("timed-out");
@@ -38,6 +33,8 @@ const timedOut = Symbol("timed-out");
 // Gives the result of the call, or `timedOut` if the call does not answer in
 // time. An error of the call goes to the caller, as before.
 async function withTimeout<T>(name: string, call: Promise<T>): Promise<T | typeof timedOut> {
+  const start = performance.now();
+  console.info(`[startup] ${name}: wait started`);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<typeof timedOut>((resolve) => {
     timer = setTimeout(() => resolve(timedOut), STARTUP_CALL_TIMEOUT_MS);
@@ -45,10 +42,16 @@ async function withTimeout<T>(name: string, call: Promise<T>): Promise<T | typeo
 
   try {
     const result = await Promise.race([call, timeout]);
+    const waitMs = Math.round(performance.now() - start);
     if (result === timedOut) {
-      console.warn(`[startup] ${name} did not answer in ${STARTUP_CALL_TIMEOUT_MS} ms; continue without it`);
+      console.warn(`[startup] ${name}: time limit reached after ${waitMs} ms; continue without it`);
+    } else {
+      console.info(`[startup] ${name}: answered after ${waitMs} ms`);
     }
     return result;
+  } catch (error) {
+    console.warn(`[startup] ${name}: failed after ${Math.round(performance.now() - start)} ms`);
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -95,6 +98,7 @@ async function applyTheme(theme: ThemeMode, source: ThemeSource) {
 }
 
 async function bootstrap() {
+  console.info("[startup] bootstrap started");
   let startupRecovery: StartupRecovery | null;
   let theme: ThemeMode = window.matchMedia("(prefers-color-scheme: dark)").matches
     ? "dark"
@@ -146,7 +150,9 @@ async function bootstrap() {
 
   await applyTheme(theme, "bootstrap");
 
+  console.info("[startup] mount started");
   createApp(App, { startupRecovery }).use(createPinia()).use(router).use(i18n).mount("#app");
+  console.info("[startup] mount completed");
 
   try {
     await getCurrentWindow().onThemeChanged(({ payload }) => {
