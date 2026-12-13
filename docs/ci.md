@@ -69,7 +69,6 @@ read needs no GHCR login.
 | `release-dry-run.yml` | all | The same jobs as `release-tag.yml`, with no publish |
 | `ghcr-cleanup.yml` | cleanup | Deletes the cache tags that are older than 7 days, on a push to `main` or by hand |
 | `release-button.yml` | release | The only start of a release. The user starts it by hand: it commits the version on `main` (`cargo xtask release-version`) and pushes the signed tag `vX.Y.Z`, and the tag push starts `release-tag.yml`. No build of the app |
-| `security.yml` | all | No build of the app |
 
 The scripts that build the same stages on a developer's computer:
 
