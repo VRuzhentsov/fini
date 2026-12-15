@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { defineStore } from "pinia";
-import { computed, ref, type ComputedRef, type Ref } from "vue";
+import { computed, onScopeDispose, ref, type ComputedRef, type Ref } from "vue";
 import { shortUuid } from "../utils/shortUuid";
 import { listen } from "@tauri-apps/api/event";
 import { ChannelColor, ChannelKind, ChannelProblem, ChannelState } from "../utils/channel";
@@ -174,16 +174,30 @@ export type FiniEvent =
 type Subscriber = (event: FiniEvent) => void;
 
 const subscribers: Subscriber[] = [];
-let listening: Promise<unknown> | null = null;
+let listening: Promise<() => void> | null = null;
 
-// Calls `subscriber` with every event. One Tauri listener serves all the
-// subscribers.
-export async function onFiniEvent(subscriber: Subscriber): Promise<void> {
+// One Tauri listener serves the active subscribers.
+export async function onFiniEvent(subscriber: Subscriber): Promise<void | (() => void)> {
   subscribers.push(subscriber);
-  listening ??= listen<FiniEvent>(FINI_EVENT, ({ payload }) => {
-    for (const each of subscribers) each(payload);
+  const subscription = listening ??= listen<FiniEvent>(FINI_EVENT, ({ payload }) => {
+    for (const each of [...subscribers]) each(payload);
   });
-  await listening;
+  let stop: () => void;
+  try {
+    stop = await subscription;
+  } catch (error) {
+    subscribers.splice(subscribers.indexOf(subscriber), 1);
+    if (listening === subscription) listening = null;
+    throw error;
+  }
+  return () => {
+    const index = subscribers.indexOf(subscriber);
+    if (index !== -1) subscribers.splice(index, 1);
+    if (subscribers.length === 0 && listening === subscription) {
+      listening = null;
+      stop();
+    }
+  };
 }
 
 export const useDeviceStore = defineStore("device", () => {
@@ -335,12 +349,23 @@ export const useDeviceStore = defineStore("device", () => {
   }
 
   let started = false;
+  let startGeneration = 0;
+  let subscription: ReturnType<typeof onFiniEvent> | null = null;
+  function stop() {
+    started = false;
+    startGeneration++;
+    void subscription?.then((stop) => stop?.()).catch(() => undefined);
+    subscription = null;
+  }
+  onScopeDispose(stop);
 
   // The first read of each screen's state, then the events of the backend.
   async function hydrate() {
     if (started) return;
     started = true;
-    await onFiniEvent((event) => {
+    const generation = ++startGeneration;
+    subscription = onFiniEvent((event) => {
+      if (!started || generation !== startGeneration) return;
       switch (event.type) {
         case FiniEventType.SessionChanged:
         case FiniEventType.ChannelsChanged:
@@ -360,9 +385,14 @@ export const useDeviceStore = defineStore("device", () => {
           break;
       }
     });
+    await subscription;
+    if (!started || generation !== startGeneration) return;
     await loadPairedDevices();
+    if (!started || generation !== startGeneration) return;
     await refreshIdentity();
+    if (!started || generation !== startGeneration) return;
     await listAllChannelStatuses();
+    if (!started || generation !== startGeneration) return;
     void refreshDebugStatus();
   }
 
@@ -452,7 +482,7 @@ export const useDeviceStore = defineStore("device", () => {
     debugStatus,
     pairCompletedAt,
     channelStatusesByPeer,
-    hydrate,
+    hydrate, stop,
     refreshDebugStatus,
     getChannelStatuses,
     listChannelStatuses,

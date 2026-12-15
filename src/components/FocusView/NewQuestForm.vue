@@ -69,14 +69,12 @@ const hasDraftContent = computed(
 );
 
 function defaultSpaceId() {
-  return spaceStore.selectedSpaceId ?? spaceStore.spaces.find((space) => space.id === "1")?.id ?? spaceStore.spaces[0]?.id ?? "1";
+  return spaceStore.selectedSpaceId ?? spaceStore.status.find((space) => space.id === "1" && spaceStore.spaceReady(space.id))?.id ?? spaceStore.status.find((space) => spaceStore.spaceReady(space.id))?.id ?? "1";
 }
 
 onMounted(async () => {
-  if (!spaceStore.spaces.length) {
-    await spaceStore.listSpaces();
-  }
-  if (!spaceStore.spaces.some((space) => space.id === selectedSpaceId.value)) {
+  await spaceStore.listStatus();
+  if (!hasDraftContent.value && !spaceStore.spaceReady(selectedSpaceId.value)) {
     selectedSpaceId.value = defaultSpaceId();
   }
 });
@@ -112,7 +110,7 @@ const draftQuest = computed<Quest>(() => ({
   is_checklist: isChecklistMode.value,
 }));
 
-const canSubmit = computed(() => title.value.trim().length > 0 && !isSubmitting.value);
+const canSubmit = computed(() => title.value.trim().length > 0 && !isSubmitting.value && questStore.loaded && !questStore.loading && !questStore.error && spaceStore.spaceReady(selectedSpaceId.value));
 
 function formatDate(value: string): string {
   const date = new Date(value + "T00:00:00");
@@ -208,7 +206,7 @@ function toggleChecklistMode() {
 
 async function onSubmit() {
   const value = title.value.trim();
-  if (!value || isSubmitting.value) return;
+  if (!canSubmit.value) return;
   // Capture whatever's still sitting in the "add item" input (e.g. submit clicked without Enter).
   if (isChecklistMode.value) checklistEditorRef.value?.flushPendingItem();
   const descriptionValue = isChecklistMode.value

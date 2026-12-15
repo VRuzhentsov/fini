@@ -59,7 +59,9 @@ use commands::quest_commands::{
     quest_list_history, quest_move, quest_purge, quest_restore, quest_set_focus, quest_update,
 };
 #[cfg(feature = "ui-plane")]
-use commands::space_commands::{space_create, space_delete, space_list, space_update};
+use commands::space_commands::{
+    space_create, space_delete, space_list, space_start, space_status, space_update,
+};
 #[cfg(feature = "ui-plane")]
 use services::bluetooth_channel_service::BluetoothChannelService;
 #[cfg(feature = "ui-plane")]
@@ -107,8 +109,6 @@ struct StartupRecovery {
 }
 
 #[cfg(feature = "ui-plane")]
-struct StartupRecoveryState(std::sync::Mutex<Option<StartupRecovery>>);
-
 #[cfg(feature = "ui-plane")]
 fn unsupported_schema_startup_recovery(error: String) -> Option<StartupRecovery> {
     if !error.contains("database schema is not supported by this Fini binary") {
@@ -122,29 +122,31 @@ fn unsupported_schema_startup_recovery(error: String) -> Option<StartupRecovery>
     })
 }
 
-// The commands before the mount (startup_recovery, theme_hint,
-// sync_native_theme) use `async`, so that they do not use the main thread.
+// These commands use `async` so they execute off the main thread.
 #[cfg(feature = "ui-plane")]
 #[tauri::command(async)]
-fn startup_recovery(
-    state: tauri::State<StartupRecoveryState>,
-) -> Result<Option<StartupRecovery>, String> {
-    state
-        .0
-        .lock()
-        .map(|recovery| recovery.clone())
-        .map_err(|err| format!("failed to read startup recovery state: {err}"))
+fn startup_recovery(owner: tauri::State<CoreStartup>) -> Result<Option<StartupRecovery>, String> {
+    Ok(owner.snapshot().recovery)
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
-fn notification_action(app: AppHandle, action_id: String, reminder_id: String) {
+#[tauri::command(async)]
+fn notification_action(
+    app: AppHandle,
+    action_id: String,
+    reminder_id: String,
+    _service: commands::ReadyState<std::sync::Arc<ReminderService>>,
+) {
     receive_action(&app, &action_id, &reminder_id);
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
-fn notification_tap(app: AppHandle, reminder_id: String) {
+#[tauri::command(async)]
+fn notification_tap(
+    app: AppHandle,
+    reminder_id: String,
+    _service: commands::ReadyState<std::sync::Arc<ReminderService>>,
+) {
     receive_action(&app, "tap", &reminder_id);
 }
 
@@ -155,14 +157,14 @@ const _: &str = FOREGROUND_FIRE_EVENT;
 const _: &str = TAP_EVENT;
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn get_theme_mode(db: tauri::State<DbPool>) -> Result<String, String> {
     let mut conn = db.get()?;
     settings::theme_mode(&mut conn).map(|mode| mode.as_str().to_string())
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn set_theme_mode(
     app: AppHandle,
     db: tauri::State<DbPool>,
@@ -185,29 +187,31 @@ fn theme_hint(db: tauri::State<DbPool>) -> Result<String, String> {
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn get_auto_update_enabled(db: tauri::State<DbPool>) -> Result<bool, String> {
     let mut conn = db.get()?;
     settings::automatic_updates_enabled(&mut conn)
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn set_auto_update_enabled(db: tauri::State<DbPool>, enabled: bool) -> Result<bool, String> {
     let mut conn = db.get()?;
     settings::set_automatic_updates_enabled(&mut conn, enabled)
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 fn startup_auto_update_supported() -> bool {
     services::desktop_update::startup_auto_update_supported()
 }
 
 #[cfg(feature = "ui-plane")]
 #[tauri::command(async)]
-fn sync_native_theme(app: AppHandle, theme: String) {
-    settings::apply_native_theme(&app, &theme);
+async fn sync_native_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    app.state::<settings::NativeTheme>()
+        .sync(&app, &theme)
+        .await
 }
 
 /// The Tauri event that carries every `Event` of the event bus to the UI
@@ -385,169 +389,238 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
     builder
 }
 
-/// Runs one app command: the handler of `generate_handler!`.
 #[cfg(feature = "ui-plane")]
-type RunCommand = std::sync::Arc<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync>;
-
-#[cfg(feature = "ui-plane")]
-fn run_command(run: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static) -> RunCommand {
-    std::sync::Arc::new(run)
-}
-
-/// The app commands that use only the database and the settings. They run at
-/// once, also while the services start.
-#[cfg(feature = "ui-plane")]
-const COMMANDS_BEFORE_SERVICE_START: &[&str] = &[
-    "startup_recovery",
-    "theme_hint",
-    "sync_native_theme",
-    "get_theme_mode",
-    "set_theme_mode",
-    "get_auto_update_enabled",
-    "set_auto_update_enabled",
-    "startup_auto_update_supported",
-];
-
-/// The start of the services that read the space docs. The setup hook starts
-/// them on a different thread, so that the event loop does not wait for the
-/// Loro read. On Android, each answer to a command goes to the webview through
-/// the event loop. The other app commands wait until the services started, so
-/// that they do not run before the services exist.
-#[cfg(feature = "ui-plane")]
-#[derive(Default)]
-struct ServiceStart(std::sync::Mutex<ServiceStartState>);
-
-#[cfg(feature = "ui-plane")]
-#[derive(Default)]
-struct ServiceStartState {
-    started: bool,
-    /// The commands that came before the services started, in sequence.
-    waiting: Vec<tauri::ipc::Invoke<tauri::Wry>>,
-    /// The webview started to load its page before the services started.
-    page_load_started: bool,
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StartupState {
+    Loading,
+    Ready,
+    Failed,
 }
 
 #[cfg(feature = "ui-plane")]
-impl ServiceStart {
-    fn lock(&self) -> std::sync::MutexGuard<'_, ServiceStartState> {
-        self.0
+#[derive(Clone, serde::Serialize)]
+struct StartupStatus {
+    state: StartupState,
+    error: Option<String>,
+    recovery: Option<StartupRecovery>,
+}
+
+#[cfg(feature = "ui-plane")]
+struct CoreStartup {
+    status: tokio::sync::watch::Sender<StartupStatus>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    stopping: std::sync::atomic::AtomicBool,
+    activity_up: std::sync::atomic::AtomicBool,
+    stop_signal: tokio::sync::watch::Sender<bool>,
+    tasks: std::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "ui-plane")]
+impl CoreStartup {
+    fn new() -> Self {
+        Self {
+            status: tokio::sync::watch::channel(StartupStatus {
+                state: StartupState::Loading,
+                error: None,
+                recovery: None,
+            })
+            .0,
+            worker: std::sync::Mutex::new(None),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            activity_up: std::sync::atomic::AtomicBool::new(false),
+            stop_signal: tokio::sync::watch::channel(false).0,
+            tasks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> StartupStatus {
+        self.status.borrow().clone()
+    }
+
+    fn check_running(&self) -> Result<(), String> {
+        if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            Err("core startup stopped".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn start(&self, app: AppHandle) -> StartupStatus {
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stopping.load(std::sync::atomic::Ordering::Acquire)
+            || self.snapshot().state == StartupState::Ready
+            || (self.snapshot().state == StartupState::Loading
+                && worker.as_ref().is_some_and(|worker| !worker.is_finished()))
+        {
+            return self.snapshot();
+        }
+        if let Some(previous) = worker.take() {
+            let _ = previous.join();
+        }
+        self.status.send_replace(StartupStatus {
+            state: StartupState::Loading,
+            error: None,
+            recovery: None,
+        });
+        match std::thread::Builder::new()
+            .name("fini-core-start".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(), String> {
+                        let owner = app.state::<CoreStartup>();
+                        owner.check_running()?;
+                        let path = app_db_path(&app)?;
+                        let pool = DbPool::open(&path)?;
+                        owner.check_running()?;
+                        let data_dir = path.parent().ok_or("data folder is absent")?;
+                        start_data_services(&app, pool, data_dir).map_err(|error| error.to_string())
+                    },
+                ))
+                .unwrap_or_else(|_| Err("core startup failed unexpectedly".into()));
+                let owner = app.state::<CoreStartup>();
+                let status = match result {
+                    Ok(()) if owner.check_running().is_ok() => StartupStatus {
+                        state: StartupState::Ready,
+                        error: None,
+                        recovery: None,
+                    },
+                    Ok(()) => StartupStatus {
+                        state: StartupState::Failed,
+                        error: Some("core startup stopped".into()),
+                        recovery: None,
+                    },
+                    Err(error) => StartupStatus {
+                        state: StartupState::Failed,
+                        recovery: unsupported_schema_startup_recovery(error.clone()),
+                        error: Some(error),
+                    },
+                };
+                if status.recovery.is_some() {
+                    services::desktop_update::spawn_startup_auto_update(&app, true);
+                }
+                owner.status.send_replace(status);
+            }) {
+            Ok(started) => *worker = Some(started),
+            Err(error) => {
+                self.status.send_replace(StartupStatus {
+                    state: StartupState::Failed,
+                    error: Some(error.to_string()),
+                    recovery: None,
+                });
+            }
+        }
+        self.snapshot()
+    }
+
+    fn retain(&self, task: tauri::async_runtime::JoinHandle<()>) {
+        self.tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(task);
     }
-}
 
-/// Runs the command, or keeps it until the services started.
-#[cfg(feature = "ui-plane")]
-fn run_or_wait(run: &RunCommand, invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
-    if COMMANDS_BEFORE_SERVICE_START.contains(&invoke.message.command()) {
-        return run(invoke);
+    fn start_task(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut stopping = self.stop_signal.subscribe();
+        self.retain(tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stop| *stop) => {},
+                () = future => {},
+            }
+        }));
     }
-    let webview = invoke.message.webview();
-    let start = webview.state::<ServiceStart>();
-    let mut state = start.lock();
-    if !state.started {
-        state.waiting.push(invoke);
-        return true;
-    }
-    drop(state);
-    run(invoke)
-}
 
-/// Records that the services started, and runs the commands that wait, on the
-/// main thread as Tauri runs a command that is not `async`.
-#[cfg(feature = "ui-plane")]
-fn finish_service_start(app: &AppHandle, run: RunCommand) {
-    let app = app.clone();
-    let main = app.clone();
-    let result = main.run_on_main_thread(move || {
-        let start = app.state::<ServiceStart>();
-        let mut state = start.lock();
-        state.started = true;
-        let page_load_started = state.page_load_started;
-        let waiting = std::mem::take(&mut state.waiting);
-        drop(state);
-        if page_load_started {
-            if let Some(space_sync) = app.try_state::<std::sync::Arc<SpaceSyncService>>() {
-                space_sync.record_activity_up();
-                space_sync.wake();
+    fn stop(&self, app: &AppHandle) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop_signal.send_replace(true);
+        if let Some(sync) = app.try_state::<std::sync::Arc<SpaceSyncService>>() {
+            sync.stop_admission();
+        }
+        if let Some(scheduler) = app.try_state::<SchedulerState>() {
+            scheduler.stop();
+        }
+        if let Some(reminders) = app.try_state::<std::sync::Arc<ReminderService>>() {
+            reminders.stop();
+        }
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = worker.join();
+        }
+        // Startup can publish an owner after the first lookup. Its worker is now joined.
+        if let Some(scheduler) = app.try_state::<SchedulerState>() {
+            scheduler.stop();
+        }
+        if let Some(reminders) = app.try_state::<std::sync::Arc<ReminderService>>() {
+            reminders.stop();
+        }
+        if let Some(sync) = app.try_state::<std::sync::Arc<SpaceSyncService>>() {
+            sync.stop_admission();
+        }
+        let tasks: Vec<_> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for task in tasks {
+            if let Err(error) = tauri::async_runtime::block_on(task) {
+                log::warn!("[startup] task stopped with an error: {error}");
             }
         }
-        for invoke in waiting {
-            let resolver = invoke.resolver.clone();
-            let command = invoke.message.command().to_string();
-            if !run(invoke) {
-                resolver.reject(format!("Command {command} not found"));
-            }
-        }
-    });
-    if let Err(error) = result {
-        log::error!("[startup] cannot run the commands that wait for the services: {error}");
+        self.status.send_replace(StartupStatus {
+            state: StartupState::Failed,
+            error: Some("core stopped".into()),
+            recovery: None,
+        });
     }
 }
 
 #[cfg(feature = "ui-plane")]
-fn start_services(
-    app: &mut tauri::App,
-    run: RunCommand,
-) -> Result<(), Box<dyn std::error::Error>> {
+#[tauri::command(async)]
+fn startup_status(owner: tauri::State<CoreStartup>) -> StartupStatus {
+    owner.snapshot()
+}
+
+#[cfg(feature = "ui-plane")]
+#[tauri::command(async)]
+async fn startup_wait(owner: tauri::State<'_, CoreStartup>) -> Result<StartupStatus, String> {
+    let mut status = owner.status.subscribe();
+    loop {
+        let snapshot = status.borrow_and_update().clone();
+        if snapshot.state != StartupState::Loading {
+            return Ok(snapshot);
+        }
+        status.changed().await.map_err(|error| error.to_string())?;
+    }
+}
+
+#[cfg(feature = "ui-plane")]
+#[tauri::command(async)]
+fn startup_start(app: AppHandle, owner: tauri::State<CoreStartup>) -> StartupStatus {
+    owner.start(app)
+}
+
+#[cfg(feature = "ui-plane")]
+fn start_services(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "android")]
     services::ble_plugin::install(app.handle());
-    let app_handle = app.handle();
-
-    let db_path = app_db_path(app_handle)?;
-    match DbPool::open(&db_path) {
-        Ok(pool) => {
-            app.manage(StartupRecoveryState(std::sync::Mutex::new(None)));
-            let auto_updates_enabled =
-                settings::automatic_updates_enabled(&mut *pool.get()?).unwrap_or(true);
-            app.manage(pool);
-            services::desktop_update::spawn_startup_auto_update(app_handle, auto_updates_enabled);
-            #[cfg(target_os = "linux")]
-            if let Err(error) = services::appimage_desktop::self_register_appimage_desktop_entry() {
-                eprintln!("[appimage-desktop] self-registration failed: {error}");
-            }
-        }
-        Err(error) => match unsupported_schema_startup_recovery(error.clone()) {
-            Some(recovery) => {
-                services::desktop_update::spawn_startup_auto_update(app_handle, true);
-                app.manage(StartupRecoveryState(std::sync::Mutex::new(Some(recovery))));
-                // No services start. The other commands fail as before.
-                finish_service_start(app_handle, run);
-                return Ok(());
-            }
-            None => return Err(std::io::Error::other(error).into()),
-        },
-    }
-    let pool = app.state::<DbPool>().inner().clone();
-    let data_dir = db_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    let app_handle = app_handle.clone();
-    std::thread::Builder::new()
-        .name("fini-service-start".into())
-        .spawn(move || {
-            let started_at = std::time::Instant::now();
-            if let Err(error) = start_data_services(&app_handle, pool, &data_dir) {
-                // As a setup hook error before: the app does not start.
-                log::error!("[startup] the services did not start: {error}");
-                std::process::exit(1);
-            }
-            log::info!(
-                "[startup] the services started in {} ms",
-                started_at.elapsed().as_millis()
-            );
-            finish_service_start(&app_handle, run);
-        })?;
+    app.state::<CoreStartup>().start(app.handle().clone());
     Ok(())
 }
 
-/// Reads the space docs and starts the services that use them. This runs on
-/// its own thread (see `ServiceStart`).
+/// Construct and publish core owners on the owned startup worker.
 #[cfg(feature = "ui-plane")]
 fn start_data_services(
-    app_handle: &AppHandle,
+    app: &AppHandle,
     pool: DbPool,
     data_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -557,6 +630,7 @@ fn start_data_services(
         std::sync::Arc::new(DieselDbDataSource::new(pool.clone()));
     let quests = std::sync::Arc::new(QuestRepository::new(docs.clone(), local.clone()));
     let spaces = std::sync::Arc::new(SpaceRepository::new(docs.clone(), local.clone()));
+    spaces.status()?;
     let reminders = std::sync::Arc::new(ReminderRepository::new(local.clone(), docs.clone()));
     let paired_devices = std::sync::Arc::new(DeviceRepository::new(local.clone()));
     let channels = std::sync::Arc::new(ChannelRepository::new(local.clone()));
@@ -567,47 +641,6 @@ fn start_data_services(
         docs.clone(),
         pool.clone(),
     ));
-    app_handle.manage(docs.clone());
-    app_handle.manage(local);
-    app_handle.manage(quests.clone());
-    app_handle.manage(spaces.clone());
-    app_handle.manage(reminders.clone());
-    app_handle.manage(paired_devices.clone());
-    app_handle.manage(channels.clone());
-    app_handle.manage(mappings.clone());
-    app_handle.manage(reminder_service.clone());
-    app_handle.manage(SchedulerState::new());
-    #[cfg(feature = "devtools")]
-    app_handle.manage(NotificationObserverState::new());
-
-    setup_notifications(app_handle);
-
-    let initial_theme = settings::theme_hint(&mut *pool.get()?);
-    settings::apply_native_theme(app_handle, &initial_theme);
-    settings::spawn_theme_watcher(app_handle);
-
-    #[cfg(all(
-        feature = "ui-plane",
-        any(target_os = "linux", target_os = "macos", target_os = "windows"),
-        not(debug_assertions)
-    ))]
-    if std::env::var_os("FLATPAK_ID").is_none() {
-        if let Err(e) = app_handle.autolaunch().enable() {
-            eprintln!("[autostart] enable failed: {e}");
-        }
-    }
-
-    quests.move_stored_quest_references()?;
-    reconciler::start(app_handle, &pool, &quests, &reminders, &reminder_service);
-
-    resume_watcher::start(
-        app_handle,
-        pool,
-        quests.clone(),
-        reminders.clone(),
-        reminder_service.clone(),
-    );
-
     // The composition root (ADR-0010 D5, D15): the identity first,
     // then the channels, then the services that use them, and the
     // channels' link handlers last.
@@ -630,9 +663,9 @@ fn start_data_services(
         identity: identity.clone(),
         docs: docs.clone(),
         quests: quests.clone(),
-        reminders,
+        reminders: reminders.clone(),
         spaces: spaces.clone(),
-        mappings,
+        mappings: mappings.clone(),
         devices: paired_devices.clone(),
         channels: channels.clone(),
         bus: bus.clone(),
@@ -641,8 +674,8 @@ fn start_data_services(
     })?;
     let devices = DeviceService::new(
         identity,
-        paired_devices,
-        channels,
+        paired_devices.clone(),
+        channels.clone(),
         bus.clone(),
         network.clone(),
         bluetooth.clone(),
@@ -654,44 +687,140 @@ fn start_data_services(
     network.set_link_handlers(handlers.clone());
     bluetooth.set_link_handlers(handlers);
 
-    let event_app = app_handle.clone();
-    tauri::async_runtime::spawn(receive_events(bus.subscribe(), move |event| {
-        let _ = event_app.emit(FINI_EVENT, event);
-    }));
+    app.state::<CoreStartup>().check_running()?;
+    // Publish only after the required owners have all been constructed.
+    app.manage(pool.clone());
+    app.manage(docs.clone());
+    app.manage(local);
+    app.manage(quests.clone());
+    app.manage(spaces);
+    app.manage(reminders.clone());
+    app.manage(paired_devices);
+    app.manage(channels);
+    app.manage(mappings);
+    app.manage(reminder_service.clone());
+    app.manage(SchedulerState::new());
+    #[cfg(feature = "devtools")]
+    app.manage(NotificationObserverState::new());
+
+    setup_notifications(app);
+
+    #[cfg(target_os = "linux")]
+    app.state::<CoreStartup>()
+        .start_task(settings::NativeTheme::watch_system(app.clone()));
+
+    #[cfg(all(
+        feature = "ui-plane",
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        not(debug_assertions)
+    ))]
+    if std::env::var_os("FLATPAK_ID").is_none() {
+        if let Err(e) = app.autolaunch().enable() {
+            eprintln!("[autostart] enable failed: {e}");
+        }
+    }
+
+    let reminder_app = app.clone();
+    let reminder_pool = pool.clone();
+    let reminder_quests = quests.clone();
+    let reminder_rows = reminders.clone();
+    let reminder_owner = reminder_service.clone();
+    app.state::<CoreStartup>()
+        .retain(tauri::async_runtime::spawn_blocking(move || {
+            if reminder_app.state::<CoreStartup>().check_running().is_ok() {
+                reconciler::start(
+                    &reminder_app,
+                    &reminder_pool,
+                    &reminder_quests,
+                    &reminder_rows,
+                    &reminder_owner,
+                );
+            }
+        }));
+
+    app.state::<CoreStartup>().start_task(resume_watcher::start(
+        app.clone(),
+        pool.clone(),
+        quests.clone(),
+        reminders,
+        reminder_service.clone(),
+    ));
+
+    let enabled = pool
+        .get()
+        .ok()
+        .and_then(|mut conn| settings::automatic_updates_enabled(&mut conn).ok())
+        .unwrap_or(true);
+    services::desktop_update::spawn_startup_auto_update(app, enabled);
+    #[cfg(target_os = "linux")]
+    if let Err(error) = services::appimage_desktop::self_register_appimage_desktop_entry() {
+        log::warn!("[startup] desktop entry: {error}");
+    }
+    let event_app = app.clone();
+    app.state::<CoreStartup>()
+        .start_task(receive_events(bus.subscribe(), move |event| {
+            let _ = event_app.emit(FINI_EVENT, event);
+        }));
     let reminder_events = bus.subscribe();
-    let reminder_app = app_handle.clone();
+    let reminder_app = app.clone();
     let receiver = reminder_service.clone();
-    tauri::async_runtime::spawn(async move {
+    app.state::<CoreStartup>().start_task(async move {
         receiver.receive_events(reminder_events, reminder_app).await;
     });
-    space_sync.update_local(false, || {
-        let rows = spaces.local_data().read(|db| db.list_reminders())?;
-        for id in quests.purge()? {
-            if docs.get_quest(&id)?.is_none() {
-                let captured = rows
-                    .iter()
-                    .filter(|row| row.quest_id == id)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                reminder_service.cancel_notifications(app_handle, &id, &captured)?;
+    let maintenance_app = app.clone();
+    let maintenance_sync = space_sync.clone();
+    let maintenance_quests = quests;
+    let maintenance_docs = docs.clone();
+    let maintenance_reminders = reminder_service.clone();
+    app.state::<CoreStartup>()
+        .retain(tauri::async_runtime::spawn_blocking(move || {
+            if maintenance_app
+                .state::<CoreStartup>()
+                .check_running()
+                .is_err()
+            {
+                return;
             }
-        }
-        Ok(())
-    })?;
-    for space in docs.list_spaces()? {
-        spaces.export_snapshot_file(&space.id)?;
-    }
+            let result = maintenance_sync.update_local(false, || {
+                maintenance_app.state::<CoreStartup>().check_running()?;
+                maintenance_quests.move_stored_quest_references()?;
+                maintenance_app.state::<CoreStartup>().check_running()?;
+                let rows = maintenance_quests.purge()?;
+                for id in rows {
+                    maintenance_app.state::<CoreStartup>().check_running()?;
+                    if maintenance_docs.get_quest(&id)?.is_none() {
+                        maintenance_reminders.cancel_notifications(&maintenance_app, &id, &[])?;
+                    }
+                }
+                for space in maintenance_docs.list_spaces()? {
+                    maintenance_app.state::<CoreStartup>().check_running()?;
+                    maintenance_docs.export_snapshot_file(&space.id)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                log::warn!("[startup] maintenance failed: {error}");
+            }
+        }));
     {
         let sync = space_sync.clone();
-        let app = app_handle.clone();
-        tauri::async_runtime::spawn(async move {
+        let comparison_app = app.clone();
+        app.state::<CoreStartup>().start_task(async move {
             let mut interval = tokio::time::interval(UPDATES_COMPARE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                if comparison_app
+                    .state::<CoreStartup>()
+                    .check_running()
+                    .is_err()
+                {
+                    return;
+                }
                 let result = tokio::task::block_in_place(|| {
                     for quest_id in sync.compare_cli_updates()? {
-                        reminder_service.schedule_reminders(&app, &quest_id)?;
+                        comparison_app.state::<CoreStartup>().check_running()?;
+                        reminder_service.schedule_reminders(&comparison_app, &quest_id)?;
                     }
                     Ok::<(), String>(())
                 });
@@ -707,13 +836,21 @@ fn start_data_services(
     bluetooth.clone().start_serving();
     // Sync runs from app start, not from the frontend's first tick:
     // held connections come up while the frontend still loads.
+    app.manage(space_sync.clone());
+    if app
+        .state::<CoreStartup>()
+        .activity_up
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        space_sync.record_activity_up();
+    }
     space_sync.start();
     space_sync.wake();
-    app_handle.manage(bus);
-    app_handle.manage(network);
-    app_handle.manage(bluetooth);
-    app_handle.manage(space_sync);
-    app_handle.manage(devices);
+    app.manage(bus);
+    app.manage(network);
+    app.manage(bluetooth);
+
+    app.manage(devices);
     Ok(())
 }
 
@@ -722,7 +859,11 @@ fn start_data_services(
 pub fn start() {
     // Install the shared TLS provider before channels or webviews start.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let run = run_command(tauri::generate_handler![
+    app_builder()
+        .manage(CoreStartup::new())
+        .manage(settings::NativeTheme::default())
+        .setup(start_services)
+        .invoke_handler(tauri::generate_handler![
             space_list,
             backup_export,
             backup_compare_import,
@@ -786,6 +927,11 @@ pub fn start() {
             set_theme_mode,
             sync_native_theme,
             startup_recovery,
+            startup_status,
+            startup_wait,
+            startup_start,
+            space_status,
+            space_start,
             notification_action,
             notification_tap,
             #[cfg(feature = "devtools")]
@@ -796,38 +942,39 @@ pub fn start() {
             e2e_receive_notification_action,
             #[cfg(feature = "devtools")]
             channel_set_test_switch,
-    ]);
-    let start_run = run.clone();
-    app_builder()
-        .manage(ServiceStart::default())
-        .setup(move |app| start_services(app, start_run))
+        ])
         // The webview starts to load: on Android the Activity is up, so
         // Bluetooth and the foreground service may start now, not when the
         // frontend mounts. Before the services started, the service start
         // records it.
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
-                {
-                    let start = webview.state::<ServiceStart>();
-                    let mut state = start.lock();
-                    if !state.started {
-                        state.page_load_started = true;
-                        return;
-                    }
-                }
+                webview
+                    .state::<CoreStartup>()
+                    .activity_up
+                    .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(space_sync) = webview.try_state::<std::sync::Arc<SpaceSyncService>>() {
                     space_sync.record_activity_up();
                     space_sync.wake();
                 }
             }
         })
-        .invoke_handler(move |invoke| run_or_wait(&run, invoke))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             // Android Activity and page lifetime do not own the process-wide channel.
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<CoreStartup>().stop(app);
+                if let Some(sync) = app.try_state::<std::sync::Arc<SpaceSyncService>>() {
+                    sync.shutdown();
+                }
+                if let Some(reminders) = app.try_state::<std::sync::Arc<ReminderService>>() {
+                    reminders.shutdown();
+                }
+                if let Some(docs) = app.try_state::<std::sync::Arc<dyn SpaceDocDataSource>>() {
+                    docs.close();
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 if let Some(bluetooth) = app.try_state::<std::sync::Arc<BluetoothChannelService>>()
                 {
                     if let Err(err) = tauri::async_runtime::block_on(bluetooth.shutdown()) {
@@ -835,8 +982,6 @@ pub fn start() {
                     }
                 }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let _ = (app, event);
         });
 }
 

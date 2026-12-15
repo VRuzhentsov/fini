@@ -1,178 +1,165 @@
-import { createApp } from "vue";
+import { createApp, h, shallowRef, watch } from "vue";
 import { createPinia } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
 import router from "./router";
 import i18n from "./i18n";
 import App from "./App.vue";
+import { LoadState, ThemeMode, type StartupStatus } from "./utils/loading";
 import "./style.css";
 
-type ThemeMode = "dark" | "light" | "system";
-type ThemeSource = "bootstrap" | "native" | "portal";
-type StartupRecovery = {
-  kind: string;
-  title: string;
-  message: string;
-};
+class StartupService {
+  readonly status = shallowRef<StartupStatus>({ state: LoadState.Loading, error: null, recovery: null });
+  private generation = 0;
+  private stopped = false;
+  private starting = false;
+  private readonly call: typeof invoke;
 
-const themeSourceRank: Record<ThemeSource, number> = {
-  bootstrap: 0,
-  native: 1,
-  portal: 2,
-};
-
-let currentThemeSource: ThemeSource = "bootstrap";
-
-// Limit each wait while JavaScript timers can run. The native call can answer
-// later. Four startup calls come before the mount; record their times separately.
-const STARTUP_CALL_TIMEOUT_MS = 1500;
-
-const timedOut = Symbol("timed-out");
-
-// Gives the result of the call, or `timedOut` if the call does not answer in
-// time. An error of the call goes to the caller, as before.
-async function withTimeout<T>(name: string, call: Promise<T>): Promise<T | typeof timedOut> {
-  const start = performance.now();
-  console.info(`[startup] ${name}: wait started`);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<typeof timedOut>((resolve) => {
-    timer = setTimeout(() => resolve(timedOut), STARTUP_CALL_TIMEOUT_MS);
-  });
-
-  try {
-    const result = await Promise.race([call, timeout]);
-    const waitMs = Math.round(performance.now() - start);
-    if (result === timedOut) {
-      console.warn(`[startup] ${name}: time limit reached after ${waitMs} ms; continue without it`);
-    } else {
-      console.info(`[startup] ${name}: answered after ${waitMs} ms`);
-    }
-    return result;
-  } catch (error) {
-    console.warn(`[startup] ${name}: failed after ${Math.round(performance.now() - start)} ms`);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function themeFromHint(hint: string): ThemeMode | null {
-  return hint === "dark" || hint === "light" || hint === "system" ? hint : null;
-}
-
-function resolveTheme(theme: ThemeMode): "dark" | "light" {
-  if (theme === "system") {
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  constructor(call: typeof invoke) {
+    this.call = call;
   }
 
-  return theme;
-}
-
-async function applyTheme(theme: ThemeMode, source: ThemeSource) {
-  if (themeSourceRank[source] < themeSourceRank[currentThemeSource]) {
-    return;
-  }
-
-  currentThemeSource = source;
-
-  const resolved = resolveTheme(theme);
-  document.documentElement.setAttribute("data-theme", resolved);
-  document.documentElement.style.colorScheme = resolved;
-  document.body?.setAttribute("data-theme", resolved);
-  if (document.body) {
-    document.body.style.colorScheme = resolved;
-  }
-
-  try {
-    await withTimeout("setTheme", getCurrentWindow().setTheme(resolved));
-  } catch {
-    // Keep the DOM theme even if the native window theme call is unavailable.
-  }
-
-  try {
-    await withTimeout("sync_native_theme", invoke("sync_native_theme", { theme: resolved }));
-  } catch {
-    // Keep the DOM theme even if the native sync call is unavailable.
-  }
-}
-
-async function bootstrap() {
-  console.info("[startup] bootstrap started");
-  let startupRecovery: StartupRecovery | null;
-  let theme: ThemeMode = window.matchMedia("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
-
-  try {
-    const recoveryCall = invoke<StartupRecovery | null>("startup_recovery");
-    const recovery = await withTimeout("startup_recovery", recoveryCall);
-    startupRecovery = recovery === timedOut ? null : recovery;
-    if (recovery === timedOut) {
-      // The app mounts without the recovery screen. If the late answer gives
-      // a recovery, the database did not open: load the page again, so that
-      // the mount shows the recovery screen and the stores do not start.
-      void recoveryCall.then(
-        (late) => {
-          if (late) {
-            console.warn("[startup] startup_recovery gave a recovery after the mount; reload");
-            window.location.reload();
-          }
-        },
-        () => undefined,
-      );
-    }
-  } catch {
-    startupRecovery = null;
-  }
-
-  try {
-    const hintCall = invoke<string>("theme_hint");
-    const hint = await withTimeout("theme_hint", hintCall);
-    if (hint === timedOut) {
-      // Apply a late hint when it comes. applyTheme ignores it if a native or
-      // portal theme came first.
-      void hintCall.then(
-        (late) => {
-          const lateTheme = themeFromHint(late);
-          if (lateTheme) {
-            void applyTheme(lateTheme, "bootstrap");
-          }
-        },
-        () => undefined,
-      );
-    } else {
-      theme = themeFromHint(hint) ?? theme;
-    }
-  } catch {
-    // Keep the webview media query when the backend hint is unavailable.
-  }
-
-  await applyTheme(theme, "bootstrap");
-
-  console.info("[startup] mount started");
-  createApp(App, { startupRecovery }).use(createPinia()).use(router).use(i18n).mount("#app");
-  console.info("[startup] mount completed");
-
-  try {
-    await getCurrentWindow().onThemeChanged(({ payload }) => {
-      if (payload === "dark" || payload === "light") {
-        void applyTheme(payload, "native");
+  async start(again = false) {
+    if (this.stopped || this.starting) return;
+    this.starting = again;
+    const generation = ++this.generation;
+    this.status.value = { state: LoadState.Loading, error: null, recovery: null };
+    try {
+      const status = await this.call<StartupStatus>(again ? "startup_start" : "startup_status");
+      if (this.stopped || generation !== this.generation) return;
+      this.status.value = status;
+      if (again || status.state === LoadState.Loading) {
+        const outcome = await this.call<StartupStatus>("startup_wait");
+        if (this.stopped || generation !== this.generation) return;
+        this.status.value = outcome;
       }
-    });
-  } catch {
-    // Keep the initial theme if the native theme listener is unavailable.
+    } catch (error) {
+      if (this.stopped || generation !== this.generation) return;
+      this.status.value = { state: LoadState.Failed, error: String(error), recovery: null };
+    } finally {
+      if (generation === this.generation) this.starting = false;
+    }
   }
 
-  const unlistenTheme = await listen<string>("theme://changed", (event) => {
-    if (event.payload === "dark" || event.payload === "light" || event.payload === "system") {
-      void applyTheme(event.payload, "portal");
-    }
-  });
-
-  window.addEventListener("beforeunload", () => {
-    unlistenTheme();
-  });
+  stop() {
+    this.stopped = true;
+    this.generation++;
+  }
 }
 
-void bootstrap();
+class ThemeService {
+  private stopped = false;
+  private generation = 0;
+  private mode: ThemeMode = ThemeMode.System;
+  private pending: ThemeMode | null = null;
+  private syncing = false;
+  private readonly cleanup: UnlistenFn[] = [];
+  private readonly call: typeof invoke;
+  private readonly events: typeof listen;
+  private readonly media: MediaQueryList;
+  private systemTheme: ThemeMode | null = null;
+
+  constructor(call: typeof invoke, events: typeof listen, media: MediaQueryList) {
+    this.call = call;
+    this.events = events;
+    this.media = media;
+  }
+
+  start() {
+    this.apply(ThemeMode.System);
+    this.media.addEventListener("change", this.receiveMedia);
+    this.cleanup.push(() => this.media.removeEventListener("change", this.receiveMedia));
+    void this.register(this.events<string>("theme://changed", ({ payload }) => this.receive(payload)));
+    void this.register(this.events<string>("theme://system", ({ payload }) => {
+      if (payload !== ThemeMode.Dark && payload !== ThemeMode.Light && payload !== ThemeMode.System) return;
+      this.systemTheme = payload === ThemeMode.System ? null : payload;
+      if (this.mode === ThemeMode.System) this.apply(ThemeMode.System);
+    }));
+  }
+
+  readStored() {
+    const generation = this.generation;
+    void this.call<string>("get_theme_mode").then((hint) => {
+      if (!this.stopped && generation === this.generation) this.receive(hint);
+    }).catch(() => undefined);
+  }
+
+  private async register(subscription: Promise<UnlistenFn>) {
+    try {
+      const stop = await subscription;
+      if (this.stopped) stop();
+      else this.cleanup.push(stop);
+    } catch {
+      // Optional theme events do not stop startup.
+    }
+  }
+
+  private receiveMedia = () => {
+    this.systemTheme = null;
+    if (this.mode === ThemeMode.System) this.apply(ThemeMode.System);
+  };
+
+  private receive(value: string | null) {
+    if (value === ThemeMode.Dark || value === ThemeMode.Light || value === ThemeMode.System) {
+      this.generation++;
+      this.apply(value);
+    }
+  }
+
+  private apply(mode: ThemeMode) {
+    if (this.stopped) return;
+    this.mode = mode;
+    const theme = mode === ThemeMode.System ? (this.systemTheme ?? (this.media.matches ? ThemeMode.Dark : ThemeMode.Light)) : mode;
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.colorScheme = theme;
+    document.body.setAttribute("data-theme", theme);
+    document.body.style.colorScheme = theme;
+    this.pending = theme;
+    void this.sync();
+  }
+
+  private async sync() {
+    if (this.syncing) return;
+    this.syncing = true;
+    try {
+      while (!this.stopped && this.pending !== null) {
+        const theme = this.pending;
+        this.pending = null;
+        try {
+          await this.call("sync_native_theme", { theme });
+        } catch {
+          // The DOM theme remains usable when native theme sync fails.
+        }
+      }
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  stop() {
+    this.stopped = true;
+    this.generation++;
+    this.pending = null;
+    for (const stop of this.cleanup.splice(0)) stop();
+  }
+}
+
+const startup = new StartupService(invoke);
+const theme = new ThemeService(invoke, listen, window.matchMedia("(prefers-color-scheme: dark)"));
+theme.start();
+const stopThemeRead = watch(startup.status, (status) => {
+  if (status.state === LoadState.Ready) theme.readStored();
+});
+const app = createApp({ render: () => h(App, { startup: startup.status.value, onStart: () => { void startup.start(true); } }) });
+app.use(createPinia()).use(router).use(i18n).mount("#app");
+void startup.start();
+function stop() {
+  stopThemeRead();
+  startup.stop();
+  theme.stop();
+  app.unmount();
+  window.removeEventListener("beforeunload", stop);
+}
+window.addEventListener("beforeunload", stop);
+if (import.meta.hot) import.meta.hot.dispose(stop);

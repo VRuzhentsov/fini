@@ -26,6 +26,6 @@ pub use diesel_db_data_source::DieselDbDataSource;
 pub use loro_space_doc_data_source::LoroSpaceDocDataSource;
 pub use quest_repository::QuestRepository;
 pub use reminder_repository::ReminderRepository;
-pub use space_doc_data_source::SpaceDocDataSource;
+pub use space_doc_data_source::{SpaceDocDataSource, SpaceDocScope, SpaceLoadState, SpaceStatus};
 pub use space_mapping_repository::SpaceMappingRepository;
 pub use space_repository::SpaceRepository;

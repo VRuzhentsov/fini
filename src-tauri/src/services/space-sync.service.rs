@@ -202,12 +202,16 @@ pub struct SpaceSyncService {
     /// them: the primary first (ADR-0007).
     channel_order: Mutex<HashMap<String, [ChannelKind; 2]>>,
     keeper_started: Once,
+    stopping: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "ui-plane")]
+    keeper_tasks: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     /// Set when the webview starts to load its page. On Android the
     /// Activity context that the Bluetooth adapter and the foreground
     /// service need exists only from then on.
     activity_up: std::sync::atomic::AtomicBool,
     sessions: Mutex<Sessions>,
     comparison_lock: Mutex<()>,
+    local_writes: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     comparison_requested: std::sync::atomic::AtomicBool,
     edited_at: Mutex<Option<Instant>>,
     cli_rows: Mutex<Option<LocalRows>>,
@@ -245,9 +249,7 @@ impl SpaceSyncService {
             network,
             bluetooth,
         } = input;
-        quests.move_stored_quest_references()?;
         let cli_rows = Self::local_rows(&spaces)?;
-        let cli_state = state::SpaceState::get(docs.as_ref(), &reminders)?;
         Ok(Arc::new_cyclic(|me| Self {
             identity,
             docs,
@@ -265,13 +267,17 @@ impl SpaceSyncService {
             compared_at: Mutex::new(None),
             channel_order: Mutex::new(HashMap::new()),
             keeper_started: Once::new(),
+            stopping: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "ui-plane")]
+            keeper_tasks: Mutex::new(Vec::new()),
             activity_up: std::sync::atomic::AtomicBool::new(false),
             sessions: Mutex::new(Sessions::default()),
             comparison_lock: Mutex::new(()),
+            local_writes: Mutex::new(BTreeMap::new()),
             comparison_requested: std::sync::atomic::AtomicBool::new(true),
             edited_at: Mutex::new(None),
             cli_rows: Mutex::new(Some(cli_rows)),
-            cli_before: Mutex::new(Some(cli_state)),
+            cli_before: Mutex::new(None),
         }))
     }
 
@@ -344,9 +350,9 @@ impl SpaceSyncService {
     pub fn start(&self) {
         self.keeper_started.call_once(|| {
             let space_sync = self.arc();
-            tauri::async_runtime::spawn(async move { space_sync.start_keeper().await });
+            self.start_task(async move { space_sync.start_keeper().await });
             let space_sync = self.arc();
-            tauri::async_runtime::spawn(async move { space_sync.receive_events().await });
+            self.start_task(async move { space_sync.receive_events().await });
         });
     }
 
@@ -371,11 +377,8 @@ impl SpaceSyncService {
             tokio::time::sleep(KEEPER_SETTLE).await;
             // The tick is blocking (SQLite and the sessions it starts), so it
             // runs off the async workers.
-            let space_sync = self.clone();
-            match tokio::task::spawn_blocking(move || space_sync.compare()).await {
-                Ok(Err(err)) => log::warn!("[space_sync][keeper] tick failed: {err}"),
-                Err(err) => log::warn!("[space_sync][keeper] tick task failed: {err}"),
-                Ok(Ok(_)) => {}
+            if let Err(err) = tokio::task::block_in_place(|| self.compare()) {
+                log::warn!("[space_sync][keeper] tick failed: {err}");
             }
         }
     }
@@ -456,6 +459,9 @@ impl SpaceSyncService {
             let Ok(mut sessions) = self.sessions.lock() else {
                 return false;
             };
+            if self.check_running().is_err() {
+                return false;
+            }
             let key = (peer_device_id.to_string(), kind);
             if sessions.running.contains_key(&key) {
                 return false;
@@ -1052,7 +1058,9 @@ impl SpaceSyncService {
 
     /// Compare vectors independently of the selected quest values.
     pub fn compare(&self) -> Result<SpaceSyncComparison, String> {
+        self.check_running()?;
         let _comparison = self.comparison_lock.lock().map_err(|e| e.to_string())?;
+        self.check_running()?;
         if let Ok(mut at) = self.compared_at.lock() {
             *at = Some(Instant::now());
         }
@@ -1075,6 +1083,7 @@ impl SpaceSyncService {
             )
         };
         for (peer, space, bytes) in vectors {
+            self.check_running()?;
             if !self.mappings.is_active(&peer, &space)? {
                 continue;
             }
@@ -1111,6 +1120,7 @@ impl SpaceSyncService {
             }
         }
         for (peer, space, bytes) in updates {
+            self.check_running()?;
             if !self.mappings.is_active(&peer, &space)? {
                 continue;
             }
@@ -1198,8 +1208,20 @@ impl SpaceSyncService {
     /// A failed pass retains its previous values for the next call.
     pub fn compare_cli_updates(&self) -> Result<Vec<String>, String> {
         let _comparison = self.comparison_lock.lock().map_err(|e| e.to_string())?;
+        self.check_running()?;
         let mut previous_rows = self.cli_rows.lock().map_err(|e| e.to_string())?;
         let mut pending = self.cli_before.lock().map_err(|e| e.to_string())?;
+        let next_rows = Self::local_rows(&self.spaces)?;
+        if let Some((rows, _)) = previous_rows.as_ref() {
+            for (id, _) in rows {
+                if !next_rows.0.iter().any(|(next, _)| next == id) {
+                    self.docs.release_space(id);
+                }
+            }
+        }
+        for (id, _) in &next_rows.0 {
+            self.docs.space_status(id)?;
+        }
         if pending.is_none() {
             let mut before = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
             if let Some((_, reminders)) = previous_rows.as_ref() {
@@ -1380,6 +1402,7 @@ impl SpaceSyncService {
             .comparison_lock
             .lock()
             .map_err(|error| error.to_string())?;
+        self.check_running()?;
         let order_before: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         let before = state::SpaceState::get(self.docs.as_ref(), &self.reminders)?;
         let result = write();
@@ -1532,6 +1555,7 @@ impl SpaceSyncService {
             .comparison_lock
             .lock()
             .map_err(|error| error.to_string())?;
+        self.check_running()?;
         let order_before: BTreeMap<_, _> = Self::local_rows(&self.spaces)?.0.into_iter().collect();
         if mapping::is_builtin_space_id(&remote_space_id) {
             return Err("expected a custom space id".to_string());

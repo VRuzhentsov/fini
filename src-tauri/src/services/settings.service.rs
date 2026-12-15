@@ -1,19 +1,15 @@
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
-#[cfg(all(feature = "ui-plane", target_os = "linux"))]
-use std::thread;
 
 use crate::models::{Setting, UpsertSettingInput};
 use crate::schema::settings;
-#[cfg(all(feature = "ui-plane", target_os = "linux"))]
-use crate::services::db::DbPool;
 use crate::utils::text::{bool_to_str, parse_bool};
 #[cfg(all(feature = "ui-plane", target_os = "linux"))]
 use gtk::prelude::GtkSettingsExt;
-#[cfg(feature = "ui-plane")]
-use tauri::{AppHandle, Theme};
 #[cfg(all(feature = "ui-plane", target_os = "linux"))]
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
+#[cfg(feature = "ui-plane")]
+use tauri::{AppHandle, Manager, Theme};
 
 const THEME_KEY: &str = "theme";
 const AUTO_UPDATE_ENABLED_KEY: &str = "automatic_updates_enabled";
@@ -143,134 +139,109 @@ fn apply_gtk_theme(_theme_hint: &str) {}
 
 #[cfg(feature = "ui-plane")]
 pub fn apply_native_theme(app: &AppHandle, theme_hint: &str) {
-    let runner = app.clone();
-    let app = app.clone();
-    let theme_hint = theme_hint.to_string();
-
-    let _ = runner.run_on_main_thread(move || {
-        app.set_theme(native_theme(&theme_hint));
-        apply_gtk_theme(&theme_hint);
-    });
+    if let Err(error) = app.state::<NativeTheme>().apply(app, theme_hint, None) {
+        log::warn!("[theme] cannot apply native theme: {error}");
+    }
 }
 
-#[cfg(all(feature = "ui-plane", target_os = "linux"))]
-pub fn spawn_theme_watcher(app: &AppHandle) {
-    let app = app.clone();
-    thread::spawn(move || {
-        use zbus::blocking::{Connection, MessageIterator};
-        use zbus::message::Type;
-        use zbus::MatchRule;
+#[cfg(feature = "ui-plane")]
+#[derive(Default)]
+pub struct NativeTheme {
+    revision: std::sync::atomic::AtomicU64,
+}
 
-        let Some(conn) = Connection::session().ok() else {
-            eprintln!("[theme] failed to connect to session bus");
-            return;
+#[cfg(feature = "ui-plane")]
+impl NativeTheme {
+    fn apply(
+        &self,
+        app: &AppHandle,
+        theme: &str,
+        complete: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), String> {
+        let revision = self
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let runner = app.clone();
+        let app = app.clone();
+        let theme = theme.to_string();
+        runner
+            .run_on_main_thread(move || {
+                if app
+                    .state::<NativeTheme>()
+                    .revision
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == revision
+                {
+                    app.set_theme(native_theme(&theme));
+                    apply_gtk_theme(&theme);
+                }
+                if let Some(complete) = complete {
+                    let _ = complete.send(());
+                }
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn sync(&self, app: &AppHandle, theme: &str) -> Result<(), String> {
+        let (complete, applied) = tokio::sync::oneshot::channel();
+        self.apply(app, theme, Some(complete))?;
+        applied.await.map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "linux")]
+    fn publish_system(&self, app: &AppHandle, value: zvariant::OwnedValue) {
+        let theme = match u32::try_from(value).ok() {
+            Some(1) => ThemeMode::Dark,
+            Some(2) => ThemeMode::Light,
+            _ => ThemeMode::System,
         };
+        let _ = app.emit("theme://system", theme.as_str());
+    }
 
-        let rule = match MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender("org.freedesktop.portal.Desktop")
-            .and_then(|rule| rule.interface("org.freedesktop.portal.Settings"))
-            .and_then(|rule| rule.member("SettingChanged"))
-            .and_then(|rule| rule.add_arg("org.freedesktop.appearance"))
-            .and_then(|rule| rule.add_arg("color-scheme"))
-        {
-            Ok(rule) => rule.build(),
-            Err(e) => {
-                eprintln!("[theme] failed to build match rule: {e}");
-                return;
+    #[cfg(target_os = "linux")]
+    pub async fn watch_system(app: AppHandle) {
+        use futures_util::StreamExt;
+
+        let result = async {
+            let connection = zbus::Connection::session().await?;
+            let proxy = zbus::Proxy::new(
+                &connection,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+            )
+            .await?;
+            let mut events = proxy.receive_signal("SettingChanged").await?;
+            let value: zvariant::OwnedValue = proxy
+                .call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
+                .await?;
+            app.state::<NativeTheme>().publish_system(&app, value);
+            while let Some(event) = events.next().await {
+                let Ok((namespace, key, value)) =
+                    event
+                        .body()
+                        .deserialize::<(String, String, zvariant::OwnedValue)>()
+                else {
+                    continue;
+                };
+                if namespace == "org.freedesktop.appearance" && key == "color-scheme" {
+                    app.state::<NativeTheme>().publish_system(&app, value);
+                }
             }
-        };
-
-        let iter = match MessageIterator::for_match_rule(rule, &conn, Some(8)) {
-            Ok(iter) => iter,
-            Err(e) => {
-                eprintln!("[theme] failed to subscribe to portal changes: {e}");
-                return;
-            }
-        };
-
-        for message in iter {
-            let Ok(message) = message else {
-                continue;
-            };
-
-            let Ok((namespace, key, value)) = message
-                .body()
-                .deserialize::<(String, String, zvariant::OwnedValue)>()
-            else {
-                continue;
-            };
-
-            if namespace != "org.freedesktop.appearance" || key != "color-scheme" {
-                continue;
-            }
-
-            let theme = match u32::try_from(value).ok() {
-                Some(1) => "dark",
-                Some(2) => "light",
-                _ => "system",
-            };
-
-            let mode = {
-                let db = app.state::<DbPool>();
-                let mut conn = db.connection();
-                theme_mode(&mut conn).unwrap_or(ThemeMode::System)
-            };
-
-            if mode == ThemeMode::System {
-                apply_native_theme(&app, theme);
-                let _ = app.emit("theme://changed", theme);
-            }
+            Ok::<(), zbus::Error>(())
         }
-    });
-}
-
-#[cfg(all(feature = "ui-plane", not(target_os = "linux")))]
-pub fn spawn_theme_watcher(_app: &AppHandle) {}
-
-#[cfg(target_os = "linux")]
-fn portal_color_scheme() -> Option<u32> {
-    use zbus::blocking::{Connection, Proxy};
-    use zvariant::OwnedValue;
-
-    let conn = Connection::session().ok()?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-    )
-    .ok()?;
-
-    let value: OwnedValue = proxy
-        .call("ReadOne", &("org.freedesktop.appearance", "color-scheme"))
-        .ok()?;
-
-    u32::try_from(value).ok()
+        .await;
+        if let Err(error) = result {
+            log::warn!("[theme] cannot receive system theme: {error}");
+        }
+    }
 }
 
 pub fn theme_hint(conn: &mut SqliteConnection) -> String {
-    let mode = theme_mode(conn).unwrap_or(ThemeMode::System);
-
-    match mode {
-        ThemeMode::Light => "light".to_string(),
-        ThemeMode::Dark => "dark".to_string(),
-        ThemeMode::System => {
-            #[cfg(target_os = "linux")]
-            {
-                match portal_color_scheme() {
-                    Some(1) => "dark".to_string(),
-                    Some(2) => "light".to_string(),
-                    _ => "system".to_string(),
-                }
-            }
-
-            #[cfg(not(target_os = "linux"))]
-            {
-                "system".to_string()
-            }
-        }
-    }
+    theme_mode(conn)
+        .unwrap_or(ThemeMode::System)
+        .as_str()
+        .to_string()
 }
 
 #[cfg(test)]

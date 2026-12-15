@@ -1,15 +1,19 @@
+#[cfg(any(feature = "ui-plane", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(feature = "ui-plane")]
+use crate::commands::ReadyState as State;
 #[cfg(any(feature = "ui-plane", test))]
 use crate::models::{NotificationSnooze, QuestOccurrence};
 #[cfg(any(feature = "ui-plane", test))]
 use std::collections::{HashMap, HashSet};
 #[cfg(any(feature = "ui-plane", test))]
 use std::sync::Mutex;
+#[cfg(any(feature = "ui-plane", test))]
+use tauri::AppHandle;
 #[cfg(all(any(feature = "ui-plane", test), not(mobile)))]
 use tauri::Manager;
-#[cfg(any(feature = "ui-plane", test))]
-use tauri::{AppHandle, State};
 
 use crate::models::{CreateReminderInput, Quest, Reminder, UpdateReminderInput};
 use crate::repositories::{QuestRepository, ReminderRepository, SpaceDocDataSource};
@@ -23,9 +27,15 @@ pub struct ReminderService {
     quests: Arc<QuestRepository>,
     docs: Arc<dyn SpaceDocDataSource>,
     #[cfg(any(feature = "ui-plane", test))]
+    stopped: Arc<AtomicBool>,
+    #[cfg(any(feature = "ui-plane", test))]
+    operations: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    #[cfg(any(feature = "ui-plane", test))]
+    space_ids: Vec<String>,
+    #[cfg(any(feature = "ui-plane", test))]
     pool: DbPool,
     #[cfg(any(feature = "ui-plane", test))]
-    imported_notifications: Mutex<HashMap<String, ImportedNotifications>>,
+    imported_notifications: Arc<Mutex<HashMap<String, ImportedNotifications>>>,
 }
 
 /// Accepted device rows and the document state that gave them their target.
@@ -62,7 +72,48 @@ impl ImportedNotifications {
     }
 }
 
+/// Keeps reminder command and callback storage open until the operation returns.
+#[cfg(any(feature = "ui-plane", test))]
+pub(crate) struct ReminderOperation {
+    operations: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+#[cfg(any(feature = "ui-plane", test))]
+impl Drop for ReminderOperation {
+    fn drop(&mut self) {
+        let (operations, completed) = self.operations.as_ref();
+        let mut count = operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count -= 1;
+        completed.notify_all();
+    }
+}
+
 impl ReminderService {
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn scoped(&self, ids: &[String]) -> Result<Self, String> {
+        let quests = Arc::new(self.quests.scoped(ids)?);
+        let docs: Arc<dyn SpaceDocDataSource> = if ids.is_empty() {
+            self.docs.clone()
+        } else {
+            Arc::new(crate::repositories::SpaceDocScope::new(
+                self.docs.clone(),
+                ids.to_vec(),
+            ))
+        };
+        Ok(Self {
+            reminders: Arc::new(self.reminders.new_scope(docs.clone())),
+            quests,
+            docs,
+            pool: self.pool.clone(),
+            stopped: self.stopped.clone(),
+            operations: self.operations.clone(),
+            space_ids: ids.to_vec(),
+            imported_notifications: self.imported_notifications.clone(),
+        })
+    }
+
     pub fn new(
         reminders: Arc<ReminderRepository>,
         quests: Arc<QuestRepository>,
@@ -76,10 +127,61 @@ impl ReminderService {
             quests,
             docs,
             #[cfg(any(feature = "ui-plane", test))]
+            stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(feature = "ui-plane", test))]
+            operations: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            #[cfg(any(feature = "ui-plane", test))]
+            space_ids: Vec::new(),
+            #[cfg(any(feature = "ui-plane", test))]
             pool,
             #[cfg(any(feature = "ui-plane", test))]
-            imported_notifications: Mutex::new(HashMap::new()),
+            imported_notifications: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn stop(&self) {
+        let _operations = self
+            .operations
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn start_operation(&self) -> Result<ReminderOperation, String> {
+        let mut count = self
+            .operations
+            .0
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        *count += 1;
+        Ok(ReminderOperation {
+            operations: self.operations.clone(),
+        })
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn shutdown(&self) {
+        self.stop();
+        let (operations, completed) = self.operations.as_ref();
+        let mut count = operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count != 0 {
+            count = completed
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(any(feature = "ui-plane", test))]
+    pub fn is_running(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
     }
 
     /// Exclude notification updates until the accepted import rows have an owner.
@@ -191,6 +293,7 @@ impl ReminderService {
     }
 
     /// The CLI changes rows only. A deleted stored key keeps its rows.
+    #[cfg(any(feature = "cli-plane", test))]
     pub fn update_reminders(&self, quest_id: &str) -> Result<(), String> {
         match self.reminder_target(quest_id)? {
             Some(_) => self.update_due_reminder(quest_id).map(|_| ()),
@@ -242,6 +345,7 @@ impl ReminderService {
             .collect())
     }
 
+    #[cfg(any(feature = "cli-plane", test))]
     pub fn create(&self, input: CreateReminderInput) -> Result<Reminder, String> {
         self.quests.get(&input.quest_id)?;
         let reminder = self.reminders.create(input)?;
@@ -305,6 +409,15 @@ impl ReminderService {
 
     #[cfg(any(feature = "ui-plane", test))]
     pub(crate) fn import_notification_data(&self, app: &AppHandle) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        if !self.space_ids.is_empty() {
+            for id in &self.space_ids {
+                self.docs.compare_space_files(id)?;
+            }
+            return Ok(());
+        }
         #[cfg(not(mobile))]
         {
             use crate::services::space_sync_service::SpaceSyncService;
@@ -376,6 +489,11 @@ impl ReminderService {
     ) -> Result<Option<(Quest, crate::models::Space)>, String> {
         use crate::models::{parse_period_key, RepeatingQuest};
 
+        if self.space_ids.is_empty() {
+            return self
+                .scoped(std::slice::from_ref(&target.space_id))?
+                .notification_target(app, expected, target);
+        }
         self.import_notification_data(app)?;
         let current = self.reminders.get(&expected.id)?;
         if current.quest_id != expected.quest_id
@@ -454,13 +572,15 @@ impl ReminderService {
         captured: &[Reminder],
         kept_ids: &HashSet<&str>,
     ) -> Result<(), String> {
+        let rows = self.reminders.stored_reminders(quest_id)?;
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
         // Timer ids survive a CLI removal of the corresponding reminder row.
         let mut ids: HashSet<String> = notification::cancel_quest_timers(app, quest_id)
             .into_iter()
             .collect();
-        // Read device rows before a quest read can delete rows for an absent quest.
-        let rows = self.reminders.stored_reminders(quest_id);
-        for reminder in captured.iter().chain(rows.as_deref().unwrap_or_default()) {
+        for reminder in captured.iter().chain(&rows) {
             self.cancel_scheduled(app, reminder);
             ids.insert(reminder.id.clone());
         }
@@ -470,7 +590,7 @@ impl ReminderService {
                 notification::cancel_snooze(&mut conn, app, &id);
             }
         }
-        rows.map(|_| ())
+        Ok(())
     }
 
     #[cfg(any(feature = "ui-plane", test))]
@@ -481,6 +601,17 @@ impl ReminderService {
         captured: &[Reminder],
         notification_order: Option<u64>,
     ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        // A complete read must prove identity-wide deletion before cancellation.
+        if self
+            .docs
+            .get_quest(quest_id)?
+            .is_some_and(|quest| quest.deleted_at.is_none() && quest.moved_to.is_none())
+        {
+            return self.schedule_notification_rows(app, quest_id, notification_order);
+        }
         let mut imports = self
             .imported_notifications
             .lock()
@@ -524,6 +655,26 @@ impl ReminderService {
         quest_id: &str,
         notification_order: Option<u64>,
     ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        // Read the target and its rows before cancellation. A read error keeps timers.
+        let target = self.reminder_target(quest_id)?;
+        let stored = self.docs.get_quest(quest_id)?;
+        let space = target
+            .as_ref()
+            .map(|_| {
+                self.quests
+                    .get_quest_space(quest_id)
+                    .map(|(_, space)| space)
+            })
+            .transpose()?;
+        let rows = if target.is_some() {
+            self.update_due_reminder(quest_id)?;
+            self.reminders.list(quest_id)?
+        } else {
+            Vec::new()
+        };
         let mut imports = self
             .imported_notifications
             .lock()
@@ -538,6 +689,9 @@ impl ReminderService {
             .iter()
             .map(|(row, _, _)| row.reminder_id.as_str())
             .collect();
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
         self.cancel_notification_rows(app, quest_id, &[], &kept_ids)?;
         for (row, reminder, quest) in &snoozes {
             self.reminders
@@ -549,20 +703,17 @@ impl ReminderService {
                 row.fire_at_utc.clone(),
             );
         }
-        let Some(quest) = self.reminder_target(quest_id)? else {
-            if !snoozes.is_empty()
-                || self
-                    .docs
-                    .get_quest(quest_id)?
-                    .is_none_or(|quest| quest.deleted_at.is_some())
-            {
+        let Some(quest) = target else {
+            if !snoozes.is_empty() || stored.is_none_or(|quest| quest.deleted_at.is_some()) {
                 return Ok(());
             }
             return self.delete_quest_reminders(quest_id);
         };
-        let (_, space) = self.quests.get_quest_space(quest_id)?;
-        self.update_due_reminder(quest_id)?;
-        for reminder in self.reminders.list(quest_id)? {
+        let space = space.ok_or("reminder space is absent")?;
+        for reminder in rows {
+            if !self.is_running() {
+                return Err("reminder service is stopped".into());
+            }
             if kept_ids.contains(reminder.id.as_str()) {
                 continue;
             }
@@ -584,6 +735,9 @@ impl ReminderService {
         row: &Reminder,
         snoozed: bool,
     ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
         let Some(stored) = self.docs.get_quest(&row.quest_id)? else {
             return self.cancel_quest_notifications(app, &row.quest_id);
         };
@@ -630,6 +784,9 @@ impl ReminderService {
         if target.is_none() {
             return self.delete_reminders(app, &reminder.quest_id);
         }
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
         notification::cancel_timer(app, &reminder.id);
         if let Some(id) = &reminder.scheduled_notification_id {
             notification::cancel_reminder(app, id);
@@ -670,7 +827,17 @@ impl ReminderService {
         &self,
         app: &AppHandle,
         expected: &Reminder,
+        target: &Quest,
     ) -> Result<(), String> {
+        if !self.is_running() {
+            return Err("reminder service is stopped".into());
+        }
+        if self.space_ids.is_empty() {
+            return self
+                .scoped(std::slice::from_ref(&target.space_id))?
+                .schedule_next_reminder(app, expected, target);
+        }
+        self.import_notification_data(app)?;
         let reminder = self.reminders.get(&expected.id)?;
         if reminder.quest_id != expected.quest_id
             || reminder.kind != expected.kind
@@ -722,9 +889,7 @@ impl ReminderService {
         input: UpdateReminderInput,
     ) -> Result<Reminder, String> {
         let existing = self.get(id)?;
-        self.cancel_scheduled(app, &existing);
         self.update(id, input)?;
-        self.cancel_quest_notifications(app, &existing.quest_id)?;
         self.schedule_reminders(app, &existing.quest_id)?;
         self.shown_reminder(self.reminders.get(id)?)
     }
@@ -738,6 +903,113 @@ impl ReminderService {
         self.delete(id)
     }
 
+    /// Reconcile readable sources independently. An unavailable source proves no absence.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn reconcile_sources(&self, app: &AppHandle) -> Result<(), String> {
+        use diesel::prelude::*;
+        use std::collections::BTreeMap;
+        let mut selected = BTreeMap::<String, Quest>::new();
+        let mut complete = true;
+        for id in self.quests.local_space_ids()? {
+            if !self.is_running() {
+                return Ok(());
+            }
+            let rows = self
+                .docs
+                .compare_space_files(&id)
+                .and_then(|()| self.docs.list_quests(&id));
+            match rows {
+                Ok(rows) => {
+                    for quest in rows {
+                        let replace = selected.get(&quest.id).is_none_or(|old| {
+                            (
+                                quest.moved_to.is_none(),
+                                quest.deleted_at.is_some(),
+                                quest.space_id.as_bytes(),
+                            ) < (
+                                old.moved_to.is_none(),
+                                old.deleted_at.is_some(),
+                                old.space_id.as_bytes(),
+                            )
+                        });
+                        if replace {
+                            selected.insert(quest.id.clone(), quest);
+                        }
+                    }
+                }
+                Err(error) => {
+                    complete = false;
+                    log::warn!("[reconciler] space {id} is unavailable; keep its device rows and timers: {error}");
+                }
+            }
+        }
+        if !self.is_running() {
+            return Ok(());
+        }
+        let snoozes = crate::schema::notification_snoozes::table
+            .select(NotificationSnooze::as_select())
+            .load::<NotificationSnooze>(&mut *self.pool.connection())
+            .map_err(|error| error.to_string())?;
+        let snoozed = snoozes
+            .iter()
+            .map(|row| row.reminder_id.clone())
+            .collect::<HashSet<_>>();
+        for quest in selected.values().filter(|quest| {
+            quest.deleted_at.is_none() && quest.moved_to.is_none() && quest.status == "active"
+        }) {
+            if !self.is_running() {
+                return Ok(());
+            }
+            let scoped = self.scoped(std::slice::from_ref(&quest.space_id))?;
+            let result = (|| {
+                if scoped.reminder_target(&quest.id)?.is_none() {
+                    return Ok(());
+                }
+                scoped.update_due_reminder(&quest.id)?;
+                for row in scoped.reminders.stored_reminders(&quest.id)? {
+                    if !self.is_running() {
+                        return Ok(());
+                    }
+                    scoped.schedule_reminder(app, &row, snoozed.contains(&row.id))?;
+                    for snooze in snoozes.iter().filter(|snooze| snooze.reminder_id == row.id) {
+                        if let Some((reminder, target, _)) = scoped.notification_data(&row.id)? {
+                            notification::schedule_snooze(
+                                app,
+                                reminder,
+                                target,
+                                snooze.fire_at_utc.clone(),
+                            );
+                        }
+                    }
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = result {
+                log::warn!(
+                    "[reconciler] could not schedule quest {}: {error}",
+                    quest.id
+                );
+            }
+        }
+        // Only complete membership permits cancellation for an absent or inactive identity.
+        if complete {
+            for row in self.reminders.all()? {
+                if !self.is_running() {
+                    return Ok(());
+                }
+                let active = selected.get(&row.quest_id).is_some_and(|quest| {
+                    quest.deleted_at.is_none()
+                        && quest.moved_to.is_none()
+                        && quest.status == "active"
+                });
+                if !active || self.reminder_target(&row.quest_id)?.is_none() {
+                    self.schedule_reminder(app, &row, snoozed.contains(&row.id))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Receive domain events from local writes, CLI imports and peers.
     #[cfg(any(feature = "ui-plane", test))]
     pub async fn receive_events(
@@ -748,7 +1020,23 @@ impl ReminderService {
         use crate::models::Event;
         use tokio::sync::broadcast::error::RecvError;
         loop {
+            if !self.is_running() {
+                return;
+            }
             let result = match events.recv().await {
+                Ok(Event::QuestSourceChanged {
+                    quest_id,
+                    space_ids,
+                    notification_order,
+                }) => tokio::task::block_in_place(|| {
+                    let scoped = self.scoped(&space_ids)?;
+                    let live = scoped.reminder_target(&quest_id)?.is_some();
+                    if live {
+                        scoped.schedule_notification_rows(&app, &quest_id, notification_order)
+                    } else {
+                        self.cancel_event_notifications(&app, &quest_id, &[], notification_order)
+                    }
+                }),
                 Ok(Event::RemindersImported { quest_ids }) => {
                     tokio::task::block_in_place(|| {
                         for id in quest_ids {
@@ -803,53 +1091,93 @@ impl ReminderService {
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reminder_list(
-    state: State<Arc<ReminderService>>,
+#[tauri::command(async)]
+pub async fn reminder_list(
+    state: State<'_, Arc<ReminderService>>,
     quest_id: String,
+    space_id: Option<String>,
 ) -> Result<Vec<Reminder>, String> {
-    state.list(&quest_id)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = state.start_operation()?;
+        let state = state.scoped(&space_id.into_iter().collect::<Vec<_>>())?;
+        state.list(&quest_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reminder_create(
+#[tauri::command(async)]
+pub async fn reminder_create(
     app: AppHandle,
-    state: State<Arc<ReminderService>>,
+    state: State<'_, Arc<ReminderService>>,
     input: CreateReminderInput,
+    space_id: Option<String>,
 ) -> Result<Reminder, String> {
-    state.create_quest_reminder(&app, input)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = state.start_operation()?;
+        let state = state.scoped(&space_id.into_iter().collect::<Vec<_>>())?;
+        state.create_quest_reminder(&app, input)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reminder_update(
+#[tauri::command(async)]
+pub async fn reminder_update(
     app: AppHandle,
-    state: State<Arc<ReminderService>>,
+    state: State<'_, Arc<ReminderService>>,
     id: String,
     input: UpdateReminderInput,
+    space_id: Option<String>,
 ) -> Result<Reminder, String> {
-    state.update_scheduled_reminder(&app, &id, input)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = state.start_operation()?;
+        let state = state.scoped(&space_id.into_iter().collect::<Vec<_>>())?;
+        state.update_scheduled_reminder(&app, &id, input)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reminder_cancel_notifications(
+#[tauri::command(async)]
+pub async fn reminder_cancel_notifications(
     app: AppHandle,
-    state: State<Arc<ReminderService>>,
+    state: State<'_, Arc<ReminderService>>,
     quest_id: String,
+    space_id: Option<String>,
 ) -> Result<(), String> {
-    state.cancel_quest_notifications(&app, &quest_id)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = state.start_operation()?;
+        let state = state.scoped(&space_id.into_iter().collect::<Vec<_>>())?;
+        state.cancel_quest_notifications(&app, &quest_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn reminder_delete(
+#[tauri::command(async)]
+pub async fn reminder_delete(
     app: AppHandle,
-    state: State<Arc<ReminderService>>,
+    state: State<'_, Arc<ReminderService>>,
     id: String,
+    space_id: Option<String>,
 ) -> Result<(), String> {
-    state.delete_reminder(&app, &id)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = state.start_operation()?;
+        let state = state.scoped(&space_id.into_iter().collect::<Vec<_>>())?;
+        state.delete_reminder(&app, &id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]

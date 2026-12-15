@@ -1,44 +1,60 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { computed, watch } from "vue";
+import { LoadState, type StartupStatus } from "./utils/loading";
 import IncomingSpaceResolutionDialog from "./components/settings/device/IncomingSpaceResolutionDialog.vue";
 import ToastStack from "./components/ToastStack.vue";
 import ContextMenu from "./components/ContextMenu.vue";
 import SpacePicker from "./components/SpacePicker.vue";
 import { useDeviceStore } from "./stores/device.store";
 import { useSpaceSyncStore } from "./stores/space-sync.store";
+import { useQuestStore } from "./stores/quest";
+import { useSpaceStore } from "./stores/space";
 import { useNotificationActions } from "./composables/useNotificationActions";
 
-type StartupRecovery = {
-  kind: string;
-  title: string;
-  message: string;
-};
+const props = defineProps<{ startup: StartupStatus }>();
+const emit = defineEmits<{ start: [] }>();
+const available = computed(() => props.startup.state === LoadState.Ready && props.startup.recovery === null && props.startup.error === null);
+const renderFlags = computed(() => ({
+  available: available.value,
+  loading: props.startup.state === LoadState.Loading && props.startup.recovery === null,
+}));
+const title = computed(() => props.startup.recovery?.title ?? "Fini cannot start");
+const message = computed(() => props.startup.recovery?.message ?? props.startup.error ?? "Startup did not complete. Start again to continue.");
+function start() { emit("start"); }
 
-const props = defineProps<{
-  startupRecovery?: StartupRecovery | null;
-}>();
-
-const deviceStore = useDeviceStore();
-const spaceSyncStore = useSpaceSyncStore();
-
-useNotificationActions();
-
-onMounted(async () => {
-  if (props.startupRecovery) {
-    return;
+useNotificationActions(available);
+watch(available, async (ready, _, onCleanup) => {
+  if (!ready) return;
+  let active = true;
+  const deviceStore = useDeviceStore();
+  const syncStore = useSpaceSyncStore();
+  const questStore = useQuestStore();
+  const spaceStore = useSpaceStore();
+  onCleanup(() => {
+    active = false;
+    deviceStore.stop();
+    syncStore.stop();
+    questStore.$dispose();
+    spaceStore.$dispose();
+  });
+  try {
+    await deviceStore.hydrate();
+    if (active) void syncStore.start().catch((error) => console.warn("[startup] space sync start failed", error));
+  } catch (error) {
+    console.warn("[startup] device state read failed", error);
   }
-
-  await deviceStore.hydrate();
-  void spaceSyncStore.start();
-});
+}, { immediate: true });
 </script>
 
 <template>
-  <main v-if="startupRecovery" class="recovery-shell">
-    <section class="recovery-panel" role="alert" aria-live="assertive">
-      <p class="recovery-kicker">Fini cannot open this database</p>
-      <h1>{{ startupRecovery.title }}</h1>
-      <p class="recovery-message">{{ startupRecovery.message }}</p>
+  <main v-if="!renderFlags.available" class="grid min-h-screen place-items-center bg-base-100 p-4">
+    <section class="card w-full max-w-xl border border-base-300 bg-base-200 p-6" aria-live="polite">
+      <p v-if="renderFlags.loading" class="flex items-center gap-3" role="status"><span class="loading loading-spinner loading-sm" />Loading Fini…</p>
+      <template v-else>
+        <h1 class="text-xl font-semibold">{{ title }}</h1>
+        <p class="my-4 whitespace-pre-wrap" role="alert">{{ message }}</p>
+        <button type="button" class="btn btn-primary self-start" @click="start">Start again</button>
+      </template>
     </section>
   </main>
   <div v-else class="app-shell">
@@ -96,42 +112,6 @@ html, body, #app {
   color: var(--color-base-content);
   background-color: var(--color-page-bg);
   padding-top: env(safe-area-inset-top);
-}
-
-.recovery-shell {
-  display: grid;
-  min-height: 100vh;
-  padding: 1rem;
-  place-items: center;
-  color: var(--color-base-content);
-  background: var(--color-page-bg);
-}
-
-.recovery-panel {
-  width: min(100%, 42rem);
-  padding: 1.5rem;
-  border: 1px solid color-mix(in srgb, var(--color-error) 35%, transparent);
-  border-radius: 8px;
-  background: var(--color-base-100);
-  box-shadow: var(--shadow-sm);
-}
-
-.recovery-kicker {
-  margin: 0 0 0.5rem;
-  color: var(--color-error);
-  font-size: 0.8125rem;
-  font-weight: 700;
-}
-
-.recovery-panel h1 {
-  margin: 0;
-  font-size: 1.5rem;
-  line-height: 1.2;
-}
-
-.recovery-message {
-  margin: 1rem 0 0;
-  white-space: pre-wrap;
 }
 
 .nav {
