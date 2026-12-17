@@ -30,28 +30,6 @@ has a defect.
   that the state owns gets the state as an argument, and does not keep a
   copy of it.
 
-## App start and stop
-
-The core startup owner publishes `loading`, `ready` or `failed`. It registers
-before background work starts. `startup_status` reads the current result;
-`startup_wait` waits for the retained terminal result. `startup_start` starts
-one new attempt after failure, or joins the current attempt. Starting again preserves
-stored data. Errors can include recovery instructions, such as an unsupported
-database schema. They remain errors, not readiness.
-
-The frontend mounts its loading shell immediately. Business views and their
-stores start only after Ready without an error or recovery instruction.
-Domain commands reject before Ready or after stop; they do not wait in a
-startup command queue. Ready means the required repositories and services
-are published together. Optional theme observation and maintenance do not
-block it. Document loading remains owned by the data source, as described in
-[`data.md`](data.md#per-document-storage).
-
-Background sync and reminders have lifetimes independent of mounted views.
-Stop closes admission first, then waits for owned workers, entered writes
-and reminder callbacks before closing documents. Entered synchronous I/O
-finishes cooperatively; stop does not claim to cancel it immediately.
-
 ## Interfaces
 
 - When two or more objects do the same job, they implement one interface: a
