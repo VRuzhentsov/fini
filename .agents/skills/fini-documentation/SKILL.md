@@ -17,8 +17,10 @@ rules are in `docs/documentation.md`; the STE rules are in `docs/naming.md`.
    If no existing document fits, keep the proposed text in local task storage
    and get the owner's decision before you add a file. A restriction on new
    files does not extend the scope of an existing document.
-   Before you propose a filename, check its words against STE and the glossary.
-   State which words are verified; mark an unchecked word as unverified.
+   Complete the STE and glossary checks before you propose a filename.
+   Propose only names whose words passed those checks. Keep unchecked names
+   out of recommendations. If verification is blocked, report that limit
+   without presenting an unchecked name as a solution.
 3. When you change a README or a companion spec next to the code, move its
    content to the right place in `docs/`, delete it from the code tree, and
    update the links to it.
