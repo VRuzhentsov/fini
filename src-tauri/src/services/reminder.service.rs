@@ -1024,7 +1024,7 @@ impl ReminderService {
                 return;
             }
             let result = match events.recv().await {
-                Ok(Event::QuestSourceChanged {
+                Ok(Event::QuestSourceUpdated {
                     quest_id,
                     space_ids,
                     notification_order,

@@ -95,11 +95,10 @@ const renderFlags = computed(() => ({
       <section v-if="renderFlags.backlog">
         <QuestList :quests="backlog" reorderable />
       </section>
-
-      <section>
-        <NewQuestForm />
-      </section>
     </template>
+    <section>
+      <NewQuestForm />
+    </section>
   </div>
 </template>
 

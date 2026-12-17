@@ -166,7 +166,7 @@ impl super::SpaceSyncService {
             .cloned()
             .collect();
         for quest_id in changed {
-            self.bus.publish(Event::QuestSourceChanged {
+            self.bus.publish(Event::QuestSourceUpdated {
                 quest_id,
                 space_ids: ids.to_vec(),
                 notification_order,

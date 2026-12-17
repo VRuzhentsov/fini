@@ -193,7 +193,20 @@ export function withMove(list: Quest[], move: PendingMove | null): Quest[] {
 }
 
 class QuestQuery {
+  readonly movedSpaces = new Map<string, Map<string, Pick<Quest, "id" | "space_id">>>();
   readonly quests = shallowRef<Quest[]>([]);
+  readonly pendingMove = shallowRef<PendingMove | null>(null);
+  /** The active quests, in their order. A repeating quest is here as its oldest open day. */
+  readonly activeQuests = computed(() =>
+    withMove(
+      this.quests.value.filter((q) => q.status === "active").sort(activeOrder(localDateStr(new Date()))),
+      this.pendingMove.value,
+    ),
+  );
+  /** The completed and abandoned quests and days, newest first (History). */
+  readonly historyQuests = computed(() =>
+    sortHistoryItems(this.quests.value.filter((q) => q.status === "completed" || q.status === "abandoned")),
+  );
   readonly activeQuest = ref<Quest | null>(null);
   readonly loaded = ref(false);
   readonly loading = ref(false);
@@ -218,6 +231,18 @@ class QuestQuery {
     this.rank = rank;
     this.needsFocus = needsFocus;
     this.spaces = spaces;
+  }
+
+  async currentQuestSource(source: Pick<Quest, "id" | "space_id">) {
+    let { id, space_id } = source;
+    await this.writes();
+    let next = this.movedSpaces.get(space_id)?.get(id);
+    while (next) {
+      ({ id, space_id } = next);
+      next = this.movedSpaces.get(space_id)?.get(id);
+    }
+    if (!space_id) throw new Error("Read the quest source before you change a reminder.");
+    return { id, space_id };
   }
 
   async findFocus() {
@@ -303,10 +328,11 @@ class QuestQuery {
 
 export const useQuestStore = defineStore("quest", () => {
   const router = hasInjectionContext() ? inject(routerKey, undefined) : undefined;
+  const spaceStore = useSpaceStore();
   const deletedVisible = computed(() => router?.currentRoute.value.path === "/recently-deleted");
   const query = new QuestQuery(invoke, completeWrites, questId, () => moveGeneration,
-    () => !router || router.currentRoute.value.path === "/main", useSpaceStore());
-  const { quests, activeQuest, loaded, loading, error } = query;
+    () => !router || router.currentRoute.value.path === "/main", spaceStore);
+  const { quests, activeQuests, historyQuests, pendingMove, activeQuest, loaded, loading, error } = query;
   function listQuests(next?: ListQuestsInput) {
     deletedGeneration++;
     deletedLoaded.value = false;
@@ -315,19 +341,7 @@ export const useQuestStore = defineStore("quest", () => {
   }
   const findFocus = query.findFocus.bind(query);
   const startQuests = query.start.bind(query);
-  const pendingMove = shallowRef<PendingMove | null>(null);
-
-  /** The active quests, in their order. A repeating quest is here as its oldest open day. */
-  const activeQuests = computed(() =>
-    withMove(
-      quests.value.filter((q) => q.status === "active").sort(activeOrder(localDateStr(new Date()))),
-      pendingMove.value,
-    ),
-  );
-  /** The completed and abandoned quests and days, newest first (History). */
-  const historyQuests = computed(() =>
-    sortHistoryItems(quests.value.filter((q) => q.status === "completed" || q.status === "abandoned")),
-  );
+  const currentQuestSource = query.currentQuestSource.bind(query);
 
   const deletedQuests = shallowRef<Quest[]>([]);
   const deletedLoaded = ref(false);
@@ -371,13 +385,20 @@ export const useQuestStore = defineStore("quest", () => {
     return questRowKey({ ...quest, id });
   }
 
-  function updateQuestId(id: string, quest: Quest) {
-    movedIds.value = new Map([...movedIds.value, [id, quest.id]]);
+  function updateQuestId(source: Pick<Quest, "id" | "space_id">, quest: Quest, generation: number) {
+    movedIds.value = new Map([...movedIds.value, [source.id, quest.id]]);
+    let moves = query.movedSpaces.get(source.space_id);
+    if (!moves) {
+      moves = new Map();
+      query.movedSpaces.set(source.space_id, moves);
+    }
+    moves.set(source.id, { id: quest.id, space_id: quest.space_id });
+    moveGeneration++;
+    if (generation !== query.generation) return;
     query.cancel();
     deletedGeneration++;
     deletedLoaded.value = false;
     deletedQuests.value = [];
-    moveGeneration++;
     for (const filter of [query.input.filter, deletedInput.filter]) {
       if (filter.quest_ids) filter.quest_ids = filter.quest_ids.map(questId);
     }
@@ -407,7 +428,7 @@ export const useQuestStore = defineStore("quest", () => {
       deletedQuests.value = rows;
       deletedLoaded.value = true;
     }
-    void useSpaceStore().listStatus();
+    void spaceStore.listStatus();
   }
 
   async function listChangedQuests(changes: Map<string, boolean>): Promise<void> {
@@ -488,7 +509,7 @@ export const useQuestStore = defineStore("quest", () => {
   function sourceSpaceId(id: string): string | undefined {
     const current = questId(id);
     const rows = deletedVisible.value ? deletedQuests.value : [...quests.value, ...(activeQuest.value ? [activeQuest.value] : [])];
-    return rows.find((quest) => quest.id === current)?.space_id;
+    return (rows.find((quest) => quest.id === id) ?? rows.find((quest) => quest.id === current))?.space_id;
   }
 
   function requireQuest(id: string): string {
@@ -500,6 +521,7 @@ export const useQuestStore = defineStore("quest", () => {
 
   async function createQuest(input: CreateQuestInput) {
     if (!loaded.value || loading.value || error.value) throw new Error("Read the quest list before you create a quest.");
+    if (!input.space_id || !spaceStore.spaceReady(input.space_id)) throw new Error("Read the target space before you create a quest.");
     const quest = await invoke<Quest>("quest_create", { input });
     return quest;
   }
@@ -513,8 +535,10 @@ export const useQuestStore = defineStore("quest", () => {
     const write = moveWrite.then(async () => {
       if (generation !== query.generation) throw new Error("The quest list changed. Read it before you start again.");
       id = questId(id);
-      const quest = await invoke<Quest>("quest_update", { id, input, spaceId: sourceSpaceId(id) ?? spaceId });
-      if (quest.id !== id && generation === query.generation) updateQuestId(id, quest);
+      if (input.space_id && !spaceStore.spaceReady(input.space_id)) throw new Error("Read the target space before you move a quest.");
+      const source = { id, space_id: sourceSpaceId(id) ?? spaceId };
+      const quest = await invoke<Quest>("quest_update", { id, input, spaceId: source.space_id });
+      if (quest.id !== id) updateQuestId(source, quest, generation);
       return quest;
     });
     moveWrite = write.catch(() => undefined);
@@ -579,10 +603,17 @@ export const useQuestStore = defineStore("quest", () => {
   }
 
   async function setFocus(id: string, source: string | null = requireQuest(id)) {
-    await completeWrites();
-    const spaceId = source === null ? sourceSpaceId(id) : requireQuest(id);
-    const quest = await invoke<Quest>("quest_set_focus", { id: questId(id), spaceId });
-    await listQuests();
+    const generation = query.generation;
+    const view = router?.currentRoute.value;
+    const deletedRead = deletedGeneration;
+    const liveView = !router || ["/main", "/quests", "/history"].includes(view!.path);
+    const spaceId = source === null ? sourceSpaceId(id) ?? null : source;
+    const current = spaceId === null
+      ? { id: await currentQuestId(id), space_id: null }
+      : await currentQuestSource({ id, space_id: spaceId });
+    const quest = await invoke<Quest>("quest_set_focus", { id: current.id, spaceId: current.space_id });
+    if (liveView && generation === query.generation && deletedRead === deletedGeneration &&
+      view === router?.currentRoute.value && !deletedVisible.value && !deletedLoaded.value) await listQuests();
     return quest;
   }
 
@@ -620,6 +651,6 @@ export const useQuestStore = defineStore("quest", () => {
     quests, activeQuests, historyQuests, activeQuest, deletedQuests, deletedLoaded, loaded, loading, error,
     listQuests, startQuests, listDeletedQuests, findFocus, createQuest, updateQuest, moveQuest,
     completeOpenDays, setFocus, deleteQuest, restoreQuest, listQuestHistory,
-    questId, questKey, currentQuestId,
+    questId, questKey, currentQuestId, currentQuestSource,
   };
 });

@@ -37,20 +37,24 @@ export function useNotificationActions(available: Readonly<Ref<boolean>>) {
       if (!active) return;
       const payload = raw as unknown as ActionPerformedPayload;
       const reminderId = payload.notification?.extra?.["reminder_id"] as string | undefined;
-      if (reminderId) void invoke("notification_action", { actionId: payload.actionId, reminderId });
+      if (reminderId) void invoke("notification_action", { actionId: payload.actionId, reminderId })
+        .catch((error) => { if (active) toast.error(String(error)); });
     }).then((listener) => () => listener.unregister()));
     void register(onNotificationReceived((notification) => {
       if (!active) return;
       const reminderId = notification?.extra?.["reminder_id"] as string | undefined;
-      if (reminderId) void invoke("notification_tap", { reminderId });
+      if (reminderId) void invoke("notification_tap", { reminderId })
+        .catch((error) => { if (active) toast.error(String(error)); });
     }).then((listener) => () => listener.unregister()));
     void register(listen<ForegroundFirePayload>("notification://foreground-fire", (event) => {
       if (!active) return;
-      void questStore.setFocus(event.payload.questId, null);
+      void questStore.setFocus(event.payload.questId, null)
+        .catch((error) => { if (active) toast.error(String(error)); });
       toast.show(event.payload.body, "info", 2500);
     }));
     void register(listen<TapPayload>("notification://tap", (event) => {
-      if (active) void questStore.setFocus(event.payload.questId, null);
+      if (active) void questStore.setFocus(event.payload.questId, null)
+        .catch((error) => { if (active) toast.error(String(error)); });
     }));
   }, { immediate: true });
 }

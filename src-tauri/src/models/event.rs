@@ -57,7 +57,7 @@ pub enum Event {
     RemindersImported { quest_ids: Vec<String> },
     /// A source-local change is not proof that a device-wide identity was deleted.
     #[serde(rename = "quest-updated", rename_all = "camelCase")]
-    QuestSourceChanged {
+    QuestSourceUpdated {
         quest_id: String,
         #[serde(skip)]
         space_ids: Vec<String>,

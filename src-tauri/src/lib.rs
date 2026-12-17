@@ -109,7 +109,6 @@ struct StartupRecovery {
 }
 
 #[cfg(feature = "ui-plane")]
-#[cfg(feature = "ui-plane")]
 fn unsupported_schema_startup_recovery(error: String) -> Option<StartupRecovery> {
     if !error.contains("database schema is not supported by this Fini binary") {
         return None;
@@ -123,12 +122,6 @@ fn unsupported_schema_startup_recovery(error: String) -> Option<StartupRecovery>
 }
 
 // These commands use `async` so they execute off the main thread.
-#[cfg(feature = "ui-plane")]
-#[tauri::command(async)]
-fn startup_recovery(owner: tauri::State<CoreStartup>) -> Result<Option<StartupRecovery>, String> {
-    Ok(owner.snapshot().recovery)
-}
-
 #[cfg(feature = "ui-plane")]
 #[tauri::command(async)]
 fn notification_action(
@@ -177,13 +170,6 @@ fn set_theme_mode(
     settings::apply_native_theme(&app, &effective);
     let _ = app.emit(THEME_EVENT, effective);
     Ok(mode.as_str().to_string())
-}
-
-#[cfg(feature = "ui-plane")]
-#[tauri::command(async)]
-fn theme_hint(db: tauri::State<DbPool>) -> Result<String, String> {
-    let mut conn = db.get()?;
-    Ok(settings::theme_hint(&mut conn))
 }
 
 #[cfg(feature = "ui-plane")]
@@ -694,7 +680,7 @@ fn start_data_services(
     app.manage(local);
     app.manage(quests.clone());
     app.manage(spaces);
-    app.manage(reminders.clone());
+    app.manage(reminders);
     app.manage(paired_devices);
     app.manage(channels);
     app.manage(mappings);
@@ -721,30 +707,16 @@ fn start_data_services(
     }
 
     let reminder_app = app.clone();
-    let reminder_pool = pool.clone();
-    let reminder_quests = quests.clone();
-    let reminder_rows = reminders.clone();
     let reminder_owner = reminder_service.clone();
     app.state::<CoreStartup>()
         .retain(tauri::async_runtime::spawn_blocking(move || {
             if reminder_app.state::<CoreStartup>().check_running().is_ok() {
-                reconciler::start(
-                    &reminder_app,
-                    &reminder_pool,
-                    &reminder_quests,
-                    &reminder_rows,
-                    &reminder_owner,
-                );
+                reconciler::start(&reminder_app, &reminder_owner);
             }
         }));
 
-    app.state::<CoreStartup>().start_task(resume_watcher::start(
-        app.clone(),
-        pool.clone(),
-        quests.clone(),
-        reminders,
-        reminder_service.clone(),
-    ));
+    app.state::<CoreStartup>()
+        .start_task(resume_watcher::start(app.clone(), reminder_service.clone()));
 
     let enabled = pool
         .get()
@@ -919,14 +891,12 @@ pub fn start() {
             space_sync_compare,
             space_sync_status,
             space_sync_queue_summary,
-            theme_hint,
             get_auto_update_enabled,
             set_auto_update_enabled,
             startup_auto_update_supported,
             get_theme_mode,
             set_theme_mode,
             sync_native_theme,
-            startup_recovery,
             startup_status,
             startup_wait,
             startup_start,

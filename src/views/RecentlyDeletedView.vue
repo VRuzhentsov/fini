@@ -64,7 +64,7 @@ async function restoreQuest(id: string) {
     <p v-if="renderFlags.empty" class="text-sm opacity-60">No deleted quests.</p>
     <ul v-if="renderFlags.ready" class="flex flex-col gap-2">
       <li v-for="quest in renderLists.quests" :key="questRowKey(quest)" class="flex items-center gap-3 rounded-lg bg-base-200 p-3">
-        <span class="min-w-0 flex-1"><span class="block font-medium">{{ quest.title }}</span><small>{{ spaceName(spaces.spaces, quest.space_id) }}</small></span>
+        <span class="min-w-0 flex-1"><span class="block font-medium">{{ quest.title }}</span><small>{{ spaceName(spaces.status, quest.space_id) }}</small></span>
         <button type="button" class="btn btn-sm" :disabled="restoring !== null" @click="restoreQuest(quest.id)">Restore</button>
       </li>
     </ul>

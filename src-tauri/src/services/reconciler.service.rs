@@ -1,17 +1,9 @@
 use tauri::AppHandle;
 
-use crate::repositories::{QuestRepository, ReminderRepository};
-use crate::services::db::DbPool;
 use crate::services::reminder::ReminderService;
 
 /// Schedule readable sources at startup and after system resume.
-pub fn start(
-    app: &AppHandle,
-    _db: &DbPool,
-    _quests: &QuestRepository,
-    _reminders: &ReminderRepository,
-    service: &ReminderService,
-) {
+pub fn start(app: &AppHandle, service: &ReminderService) {
     if !service.is_running() {
         return;
     }

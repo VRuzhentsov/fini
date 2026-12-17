@@ -64,8 +64,9 @@ export function isBuiltinSpace(id: string): boolean {
   return (BUILTIN_SPACE_IDS as readonly string[]).includes(id);
 }
 
-export function spaceName(spaces: Space[], spaceId: string): string {
-  return spaces.find((s) => s.id === spaceId)?.name ?? "";
+export function spaceName(spaces: Pick<SpaceStatus, "id" | "name" | "state">[], spaceId: string): string {
+  const space = spaces.find((space) => space.id === spaceId);
+  return space?.name || `${spaceId} (${space?.state ?? LoadState.Unloaded})`;
 }
 
 export function spaceCss(spaceId: string): string {
@@ -81,7 +82,10 @@ export const useSpaceStore = defineStore("space", () => {
   onScopeDispose(() => catalog.stop());
   function listStatus() { return catalog.read(); }
   function startSpaces(ids: string[]) { return catalog.start(ids); }
-  function spaceReady(id: string) { return status.value.some((space) => space.id === id && space.state === LoadState.Ready); }
+  function spaceReady(id: string) {
+    return !statusLoading.value && !statusError.value && status.value.some((space) => space.id === id && space.state === LoadState.Ready);
+  }
+  let spacesRequested = false;
   const spaces = ref<Space[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
@@ -92,6 +96,7 @@ export const useSpaceStore = defineStore("space", () => {
   }
 
   async function listSpaces() {
+    spacesRequested = true;
     await subscription;
     loading.value = true;
     error.value = null;
@@ -133,7 +138,7 @@ export const useSpaceStore = defineStore("space", () => {
   const subscription = onFiniEvent((event) => {
     if (event.type === FiniEventType.SpaceDataChanged || event.type === FiniEventType.SpaceUpdated) {
       void catalog.read();
-      void listSpaces();
+      if (spacesRequested) void listSpaces();
     }
   }).catch((e) => { error.value = String(e); });
 

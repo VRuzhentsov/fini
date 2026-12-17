@@ -37,6 +37,8 @@ pub trait SpaceDocDataSource: Send + Sync {
             .find(|space| space.id == id)
             .ok_or_else(|| format!("space not found: {id}"))
     }
+    /// Read the stored space doc into its cache; a valid cache needs no read.
+    /// An explicit call can read again after failure. It does not reset data or start services.
     fn start_space(&self, id: &str) -> Result<(), String> {
         self.space(id).map(|_| ())
     }

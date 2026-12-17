@@ -48,7 +48,6 @@ pub struct LoroSpaceDocDataSource {
         >,
     >,
     needs_reload: AtomicBool,
-    failed_spaces: Mutex<BTreeSet<String>>,
 }
 
 impl LoroSpaceDocDataSource {
@@ -65,7 +64,6 @@ impl LoroSpaceDocDataSource {
             closed: Arc::new(AtomicBool::new(false)),
             docs: Mutex::new(BTreeMap::new()),
             needs_reload: AtomicBool::new(false),
-            failed_spaces: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -93,7 +91,6 @@ impl LoroSpaceDocDataSource {
                     closed: self.closed.clone(),
                     docs: Mutex::new(BTreeMap::new()),
                     needs_reload: AtomicBool::new(false),
-                    failed_spaces: Mutex::new(BTreeSet::new()),
                 })
             })
             .clone())
@@ -146,10 +143,6 @@ impl LoroSpaceDocDataSource {
             }
             self.loaded.store(true, Ordering::Release);
             self.needs_reload.store(false, Ordering::Release);
-            self.failed_spaces
-                .lock()
-                .map_err(|e| e.to_string())?
-                .clear();
             self.revision.fetch_add(1, Ordering::Release);
         }
         Ok(docs)
@@ -634,10 +627,6 @@ impl LoroSpaceDocDataSource {
         if let Err(error) = &result {
             *self.error.lock().map_err(|e| e.to_string())? = Some(error.clone());
             docs.remove(id);
-            self.failed_spaces
-                .lock()
-                .map_err(|e| e.to_string())?
-                .insert(id.into());
             self.needs_reload.store(true, Ordering::Release);
         }
         result
@@ -832,6 +821,8 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
             .ok_or_else(|| format!("space not found: {id}"))
     }
 
+    /// Read the stored space doc into its cache; return immediately for a valid cache.
+    /// An explicit call can read again after failure. It does not reset data or start services.
     fn start_space(&self, id: &str) -> Result<(), String> {
         let source = self.source(id)?;
         let revision = source.revision.load(Ordering::Acquire);
@@ -1186,10 +1177,6 @@ impl SpaceDocDataSource for LoroSpaceDocDataSource {
         if let Err(error) = &result {
             *self.error.lock().map_err(|e| e.to_string())? = Some(error.clone());
             docs.remove(space_id);
-            self.failed_spaces
-                .lock()
-                .map_err(|e| e.to_string())?
-                .insert(space_id.into());
             self.needs_reload.store(true, Ordering::Release);
         }
         result

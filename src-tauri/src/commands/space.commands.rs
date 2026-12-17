@@ -6,6 +6,7 @@ use crate::commands::ReadyState as State;
 
 use crate::models::{CreateSpaceInput, Space, UpdateSpaceInput};
 use crate::repositories::{SpaceRepository, SpaceStatus};
+use crate::services::space_sync_service::SpaceSyncService;
 
 #[tauri::command(async)]
 pub async fn space_status(
@@ -27,7 +28,6 @@ pub async fn space_start(
         .await
         .map_err(|error| error.to_string())?
 }
-use crate::services::space_sync_service::SpaceSyncService;
 
 #[cfg(any(feature = "ui-plane", test))]
 #[tauri::command(async)]

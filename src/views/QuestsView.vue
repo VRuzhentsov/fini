@@ -32,7 +32,7 @@ const renderLists = computed(() => ({ quests: questStore.activeQuests }));
     <template v-if="renderFlags.ready">
       <p v-if="renderFlags.empty" class="text-sm opacity-40">No active quests.</p>
       <QuestList v-else :quests="renderLists.quests" reorderable />
-      <NewQuestForm />
     </template>
+    <NewQuestForm />
   </div>
 </template>
