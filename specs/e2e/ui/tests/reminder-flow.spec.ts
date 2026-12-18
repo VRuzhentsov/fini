@@ -55,11 +55,18 @@ async function fillTextarea(
 }
 
 async function createQuestFromFocusInput(
-  tauriPage: { waitForSelector: (selector: string, timeout?: number) => Promise<unknown>; press: (selector: string, key: string) => Promise<void>; evaluate: <R>(script: string) => Promise<R> },
+  tauriPage: { waitForSelector: (selector: string, timeout?: number) => Promise<unknown>; waitForFunction: (script: string, timeout?: number) => Promise<unknown>; press: (selector: string, key: string) => Promise<void>; evaluate: <R>(script: string) => Promise<R> },
   title: string,
 ): Promise<void> {
   await tauriPage.waitForSelector('[data-testid="chat-input"]', 30_000);
   await fillTextarea(tauriPage, '[data-testid="chat-input"]', title);
+  await tauriPage.waitForFunction(`(() => {
+    const input = document.querySelector('[data-testid="chat-input"]');
+    const submit = document.querySelector('[data-testid="chat-submit"]');
+    return (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement)
+      && input.value === ${JSON.stringify(title)}
+      && submit instanceof HTMLButtonElement && !submit.disabled;
+  })()`, 10_000);
   await tauriPage.press('[data-testid="chat-input"]', 'Enter');
 }
 
@@ -129,8 +136,7 @@ test('creating a quest and setting due time schedules its reminder path', async 
 
   await invokeTauri<void>(tauriPage, 'e2e_clear_notification_events');
 
-  await fillTextarea(tauriPage, '[data-testid="chat-input"]', title);
-  await tauriPage.press('[data-testid="chat-input"]', 'Enter');
+  await createQuestFromFocusInput(tauriPage, title);
 
   const tomorrow = await tauriPage.evaluate<string>(`(() => {
     const d = new Date();
@@ -141,7 +147,10 @@ test('creating a quest and setting due time schedules its reminder path', async 
     return y + '-' + m + '-' + day;
   })()`);
 
-  await tauriPage.waitForSelector('.quest-row-surface', 10_000);
+  await tauriPage.waitForFunction(`(() => {
+    const rows = Array.from(document.querySelectorAll('.quest-row-surface'));
+    return rows.some((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}));
+  })()`, 10_000);
   await tauriPage.evaluate(`(() => {
     const rows = Array.from(document.querySelectorAll('.quest-row-surface'));
     const row = rows.find((candidate) => candidate.textContent?.includes(${JSON.stringify(title)}));
@@ -240,20 +249,14 @@ test('near-future reminder becomes Focus only after its due time arrives', async
   await tauriPage.click('nav.nav a[href="#/main"]');
   await createQuestFromFocusInput(tauriPage, manualTitle);
 
-  await tauriPage.waitForFunction(`(async () => {
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    const quests = await invoke('quest_list', {
-      input: {
-        filter: { text: ${JSON.stringify(manualTitle)}, deleted: ${JSON.stringify(Deleted.Exclude)} },
-        order_by: ${JSON.stringify(QuestOrder.List)},
-        page: null,
-      },
+  let manualQuest: Quest | undefined;
+  await expect.poll(async () => {
+    const quests = await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
+      input: { filter: { text: manualTitle, deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
     });
-    return quests.some((quest) => quest.title === ${JSON.stringify(manualTitle)});
-  })()`, 10_000);
-  const manualQuest = (await invokeTauri<Quest[]>(tauriPage, 'quest_list', {
-    input: { filter: { text: manualTitle, deleted: Deleted.Exclude }, order_by: QuestOrder.List, page: null },
-  })).find((quest) => quest.title === manualTitle);
+    manualQuest = quests.find((quest) => quest.title === manualTitle);
+    return !!manualQuest;
+  }, { timeout: 10_000 }).toBe(true);
   expect(manualQuest).toBeTruthy();
 
   await invokeTauri<Quest>(tauriPage, 'quest_set_focus', { id: manualQuest!.id });
