@@ -546,8 +546,8 @@ export const useQuestStore = defineStore("quest", () => {
       return await write;
     } catch (e) {
       if (generation === query.generation) {
-        error.value = String(e);
         await listChangedQuests(new Map([[id, false]])).catch(() => undefined);
+        if (generation === query.generation) error.value = String(e);
       }
       throw e;
     }

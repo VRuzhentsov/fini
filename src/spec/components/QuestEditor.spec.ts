@@ -2,8 +2,9 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { invoke } from "@tauri-apps/api/core";
 import { createPinia, setActivePinia } from "pinia";
 import QuestEditor from "../../components/QuestEditor.vue";
-import type { Quest } from "../../stores/quest";
+import { useQuestStore, type Quest } from "../../stores/quest";
 import { EditScope, QuestStatus } from "../../utils/quest";
+import { LoadState } from "../../utils/loading";
 
 jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
 jest.mock("@tauri-apps/api/event", () => ({ listen: jest.fn().mockResolvedValue(jest.fn()) }));
@@ -29,6 +30,9 @@ describe("QuestEditor checklist description (ADR-0014 D8)", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     jest.mocked(invoke).mockReset();
+    jest.mocked(invoke).mockResolvedValue([
+      { id: "1", name: "Personal", state: LoadState.Ready, error: null },
+    ]);
   });
 
   it("cycles Energy and Priority and emits only the selected metadata fields", async () => {
@@ -130,26 +134,32 @@ describe("QuestEditor checklist description (ADR-0014 D8)", () => {
 
   it("reads field versions on demand and restores only the selected description", async () => {
     const earlier = baseQuest({ title: "Earlier title", description: "- [ ] lunch", priority: "high" });
+    const store = useQuestStore();
+    store.quests = [baseQuest({ status: QuestStatus.Completed })];
+    store.loaded = true;
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("space_status");
     jest.mocked(invoke).mockResolvedValueOnce([]).mockResolvedValueOnce([earlier])
       .mockResolvedValueOnce(baseQuest({ description: earlier.description })).mockResolvedValueOnce([earlier]);
     const wrapper = editor({ status: QuestStatus.Completed });
     expect(wrapper.find('[aria-label="Field history"]').exists()).toBe(false);
     expect(wrapper.find(".quest-editor-checklist-audit").exists()).toBe(false);
-    expect(invoke).not.toHaveBeenCalled();
+    expect(jest.mocked(invoke).mock.calls).toEqual([["space_status"]]);
     const history = wrapper.findAll("button").find((button) => button.text() === "History");
     expect(history).toBeDefined();
     await history!.trigger("click");
     await flushPromises();
-    expect(invoke).toHaveBeenNthCalledWith(1, "quest_list_history", { id: "q1", field: "title" });
+    expect(invoke).toHaveBeenNthCalledWith(2, "quest_list_history", { id: "q1", field: "title", spaceId: "1" });
     await wrapper.find('select[aria-label="History field"]').setValue("description");
     await flushPromises();
-    expect(invoke).toHaveBeenNthCalledWith(2, "quest_list_history", { id: "q1", field: "description" });
+    expect(invoke).toHaveBeenNthCalledWith(3, "quest_list_history", { id: "q1", field: "description", spaceId: "1" });
     expect(wrapper.findAll('[aria-label="Field history"] pre').map((row) => row.text())).toEqual(["- [ ] lunch"]);
     await wrapper.find('[aria-label="Field history"] li button').trigger("click");
     await flushPromises();
-    expect(invoke).toHaveBeenNthCalledWith(3, "quest_update", { id: "q1", input: { description: "- [ ] lunch" } });
-    expect(invoke).toHaveBeenNthCalledWith(4, "quest_list_history", { id: "q1", field: "description" });
-    expect(invoke).toHaveBeenCalledTimes(4);
+    expect(invoke).toHaveBeenNthCalledWith(4, "quest_update", { id: "q1", input: { description: "- [ ] lunch" }, spaceId: "1" });
+    expect(invoke).toHaveBeenNthCalledWith(5, "quest_list_history", { id: "q1", field: "description", spaceId: "1" });
+    expect(invoke).toHaveBeenCalledTimes(5);
     await wrapper.find('[aria-label="Field history"] button').trigger("click");
     expect(wrapper.find('[aria-label="Field history"]').exists()).toBe(false);
   });

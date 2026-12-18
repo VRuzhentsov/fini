@@ -3,6 +3,7 @@ import { nextTick, reactive } from "vue";
 import NewQuestForm from "../../components/FocusView/NewQuestForm.vue";
 import { useQuestStore, type Quest } from "../../stores/quest";
 import { useSpaceStore } from "../../stores/space";
+import { LoadState, type SpaceStatus } from "../../utils/loading";
 
 jest.mock("vue-router", () => ({
   useRoute: () => ({ path: "/main" }),
@@ -51,6 +52,11 @@ let spaceStoreState: {
   selectedSpaceId: string | null;
   spaces: Array<{ id: string; name: string }>;
   listSpaces: jest.Mock;
+  status: SpaceStatus[];
+  statusLoading: boolean;
+  statusError: string | null;
+  listStatus: jest.Mock;
+  spaceReady: (id: string) => boolean;
 };
 
 beforeEach(() => {
@@ -81,10 +87,22 @@ beforeEach(() => {
       { id: "2", name: "Family" },
     ],
     listSpaces,
+    status: [
+      { id: "1", name: "Personal", state: LoadState.Ready, error: null },
+      { id: "2", name: "Family", state: LoadState.Ready, error: null },
+    ],
+    statusLoading: false,
+    statusError: null,
+    listStatus: jest.fn().mockResolvedValue(undefined),
+    spaceReady: (id: string) => !spaceStoreState.statusLoading && !spaceStoreState.statusError &&
+      spaceStoreState.status.some((space) => space.id === id && space.state === LoadState.Ready),
   });
 
   (useQuestStore as unknown as jest.Mock).mockReturnValue({
     createQuest,
+    loaded: true,
+    loading: false,
+    error: null,
   });
   (useSpaceStore as unknown as jest.Mock).mockReturnValue(spaceStoreState);
 });
