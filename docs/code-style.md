@@ -92,12 +92,9 @@ Kotlin files. Generated and vendored code (`src-tauri/gen/`,
 type in one `impl Type` block, in the file of the type. Use a `// ---- … ----`
 comment to divide the block into parts, and a `#[cfg]` on each method that
 only some builds have. Trait impls (`impl Trait for Type`) are separate
-blocks. The exception: a submodule that owns a part of the type has its own
-`impl Type` block, with
-`#[allow(clippy::multiple_inherent_impl, reason = "...")]`
-(`services/bluetooth-channel/endpoint.rs`). Clippy
-`multiple_inherent_impl` checks the crate, and `npm run lint:rust`
-checks each file, also for the types that have a lifetime.
+blocks. A submodule does not permit another inherent `impl` for the same
+type. Clippy `multiple_inherent_impl` checks the crate, and
+`npm run lint:rust` checks each file, also for the types that have a lifetime.
 
 **Compose repositories from data sources.** Each concrete repository holds
 the `SpaceDocDataSource` and/or `DbDataSource` ports that it needs, with its
@@ -109,9 +106,10 @@ adapters. Use the composition rules in [`db.md`](db.md#the-parts), not a shared
 adds lints to the default clippy set: no `dbg!`, `todo!` or `unimplemented!`;
 no clone that is not necessary; a `;` after a last statement that gives `()`;
 a `// SAFETY:` comment on each `unsafe` block; no `print!`/`println!`
-outside the CLI; and one inherent `impl` block for each type. Do not disable
-a lint for a crate or a module. Put each `#[allow]` on the smallest item,
-with a `reason = "..."` of one line.
+outside the CLI; and one inherent `impl` block for each type. Keep these
+checks enabled. Fix the code rather than add or extend `#[allow]`,
+`#[expect]`, conditional attributes, compiler flags, or higher limits to
+bypass a check. An existing suppression does not permit a new one.
 
 **Keep argument counts within Clippy's limit.** Pass related inputs as one
 object, or use methods on the object that owns them. Never bypass

@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use crate::commands::ReadyState as State;
 use chrono::Utc;
-use tauri::{Manager, State};
+use tauri::Manager;
 
 use crate::models::{
     CreateQuestInput, EditScope, ListQuestsInput, Quest, QuestPlacement, QuestUpdatePatch,
@@ -13,33 +14,38 @@ use crate::repositories::{QuestRepository, ReminderRepository, SpaceDocDataSourc
 use crate::services::event_bus_service::EventBus;
 use crate::services::space_sync_service::SpaceSyncService;
 
-type Bus<'a> = State<'a, Arc<EventBus>>;
 type SpaceSync<'a> = State<'a, Arc<SpaceSyncService>>;
 
 // ── Tauri commands ───────────────────────────────────────────────────────────
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_list(
-    quests: State<Arc<QuestRepository>>,
+#[tauri::command(async)]
+pub async fn quest_list(
+    quests: State<'_, Arc<QuestRepository>>,
     input: ListQuestsInput,
 ) -> Result<Vec<Quest>, String> {
-    quests.list(input)
+    let quests = quests.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || quests.list(input))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_create(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_create(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     input: CreateQuestInput,
 ) -> Result<Quest, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests.create(input)
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = vec![input.space_id.clone()];
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || quests.create(input))
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Complete a quest from a notification action. Logs errors rather than
@@ -73,101 +79,148 @@ pub fn complete_quest(app: &tauri::AppHandle, quest_id: &str) {
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_find_focus(quests: State<Arc<QuestRepository>>) -> Result<Option<Quest>, String> {
-    quests.focus(Utc::now())
+#[tauri::command(async)]
+pub async fn quest_find_focus(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_id: Option<String>,
+) -> Result<Option<Quest>, String> {
+    let quests = quests.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        quests
+            .scoped(&space_id.into_iter().collect::<Vec<_>>())?
+            .focus(Utc::now())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_set_focus(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_set_focus(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
+    space_id: Option<String>,
 ) -> Result<Quest, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests.set_focus(&id, "manual")
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = space_id.into_iter().collect::<Vec<_>>();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || quests.set_focus(&id, "manual"))
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// `input.scope` and `input.period_key` apply to a repeating quest only
 /// (ADR-0012 D8).
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_update(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_update(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
     input: UpdateQuestCommandInput,
+    space_id: Option<String>,
 ) -> Result<Quest, String> {
-    let scope = EditScope::parse(input.scope.as_deref())?;
-    let period_key = input.period_key.clone();
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        let change = quests.update(&id, input.into_patch(), scope, period_key.as_deref(), None)?;
-        Ok(change.quest)
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(source) = &space_id {
+            quests.scoped(std::slice::from_ref(source))?.get(&id)?;
+        }
+        let mut ids = space_id.into_iter().collect::<Vec<_>>();
+        if !ids.is_empty() {
+            if let Some(destination) = &input.space_id {
+                if !ids.contains(destination) {
+                    ids.push(destination.clone());
+                }
+            }
+        }
+        let quests = quests.scoped(&ids)?;
+        let scope = EditScope::parse(input.scope.as_deref())?;
+        let period_key = input.period_key.clone();
+        space_sync.update_local_selected(&ids, || {
+            let change =
+                quests.update(&id, input.into_patch(), scope, period_key.as_deref(), None)?;
+            Ok(change.quest)
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Moves a quest in the manual order (`QuestRepository::move_quest`).
 /// Returns each quest that it wrote, as the UI shows it: usually only the
 /// moved quest, all quests after a rebalance.
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_move(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_move(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
     placement: QuestPlacement,
+    space_id: Option<String>,
 ) -> Result<Vec<Quest>, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        let written = quests.move_quest(&id, &placement)?;
-        written
-            .iter()
-            .map(|quest_id| quests.resolved(quest_id))
-            .collect::<Result<Vec<_>, _>>()
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = space_id.into_iter().collect::<Vec<_>>();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || {
+            let written = quests.move_quest(&id, &placement)?;
+            written
+                .iter()
+                .map(|quest_id| quests.resolved(quest_id))
+                .collect::<Result<Vec<_>, _>>()
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// "Complete through today" (ADR-0012 D7).
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_complete_open_days(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_complete_open_days(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
+    space_id: Option<String>,
 ) -> Result<Quest, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests
-            .complete_open_days(&id, None)
-            .map(|change| change.quest)
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = space_id.into_iter().collect::<Vec<_>>();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || {
+            quests
+                .complete_open_days(&id, None)
+                .map(|change| change.quest)
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_delete(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_delete(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
+    space_id: Option<String>,
 ) -> Result<(), String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests.delete(&id).map(|_| ())
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = space_id.into_iter().collect::<Vec<_>>();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || quests.delete(&id).map(|_| ()))
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Compare domain state even when a device-row write fails after the doc write.
@@ -184,42 +237,57 @@ fn update_quest<T>(
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_restore(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_restore(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
     id: String,
+    space_id: Option<String>,
 ) -> Result<Quest, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests.restore(&id)
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = space_id.into_iter().collect::<Vec<_>>();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || quests.restore(&id))
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_list_history(
-    quests: State<Arc<QuestRepository>>,
+#[tauri::command(async)]
+pub async fn quest_list_history(
+    quests: State<'_, Arc<QuestRepository>>,
     id: String,
     field: String,
+    space_id: Option<String>,
 ) -> Result<Vec<Quest>, String> {
-    quests.list_history(&id, &field)
+    let quests = quests.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        quests
+            .scoped(&space_id.into_iter().collect::<Vec<_>>())?
+            .list_history(&id, &field)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-#[tauri::command]
-pub fn quest_purge(
-    quests: State<Arc<QuestRepository>>,
-    docs: State<Arc<dyn SpaceDocDataSource>>,
-    reminders: State<Arc<ReminderRepository>>,
-    space_sync: SpaceSync,
-    bus: Bus,
+#[tauri::command(async)]
+pub async fn quest_purge(
+    quests: State<'_, Arc<QuestRepository>>,
+    space_sync: SpaceSync<'_>,
 ) -> Result<Vec<String>, String> {
-    update_quest(docs.inner().as_ref(), &reminders, &space_sync, &bus, || {
-        quests.purge()
+    let quests = quests.inner().clone();
+    let space_sync = space_sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids = Vec::new();
+        let quests = quests.scoped(&ids)?;
+        space_sync.update_local_selected(&ids, || quests.purge())
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

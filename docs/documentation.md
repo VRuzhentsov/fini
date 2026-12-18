@@ -136,7 +136,7 @@ defects. Check the user flows against the target design. A compile result
 alone does not prove app behavior. State missing evidence instead of reporting
 a pass.
 
-Keep automated test work, CI, Snyk and tooling cleanup outside this stage.
+Keep automated test work, CI and tooling cleanup outside this stage.
 Leave their configuration unchanged. Existing test paths are future references,
 not required checks for the working version.
 

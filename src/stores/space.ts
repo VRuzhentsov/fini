@@ -1,7 +1,49 @@
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
-import { ref } from "vue";
+import { onScopeDispose, ref, shallowRef } from "vue";
+import { LoadState, type SpaceStatus } from "../utils/loading";
 import { FiniEventType, onFiniEvent } from "./device.store";
+
+class SpaceCatalog {
+  readonly entries = shallowRef<SpaceStatus[]>([]);
+  readonly loading = ref(false);
+  readonly error = ref<string | null>(null);
+  private generation = 0;
+  private stopped = false;
+  private readonly call: typeof invoke;
+
+  constructor(call: typeof invoke) { this.call = call; }
+
+  async read() {
+    if (this.stopped) return;
+    const generation = ++this.generation;
+    this.loading.value = true;
+    this.error.value = null;
+    try {
+      const entries = await this.call<SpaceStatus[]>("space_status");
+      if (!this.stopped && generation === this.generation) this.entries.value = entries;
+    } catch (error) {
+      if (!this.stopped && generation === this.generation) this.error.value = String(error);
+    } finally {
+      if (!this.stopped && generation === this.generation) this.loading.value = false;
+    }
+  }
+
+  async start(spaceIds: string[]) {
+    await this.read();
+    if (this.stopped) return;
+    if (this.error.value) throw new Error(this.error.value);
+    const targets = this.entries.value.filter((space) =>
+      (spaceIds.length === 0 || spaceIds.includes(space.id)) && space.state === LoadState.Failed);
+    const results = await Promise.allSettled(targets.map((space) => this.call("space_start", { spaceId: space.id })));
+    if (this.stopped) return;
+    await this.read();
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
+  }
+
+  stop() { this.stopped = true; this.generation++; }
+}
 
 export interface Space {
   id: string;
@@ -22,8 +64,9 @@ export function isBuiltinSpace(id: string): boolean {
   return (BUILTIN_SPACE_IDS as readonly string[]).includes(id);
 }
 
-export function spaceName(spaces: Space[], spaceId: string): string {
-  return spaces.find((s) => s.id === spaceId)?.name ?? "";
+export function spaceName(spaces: Pick<SpaceStatus, "id" | "name" | "state">[], spaceId: string): string {
+  const space = spaces.find((space) => space.id === spaceId);
+  return space?.name || `${spaceId} (${space?.state ?? LoadState.Unloaded})`;
 }
 
 export function spaceCss(spaceId: string): string {
@@ -31,6 +74,18 @@ export function spaceCss(spaceId: string): string {
 }
 
 export const useSpaceStore = defineStore("space", () => {
+  const catalog = new SpaceCatalog(invoke);
+  const status = catalog.entries;
+  const statusLoading = catalog.loading;
+  const statusError = catalog.error;
+  void catalog.read();
+  onScopeDispose(() => catalog.stop());
+  function listStatus() { return catalog.read(); }
+  function startSpaces(ids: string[]) { return catalog.start(ids); }
+  function spaceReady(id: string) {
+    return !statusLoading.value && !statusError.value && status.value.some((space) => space.id === id && space.state === LoadState.Ready);
+  }
+  let spacesRequested = false;
   const spaces = ref<Space[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
@@ -41,6 +96,7 @@ export const useSpaceStore = defineStore("space", () => {
   }
 
   async function listSpaces() {
+    spacesRequested = true;
     await subscription;
     loading.value = true;
     error.value = null;
@@ -81,9 +137,12 @@ export const useSpaceStore = defineStore("space", () => {
 
   const subscription = onFiniEvent((event) => {
     if (event.type === FiniEventType.SpaceDataChanged || event.type === FiniEventType.SpaceUpdated) {
-      void listSpaces();
+      void catalog.read();
+      if (spacesRequested) void listSpaces();
     }
   }).catch((e) => { error.value = String(e); });
 
-  return { spaces, loading, error, selectedSpaceId, selectSpace, listSpaces, createSpace, updateSpace, deleteSpace };
+  onScopeDispose(() => { void subscription.then((stop) => stop?.()); });
+  return { spaces, loading, error, selectedSpaceId, selectSpace, listSpaces, createSpace, updateSpace, deleteSpace,
+    status, statusLoading, statusError, listStatus, startSpaces, spaceReady };
 });

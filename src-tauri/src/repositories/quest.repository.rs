@@ -12,18 +12,65 @@ use std::{
 pub struct QuestRepository {
     docs: Arc<dyn SpaceDocDataSource>,
     db: Arc<dyn DbDataSource>,
+    space_ids: Vec<String>,
 }
 
 impl QuestRepository {
     pub fn new(docs: Arc<dyn SpaceDocDataSource>, db: Arc<dyn DbDataSource>) -> Self {
-        Self { docs, db }
+        docs.set_local_data(db.clone());
+        Self {
+            docs,
+            db,
+            space_ids: Vec::new(),
+        }
     }
 
-    /// Select across all spaces before applying any caller's conditions.
-    fn read_selected(&self) -> Result<Vec<Quest>, String> {
+    pub fn scoped(&self, ids: &[String]) -> Result<Self, String> {
+        if ids.is_empty() {
+            return Ok(self.clone());
+        }
+        let rows = self.db.read(|db| db.list_spaces())?;
+        for id in ids {
+            if !rows.iter().any(|row| &row.id == id) {
+                return Err(format!("space {id} not found"));
+            }
+        }
+        Ok(Self {
+            docs: Arc::new(super::SpaceDocScope::new(self.docs.clone(), ids.to_vec())),
+            db: self.db.clone(),
+            space_ids: ids.to_vec(),
+        })
+    }
+
+    /// The SQLite membership does not require any document load.
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn local_space_ids(&self) -> Result<Vec<String>, String> {
+        self.db
+            .read(|db| db.list_spaces())
+            .map(|rows| rows.into_iter().map(|row| row.id).collect())
+    }
+
+    /// Select copies in the requested spaces before applying other filters.
+    fn read_selected(&self, space_ids: &[String]) -> Result<Vec<Quest>, String> {
         let mut selected = BTreeMap::<String, Quest>::new();
-        for space in self.docs.list_spaces()? {
-            for quest in self.docs.list_quests(&space.id)? {
+        let space_ids = if space_ids.is_empty() {
+            &self.space_ids
+        } else {
+            space_ids
+        };
+        let local = self.db.read(|db| db.list_spaces())?;
+        let ids = if space_ids.is_empty() {
+            local.into_iter().map(|space| space.id).collect::<Vec<_>>()
+        } else {
+            for id in space_ids {
+                if !local.iter().any(|row| &row.id == id) {
+                    return Err(format!("space {id} not found"));
+                }
+            }
+            space_ids.to_vec()
+        };
+        for id in ids {
+            for quest in self.docs.list_quests(&id)? {
                 let replace = selected.get(&quest.id).is_none_or(|old| {
                     (
                         quest.moved_to.is_none(),
@@ -54,7 +101,7 @@ impl QuestRepository {
         let text = filter.text.map(|text| text.to_lowercase());
         let mut rows = Vec::new();
         let mut space_marks = HashMap::<String, Vec<QuestOccurrence>>::new();
-        for quest in self.read_selected()? {
+        for quest in self.read_selected(&filter.space_ids)? {
             if !filter.space_ids.is_empty() && !filter.space_ids.contains(&quest.space_id) {
                 continue;
             }
@@ -170,7 +217,7 @@ impl QuestRepository {
     }
     pub fn all_occurrences(&self) -> Result<Vec<QuestOccurrence>, String> {
         let mut result = Vec::new();
-        for quest in self.read_selected()? {
+        for quest in self.read_selected(&[])? {
             result.extend(self.occurrences(&quest.id)?);
         }
         result.sort_by(|a, b| (&a.quest_id, &a.period_key).cmp(&(&b.quest_id, &b.period_key)));
@@ -342,7 +389,7 @@ impl QuestRepository {
             input.due = Some(period_key_of(Local::now().date_naive()));
         }
         let keys = self
-            .read_selected()?
+            .read_selected(&[])?
             .into_iter()
             .map(|quest| quest.order_rank)
             .filter(|key| Rank::validate(key).is_ok())
@@ -591,10 +638,7 @@ impl QuestRepository {
             let source = match self.docs.get_quest(&id) {
                 Ok(Some(source)) => source,
                 Ok(None) => continue,
-                Err(error) => {
-                    log::warn!("[quest] cannot read move source {id}: {error}");
-                    continue;
-                }
+                Err(error) => return Err(format!("cannot read move source {id}: {error}")),
             };
             let Some(target) = &source.moved_to else {
                 continue;
@@ -606,7 +650,9 @@ impl QuestRepository {
                     space_id: destination.space_id,
                 }),
                 Ok(None) => {}
-                Err(error) => log::warn!("[quest] cannot read move destination for {id}: {error}"),
+                Err(error) => {
+                    return Err(format!("cannot read move destination for {id}: {error}"))
+                }
             }
         }
         if writes.is_empty() {
@@ -675,7 +721,7 @@ impl QuestRepository {
     fn rank_list(&self) -> Result<Vec<Quest>, String> {
         let mut rows = Vec::new();
         for quest in self
-            .read_selected()?
+            .read_selected(&[])?
             .into_iter()
             .filter(|quest| quest.deleted_at.is_none())
         {

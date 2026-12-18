@@ -2,6 +2,7 @@ import { mount } from "@vue/test-utils";
 import { reactive } from "vue";
 import SpacePicker from "../../components/SpacePicker.vue";
 import { useSpaceStore } from "../../stores/space";
+import { LoadState, type SpaceStatus } from "../../utils/loading";
 
 const mockRoute = reactive({ path: "/main" });
 const mockRouterPush = jest.fn().mockResolvedValue(undefined);
@@ -26,6 +27,10 @@ describe("SpacePicker", () => {
     spaces: Array<{ id: string; name: string }>;
     selectSpace: jest.Mock;
     listSpaces: jest.Mock;
+    status: SpaceStatus[];
+    statusLoading: boolean;
+    statusError: string | null;
+    listStatus: jest.Mock;
   };
 
   beforeEach(() => {
@@ -41,6 +46,13 @@ describe("SpacePicker", () => {
       ],
       selectSpace,
       listSpaces,
+      status: [
+        { id: "1", name: "Personal", state: LoadState.Ready, error: null },
+        { id: "2", name: "Family", state: LoadState.Ready, error: null },
+      ],
+      statusLoading: false,
+      statusError: null,
+      listStatus: jest.fn().mockResolvedValue(undefined),
     });
 
     (useSpaceStore as unknown as jest.Mock).mockReturnValue(spaceStoreState);

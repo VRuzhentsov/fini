@@ -10,7 +10,7 @@ import {
 } from "@heroicons/vue/24/outline";
 import type { MenuItem } from "./useContextMenu";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../stores/quest";
-import { SPACE_COLOR_CLASS, useSpaceStore } from "../stores/space";
+import { SPACE_COLOR_CLASS, spaceName, useSpaceStore } from "../stores/space";
 import { QuestStatus } from "../utils/quest";
 import { localDateStr } from "../utils/date";
 
@@ -71,10 +71,10 @@ export function useQuestMenu(source: MaybeRefOrGetter<Quest>) {
     label: "Move to space",
     icon: ArrowsRightLeftIcon,
     visible: !closedDay.value,
-    value: spaceStore.spaces.find((s) => s.id === quest.value.space_id)?.name,
-    disabled: spaceStore.spaces.length === 0,
-    children: spaceStore.spaces.map((s) => ({
-      label: s.name,
+    value: spaceName(spaceStore.status, quest.value.space_id),
+    disabled: !spaceStore.status.some((space) => spaceStore.spaceReady(space.id)),
+    children: spaceStore.status.filter((space) => spaceStore.spaceReady(space.id)).map((s) => ({
+      label: spaceName(spaceStore.status, s.id),
       selected: s.id === quest.value.space_id,
       spaceColor: spaceColorFromCss(SPACE_COLOR_CLASS[s.id]),
       action: s.id === quest.value.space_id ? undefined : () => update({ space_id: s.id }),

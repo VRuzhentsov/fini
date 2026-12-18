@@ -6,27 +6,33 @@ import QuestList from "../components/QuestsView/QuestList.vue";
 import NewQuestForm from "../components/FocusView/NewQuestForm.vue";
 
 const questStore = useQuestStore();
-
 const spaces = useSpaceStore();
-watch(() => spaces.selectedSpaceId, () => {
+function listQuests() {
   void questStore.listQuests({
     filter: { deleted: Deleted.Exclude, space_ids: spaces.selectedSpaceId ? [spaces.selectedSpaceId] : [] },
     order_by: QuestOrder.List,
     page: null,
   });
-}, { immediate: true });
-
-const activeQuests = computed(() => questStore.activeQuests);
-const renderFlags = computed(() => ({ error: !!questStore.error, empty: activeQuests.value.length === 0 }));
+}
+watch(() => spaces.selectedSpaceId, listQuests, { immediate: true });
+function start() { void questStore.startQuests(); }
+const renderFlags = computed(() => ({
+  error: !!questStore.error,
+  loading: questStore.loading || (!questStore.loaded && !questStore.error),
+  ready: questStore.loaded && !questStore.loading && !questStore.error,
+  empty: questStore.activeQuests.length === 0,
+}));
+const renderLists = computed(() => ({ quests: questStore.activeQuests }));
 </script>
 
 <template>
   <div class="flex flex-col gap-3 pb-24">
-    <div v-if="renderFlags.error" class="text-error text-sm">{{ questStore.error }}</div>
-
-    <p v-if="renderFlags.empty" class="text-sm opacity-40">No active quests.</p>
-    <QuestList v-else :quests="activeQuests" reorderable />
+    <div v-if="renderFlags.error" class="alert alert-error" role="alert"><span>Cannot read quests. {{ questStore.error }}</span><button type="button" class="btn btn-sm" @click="start">Start again</button></div>
+    <p v-else-if="renderFlags.loading" class="flex items-center gap-2 text-sm" role="status"><span class="loading loading-spinner loading-sm" />Reading quests…</p>
+    <template v-if="renderFlags.ready">
+      <p v-if="renderFlags.empty" class="text-sm opacity-40">No active quests.</p>
+      <QuestList v-else :quests="renderLists.quests" reorderable />
+    </template>
+    <NewQuestForm />
   </div>
-
-  <NewQuestForm />
 </template>

@@ -1,4 +1,5 @@
 //! The Tauri commands of SpaceSyncService.
+use crate::commands::ReadyState as State;
 use crate::models::channel::ChannelKind;
 use crate::services::channel_service::CustomSpaceDescriptor;
 use crate::services::space_sync_service::{
@@ -6,11 +7,10 @@ use crate::services::space_sync_service::{
     SpaceSyncService, SpaceSyncStatus, SyncQueueSummary,
 };
 use std::sync::Arc;
-use tauri::State;
 
 type SpaceSync<'a> = State<'a, Arc<SpaceSyncService>>;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_list_mappings(
     space_sync: SpaceSync,
     peer_device_id: String,
@@ -18,7 +18,7 @@ pub fn space_sync_list_mappings(
     space_sync.list_mappings(&peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_update_mappings(
     space_sync: SpaceSync,
     peer_device_id: String,
@@ -27,7 +27,7 @@ pub fn space_sync_update_mappings(
     space_sync.update_mappings(&peer_device_id, mapped_space_ids)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_accept_remote_mappings(
     space_sync: SpaceSync,
     peer_device_id: String,
@@ -37,7 +37,7 @@ pub fn space_sync_accept_remote_mappings(
     space_sync.accept_remote_mappings(&peer_device_id, mapped_space_ids, custom_spaces)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_set_custom_space_mapping(
     space_sync: SpaceSync,
     peer_device_id: String,
@@ -55,12 +55,12 @@ pub fn space_sync_set_custom_space_mapping(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_take_mapping_updates(space_sync: SpaceSync) -> Vec<IncomingSpaceMappingUpdate> {
     space_sync.take_space_mapping_updates()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn space_sync_compare(space_sync: SpaceSync<'_>) -> Result<SpaceSyncComparison, String> {
     space_sync.record_activity_up();
     let space_sync = space_sync.inner().clone();
@@ -69,7 +69,7 @@ pub async fn space_sync_compare(space_sync: SpaceSync<'_>) -> Result<SpaceSyncCo
         .map_err(|error| format!("comparison failed: {error}"))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_status(
     space_sync: SpaceSync,
     peer_device_id: Option<String>,
@@ -77,7 +77,7 @@ pub fn space_sync_status(
     space_sync.status(peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_queue_summary(
     space_sync: SpaceSync,
     peer_device_id: String,
@@ -85,7 +85,7 @@ pub fn space_sync_queue_summary(
     space_sync.queue_summary(peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn space_sync_session_channel(
     space_sync: SpaceSync,
     peer_device_id: String,

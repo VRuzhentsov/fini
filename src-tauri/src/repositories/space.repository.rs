@@ -10,26 +10,59 @@ pub struct SpaceRepository {
 }
 impl SpaceRepository {
     pub fn new(docs: Arc<dyn SpaceDocDataSource>, db: Arc<dyn DbDataSource>) -> Self {
+        docs.set_local_data(db.clone());
         Self { docs, db }
     }
     pub fn list(&self) -> Result<Vec<Space>, String> {
-        let meta = self.docs.list_spaces()?;
         let rows = self.db.read(|db| db.list_spaces())?;
         let mut result = Vec::new();
         for mut row in rows {
-            if let Some(space) = meta.iter().find(|space| space.id == row.id) {
-                row.name = space.name.clone();
-                row.created_at = space.created_at.clone();
-                result.push(row);
-            }
+            let space = self.docs.space(&row.id)?;
+            row.name = space.name;
+            row.created_at = space.created_at;
+            result.push(row);
         }
         Ok(result)
     }
     pub fn get(&self, id: &str) -> Result<Space, String> {
-        self.list()?
+        let mut row = self
+            .db
+            .read(|db| db.list_spaces())?
             .into_iter()
             .find(|space| space.id == id)
-            .ok_or_else(|| format!("space {id} not found"))
+            .ok_or_else(|| format!("space {id} not found"))?;
+        let space = self.docs.space(id)?;
+        row.name = space.name;
+        row.created_at = space.created_at;
+        Ok(row)
+    }
+    pub fn status(&self) -> Result<Vec<super::SpaceStatus>, String> {
+        Ok(self
+            .db
+            .read(|db| db.list_spaces())?
+            .into_iter()
+            .map(|row| {
+                self.docs
+                    .space_status(&row.id)
+                    .unwrap_or_else(|error| super::SpaceStatus {
+                        id: row.id,
+                        name: None,
+                        state: super::SpaceLoadState::Failed,
+                        error: Some(error),
+                    })
+            })
+            .collect())
+    }
+    pub fn start(&self, id: &str) -> Result<(), String> {
+        if !self
+            .db
+            .read(|db| db.list_spaces())?
+            .iter()
+            .any(|row| row.id == id)
+        {
+            return Err(format!("space {id} not found"));
+        }
+        self.docs.start_space(id)
     }
     pub fn create(&self, input: CreateSpaceInput) -> Result<Space, String> {
         let row = Space {
@@ -74,6 +107,17 @@ impl SpaceRepository {
         if ["1", "2", "3"].contains(&id) {
             return Err("a built-in space cannot be deleted".to_string());
         }
+        // Cleanup must establish all duplicate copies before removing any bytes.
+        let spaces = self.docs.list_spaces()?;
+        let mut surviving = HashSet::new();
+        for space in spaces.iter().filter(|space| space.id != id) {
+            surviving.extend(
+                self.docs
+                    .list_quests(&space.id)?
+                    .into_iter()
+                    .map(|quest| quest.id),
+            );
+        }
         let ids = self
             .docs
             .list_quests(id)?
@@ -97,7 +141,7 @@ impl SpaceRepository {
         self.docs.delete_space(id)?;
         let mut absent = Vec::new();
         for quest_id in ids {
-            if self.docs.get_quest(&quest_id)?.is_none() {
+            if !surviving.contains(&quest_id) {
                 absent.push(quest_id);
             }
         }

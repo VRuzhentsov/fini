@@ -55,6 +55,15 @@ pub enum Event {
     /// Device reminders were imported, also when the quest data stayed the same.
     #[serde(rename_all = "camelCase")]
     RemindersImported { quest_ids: Vec<String> },
+    /// A source-local change is not proof that a device-wide identity was deleted.
+    #[serde(rename = "quest-updated", rename_all = "camelCase")]
+    QuestSourceUpdated {
+        quest_id: String,
+        #[serde(skip)]
+        space_ids: Vec<String>,
+        #[serde(skip)]
+        notification_order: Option<u64>,
+    },
     /// A quest was created on this device, including a CLI import, or by a peer.
     #[serde(rename_all = "camelCase")]
     QuestCreated {

@@ -71,8 +71,11 @@ const activeQuest = computed(() => {
   if (!sid || !store.activeQuest) return store.activeQuest;
   return store.activeQuest.space_id === sid ? store.activeQuest : null;
 });
+function start() { void store.startQuests(); }
 const renderFlags = computed(() => ({
   error: !!store.error,
+  loading: store.loading || (!store.loaded && !store.error),
+  ready: store.loaded && !store.loading && !store.error,
   focus: !!activeQuest.value,
   backlog: backlog.value.length > 0,
 }));
@@ -80,17 +83,19 @@ const renderFlags = computed(() => ({
 
 <template>
   <div class="flex flex-col gap-1">
-    <div v-if="renderFlags.error" class="text-error text-sm">{{ store.error }}</div>
+    <div v-if="renderFlags.error" class="alert alert-error" role="alert"><span>Cannot read quests. {{ store.error }}</span><button type="button" class="btn btn-sm" @click="start">Start again</button></div>
+    <p v-else-if="renderFlags.loading" class="flex items-center gap-2 text-sm" role="status"><span class="loading loading-spinner loading-sm" />Reading quests…</p>
 
-    <section>
-      <ActiveQuestPanel v-if="renderFlags.focus" :quest="activeQuest!" />
-      <p v-else class="text-sm opacity-40">No active quest.</p>
-    </section>
+    <template v-if="renderFlags.ready">
+      <section>
+        <ActiveQuestPanel v-if="renderFlags.focus" :quest="activeQuest!" />
+        <p v-else class="text-sm opacity-40">No active quest.</p>
+      </section>
 
-    <section v-if="renderFlags.backlog">
-      <QuestList :quests="backlog" reorderable />
-    </section>
-
+      <section v-if="renderFlags.backlog">
+        <QuestList :quests="backlog" reorderable />
+      </section>
+    </template>
     <section>
       <NewQuestForm />
     </section>

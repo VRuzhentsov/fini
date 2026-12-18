@@ -5,11 +5,15 @@ import QuestList from "../../components/QuestsView/QuestList.vue";
 import QuestListItem from "../../components/QuestsView/QuestListItem.vue";
 import { useQuestStore, questRowKey, type Quest } from "../../stores/quest";
 import { EditScope, QuestStatus } from "../../utils/quest";
+import { LoadState } from "../../utils/loading";
 
 jest.mock("vue-i18n", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 jest.mock("../../stores/quest", () => ({ ...jest.requireActual("../../stores/quest"), useQuestStore: jest.fn() }));
 jest.mock("../../stores/space", () => ({
-  ...jest.requireActual("../../stores/space"), useSpaceStore: () => ({ spaces: [{ id: "1", name: "Personal" }] }),
+  ...jest.requireActual("../../stores/space"), useSpaceStore: () => ({
+    spaces: [{ id: "1", name: "Personal" }],
+    status: [{ id: "1", name: "Personal", state: LoadState.Ready, error: null }],
+  }),
 }));
 jest.mock("../../composables/useContextMenu", () => ({ useContextMenu: () => ({ open: jest.fn() }) }));
 jest.mock("../../composables/useQuestMenu", () => ({

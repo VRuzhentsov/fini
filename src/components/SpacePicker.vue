@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted } from "vue";
 import { useSpaceStore, SPACE_COLOR_CLASS } from "../stores/space";
+import { LoadState, type SpaceStatus } from "../utils/loading";
 import { useRoute, useRouter } from "vue-router";
 
 const props = withDefaults(defineProps<{
@@ -38,11 +39,26 @@ const renderFlags = computed(() => ({
   recent: !controlled.value && props.allowAll,
   selected: !!currentSpaceId.value,
   all: props.allowAll,
+  menu: open.value,
+  error: !!spaceStore.statusError,
+  loading: spaceStore.statusLoading,
 }));
+const renderLists = computed(() => ({ spaces: spaceStore.status }));
 
-onMounted(async () => {
-  if (!spaceStore.spaces.length) await spaceStore.listSpaces();
-});
+function toggleMenu() { open.value = !open.value; }
+function readCatalog() { void spaceStore.listStatus(); }
+function spaceLabel(space: SpaceStatus): string {
+  const name = space.name ?? space.id;
+  if (space.state === LoadState.Failed) return `${name} — failed: ${space.error ?? "Cannot read space"}`;
+  if (space.state === LoadState.Loading) return `${name} — loading`;
+  if (space.state === LoadState.Unloaded) return `${name} — not loaded`;
+  return name;
+}
+function spaceDisabled(space: SpaceStatus): boolean {
+  return props.disabled || (controlled.value && space.state !== LoadState.Ready);
+}
+
+onMounted(() => { void spaceStore.listStatus(); });
 
 function select(id: string | null) {
   if (id === null && !props.allowAll) return;
@@ -68,7 +84,8 @@ onUnmounted(() => window.removeEventListener('click', receiveClick));
 function selectedLabel(): string {
   if (!controlled.value && route.path === "/recently-deleted") return "Recently deleted";
   if (!currentSpaceId.value) return props.allLabel;
-  return spaceStore.spaces.find(s => s.id === currentSpaceId.value)?.name ?? props.allLabel;
+  const space = spaceStore.status.find(s => s.id === currentSpaceId.value);
+  return space ? spaceLabel(space) : `${currentSpaceId.value} — unavailable`;
 }
 
 function selectedClass(): string {
@@ -90,7 +107,7 @@ function colorClass(id: string): string {
         :aria-label="ariaLabel"
         :data-testid="testId"
         :disabled="disabled"
-        @click.stop="open = !open"
+        @click.stop="toggleMenu"
       >
         <span>{{ selectedLabel() }}</span>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
@@ -107,23 +124,25 @@ function colorClass(id: string): string {
       :aria-label="ariaLabel"
       :data-testid="testId"
       :disabled="disabled"
-      @click.stop="open = !open"
+      @click.stop="toggleMenu"
     >
       {{ selectedLabel() }}
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
     </button>
-    <ul v-if="open" class="space-menu" :class="{ 'space-menu--constrained': menuPlacement === 'top' }">
-      <li v-for="space in spaceStore.spaces" :key="space.id">
+    <ul v-if="renderFlags.menu" class="space-menu" :class="{ 'space-menu--constrained': menuPlacement === 'top' }">
+      <li v-if="renderFlags.loading" class="p-2 text-sm" role="status">Reading spaces…</li>
+      <li v-if="renderFlags.error" class="p-2 text-sm text-error" role="alert">{{ spaceStore.statusError }}<button type="button" class="btn btn-sm" @click="readCatalog">Start again</button></li>
+      <li v-for="space in renderLists.spaces" :key="space.id">
         <button
           type="button"
           class="space-menu-item"
           :class="{ active: currentSpaceId === space.id }"
           :data-space-id="space.id"
-          :disabled="disabled"
+          :disabled="spaceDisabled(space)"
           @click="select(space.id)"
         >
           <span class="space-dot" :class="colorClass(space.id)" />
-          <span>{{ space.name }}</span>
+          <span>{{ spaceLabel(space) }}</span>
         </button>
       </li>
       <li v-if="renderFlags.recent"><button type="button" class="space-menu-item" @click="openDeleted">Recently deleted</button></li>

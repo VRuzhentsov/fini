@@ -18,8 +18,22 @@ impl SpaceState {
         docs: &dyn SpaceDocDataSource,
         reminders: &ReminderRepository,
     ) -> Result<Self, String> {
+        Self::get_selected(docs, reminders, &[])
+    }
+
+    pub fn get_selected(
+        docs: &dyn SpaceDocDataSource,
+        reminders: &ReminderRepository,
+        ids: &[String],
+    ) -> Result<Self, String> {
         let mut state = Self::default();
-        let mut spaces = docs.list_spaces()?;
+        let mut spaces = if ids.is_empty() {
+            docs.list_spaces()?
+        } else {
+            ids.iter()
+                .map(|id| docs.space(id))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         spaces.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
         for space in spaces {
             let mut occurrences = BTreeMap::<String, Vec<QuestOccurrence>>::new();

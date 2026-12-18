@@ -1,5 +1,7 @@
 use crate::models::*;
 
+#[cfg(feature = "ui-plane")]
+use crate::commands::ReadyState as State;
 use crate::repositories::{
     LocalWrite, LoroSpaceDocDataSource, QuestRepository, SpaceDocDataSource, SpaceRepository,
 };
@@ -24,7 +26,7 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "ui-plane")]
 use std::sync::Arc;
 #[cfg(feature = "ui-plane")]
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 #[cfg(feature = "ui-plane")]
 use tauri_plugin_fs::{FilePath, FsExt};
 use uuid::Uuid;
@@ -63,12 +65,14 @@ pub struct BackupExportResult {
     pub path: String,
     pub manifest: BackupManifest,
 }
+#[cfg(any(feature = "cli-plane", test))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupArchiveInspection {
     pub valid: bool,
     pub manifest: BackupManifest,
     pub contents: BackupArchiveContents,
 }
+#[cfg(any(feature = "cli-plane", test))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BackupArchiveContents {
     pub spaces: Vec<ManifestSpace>,
@@ -80,6 +84,7 @@ pub struct BackupImportPreflight {
     pub required_space_mappings: Vec<BackupSpaceMappingRequest>,
     pub conflicts: Vec<BackupConflict>,
 }
+#[cfg(any(feature = "cli-plane", test))]
 #[derive(Debug, Serialize)]
 pub struct BackupImportDryRunPlan {
     pub dry_run: bool,
@@ -89,6 +94,7 @@ pub struct BackupImportDryRunPlan {
     pub required_space_mappings: Vec<BackupSpaceMappingRequest>,
     pub conflicts: Vec<BackupConflict>,
 }
+#[cfg(any(feature = "cli-plane", test))]
 impl BackupImportDryRunPlan {
     pub fn from_preflight(preflight: BackupImportPreflight) -> Self {
         Self {
@@ -145,7 +151,7 @@ pub struct BackupImportResult {
 }
 
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_export(
     app: AppHandle,
     spaces: State<Arc<SpaceRepository>>,
@@ -180,7 +186,7 @@ pub fn backup_export(
     }
 }
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_compare_import(
     app: AppHandle,
     spaces: State<Arc<SpaceRepository>>,
@@ -192,7 +198,7 @@ pub fn backup_compare_import(
     compare_import(&spaces, &quests, &path, &mappings)
 }
 #[cfg(feature = "ui-plane")]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn backup_import(
     app: AppHandle,
     spaces: State<Arc<SpaceRepository>>,
@@ -422,6 +428,7 @@ pub fn compare_import(
 }
 
 /// Archive inspection uses isolated docs and never opens a live Fini database.
+#[cfg(any(feature = "cli-plane", test))]
 pub fn open_backup(path: &Path) -> Result<BackupArchiveInspection, String> {
     let archive = open_zip(path)?;
     Ok(BackupArchiveInspection {
@@ -445,6 +452,7 @@ pub fn open_backup(path: &Path) -> Result<BackupArchiveInspection, String> {
     })
 }
 
+#[cfg(any(feature = "cli-plane", test))]
 pub fn import_backup(
     spaces: &SpaceRepository,
     quests: &QuestRepository,
@@ -617,6 +625,7 @@ pub(crate) fn import_backup_data(
     ))
 }
 
+#[cfg(any(feature = "cli-plane", test))]
 pub fn import_cli(
     spaces: &SpaceRepository,
     quests: &QuestRepository,

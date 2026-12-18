@@ -28,8 +28,10 @@ is deleted or absent. A surviving selected live copy remains eligible for its
 reminders. Keep device rows while any stored copy of that quest id remains in
 any space, including a deleted copy.
 Unavailable document data is not proof that a quest was deleted. Keep local
-rows when a read cannot find the quest; cancel its notifications without
-deleting those rows. There is no outbox or cross-store transaction.
+rows and existing timers when a failed read prevents complete selection.
+Cancel notifications only when a complete read establishes that the selected
+identity is deleted, absent or not eligible. There is no outbox or cross-store
+transaction.
 
 ## Per-document storage
 
@@ -50,7 +52,11 @@ No stored peer id or writer file lock is required.
 
 [`LoroSpaceDocDataSource`](../../src-tauri/src/repositories/loro-space-doc.data-source.rs)
 owns loaded documents, durable files and the model cache. All space documents
-stay loaded while the app runs. Mergeable quest and occurrence containers let
+load when an operation needs them and stay loaded while the app runs. The
+adapter owns the loading state and error of each space. A read of one space
+does not require an unrelated space to load. A failed read remains an error
+until starting again succeeds; it is not an empty document or a deleted space.
+Mergeable quest and occurrence containers let
 independent migrations merge the same identities. Descriptions use child
 `LoroText` containers. Full snapshots keep history; shallow snapshots are deferred.
 
@@ -69,8 +75,11 @@ for sync and local reminder processing.
 
 `SpaceRepository` combines shared space metadata from Loro with local SQLite
 membership and `item_order`. A space name and `created_at` belong to its space
-doc. Membership and display order belong to this device. Space lists include
-only local rows with a loaded document; reads keep rows whose document is absent.
+doc. Membership and display order belong to this device. A space list requires
+all included documents; an unavailable document makes the read fail. A separate
+local membership list keeps every space available for selection, with its
+loading state or error. Show a name only after its document loads. Reads keep
+rows whose document is absent.
 
 Built-in space ids are `1`, `2` and `3`. They can be renamed but cannot be
 deleted. A new custom space gets a UUID. A peer or backup can create a space
@@ -91,17 +100,45 @@ rows. Move chains must reach a destination without returning to an earlier id.
 Cancel old notifications before scheduling the destination's eligible reminders.
 A move is not a transaction across documents or across Loro and SQLite.
 
-Select one stored copy per quest id before applying read filters. A moved-away
-deletion record has priority over other copies of its source id. Otherwise,
-prefer a live copy, then the bytewise-smallest `space_id` for equal deletion
-state. Read occurrence marks and field history from that selected copy.
-Selection keeps the other copies unchanged; it is not a repair write.
+For a list, select one stored copy per quest id in the requested spaces before
+applying the other read filters. An empty space filter means all local spaces.
+A selected-space view uses its own copy without reading unrelated spaces.
+A moved-away deletion record has priority over other copies of its source id
+in that scope. Otherwise, prefer a live copy, then the bytewise-smallest
+`space_id` for equal deletion state. Read occurrence marks and field history
+from that selected copy. Selection keeps the other copies unchanged; it is not
+a repair write.
+
+A view shows complete results for its requested spaces. While an included
+space loads, show loading rather than an empty or partial list. If an included
+space cannot load, show an error with a Start again button. A view of a healthy space remains
+usable when another space fails. The all-spaces view requires every included
+space. A failed document does not remove its local membership or durable files.
 
 A space delete removes its document and quests on this device only. It stops
 local mappings and removes local membership. Other devices keep their copies.
 Quests do not move to Personal. An absent space folder is not enough for a
 read to remove its local row or mappings. Explicit space deletion owns
 these writes. Other I/O errors remain errors.
+
+## Command scope
+
+Quest and reminder commands can carry a top-level `spaceId` for the source
+of an existing quest. A selected-space operation reads and changes that
+source without requiring unrelated documents. Omitted scope uses all local
+spaces and must report an unavailable source as an error. Copy selection
+uses the requested scope before other filters.
+
+The source is separate from `input.space_id` in a quest update, which names
+the move destination. Manual ranking uses the view scope: one space in a
+selected view, all spaces in the all-spaces view. Source information stays
+with the native change notification through reminder processing; an ID alone
+does not require a new global read after a scoped write.
+
+`space_status` reads local membership without loading every document. It
+reports unloaded, loading, ready or failed state and keeps failed entries
+selectable. `space_start` starts only the named source again and reports its
+actual result. Neither status nor starting again deletes data or invents a name.
 
 ## Backups
 

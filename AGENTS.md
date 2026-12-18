@@ -21,6 +21,15 @@
 - If the user explicitly asks to manually verify a local build before review, pause before committing implementation changes and report the exact local state and verification command.
 - Docs, specs, and workflow-instruction changes can be committed freely.
 
+## Follow the rules
+
+Follow the project rules as written. Do not make exceptions, add or extend
+lint suppressions, weaken checks, or change limits to make code pass. An
+existing suppression is not approval for another one. If rules conflict or
+the work cannot meet them, stop and tell the project owner which rule blocks
+the work. Change a rule only when the project owner explicitly requests that
+change.
+
 ## Asking the user for a decision
 
 - Explain before asking. Define every term the decision depends on in plain words ("what it is"), as if the user has not met it; link or add it to `docs/glossary.md`.

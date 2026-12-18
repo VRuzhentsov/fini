@@ -27,7 +27,7 @@ impl Default for EventBus {
 }
 
 impl EventBus {
-    /// Order normal notification edits and accepted backup rows on this bus.
+    /// Order normal notification edits and accepted device rows on this bus.
     pub(crate) fn create_notification_order(&self) -> u64 {
         self.notification_order.fetch_add(1, Ordering::Relaxed)
     }

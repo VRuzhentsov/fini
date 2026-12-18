@@ -35,6 +35,11 @@ async function openQuestsView(tauriPage: Page): Promise<void> {
 
 async function createQuest(tauriPage: Page, title: string): Promise<void> {
   await fillTextarea(tauriPage, '[data-testid="chat-input"]', title);
+  await tauriPage.waitForFunction(`(() => {
+    const input = document.querySelector('[data-testid="chat-input"]');
+    const submit = document.querySelector('[data-testid="chat-submit"]');
+    return input?.value === ${JSON.stringify(title)} && submit instanceof HTMLButtonElement && !submit.disabled;
+  })()`, 10_000);
   await tauriPage.press('[data-testid="chat-input"]', 'Enter');
   await tauriPage.waitForFunction(`(() => {
     const rows = Array.from(document.querySelectorAll('.quest-row-surface'));

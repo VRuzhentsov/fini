@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tauri::State;
+use crate::commands::ReadyState as State;
 
 use crate::models::channel::ChannelKind;
 use crate::models::{Device, Identity};
@@ -41,33 +41,33 @@ fn statuses(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_get_identity(devices: Devices) -> Identity {
     devices.identity().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_enter_add_mode(devices: Devices, bluetooth: bool) -> Result<(), String> {
     devices.set_add_device_mode(true, bluetooth)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_leave_add_mode(devices: Devices) -> Result<(), String> {
     devices.set_add_device_mode(false, true)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_available_devices(devices: Devices) -> Vec<DiscoveredDevice> {
     devices.available_devices()
 }
 
 /// Every device the Network channel heard recently, paired or not.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_heard_devices(devices: Devices) -> Vec<DiscoveredDevice> {
     devices.heard_devices()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_identify_bluetooth_device(
     devices: Devices<'_>,
     device_id: String,
@@ -75,7 +75,7 @@ pub async fn device_identify_bluetooth_device(
     devices.identify_bluetooth_device(&device_id).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_send_pair_request(
     devices: Devices<'_>,
     input: DevicePairRequestInput,
@@ -83,7 +83,7 @@ pub async fn device_send_pair_request(
     off_main_thread(&devices, move |devices| devices.send_pair_request(input)).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_send_pair_request_bluetooth(
     devices: Devices<'_>,
     input: DevicePairRequestBluetoothInput,
@@ -94,24 +94,24 @@ pub async fn device_send_pair_request_bluetooth(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_pair_incoming_requests(devices: Devices) -> Result<Vec<IncomingPairRequest>, String> {
     devices.incoming_requests()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_pair_outgoing_updates(devices: Devices) -> Result<Vec<PairCodeUpdate>, String> {
     devices.outgoing_updates()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_pair_outgoing_completions(
     devices: Devices,
 ) -> Result<Vec<PairCompletionUpdate>, String> {
     devices.outgoing_completions()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_pair_accept_request(
     devices: Devices<'_>,
     input: DevicePairRequestAckInput,
@@ -119,7 +119,7 @@ pub async fn device_pair_accept_request(
     off_main_thread(&devices, move |devices| devices.accept_pair_request(input)).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_pair_complete_request(
     devices: Devices<'_>,
     input: DevicePairRequestAckInput,
@@ -130,7 +130,7 @@ pub async fn device_pair_complete_request(
     .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_pair_acknowledge_request(
     devices: Devices,
     input: DevicePairRequestAckInput,
@@ -138,7 +138,7 @@ pub fn device_pair_acknowledge_request(
     devices.acknowledge_pair_request(input)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_debug_status(
     devices: Devices,
     space_sync: SpaceSync,
@@ -150,12 +150,12 @@ pub fn device_debug_status(
     Ok(status)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_paired_devices(devices: Devices) -> Result<Vec<Device>, String> {
     devices.paired_devices()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_update_paired_device(
     devices: Devices,
     input: UpdatePairedDeviceInput,
@@ -163,12 +163,12 @@ pub fn device_update_paired_device(
     devices.update_paired_device(input)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_unpair(devices: Devices, peer_device_id: String) -> Result<(), String> {
     devices.unpair(&peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_update_last_seen(
     devices: Devices,
     peer_device_id: String,
@@ -177,7 +177,7 @@ pub fn device_update_last_seen(
     devices.update_last_seen(&peer_device_id, &last_seen_at)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_list_channel_statuses(
     devices: Devices,
     space_sync: SpaceSync,
@@ -186,7 +186,7 @@ pub fn device_list_channel_statuses(
     statuses(&devices, &space_sync, &peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn device_set_channel_enabled(
     devices: Devices<'_>,
     space_sync: SpaceSync<'_>,
@@ -200,7 +200,7 @@ pub async fn device_set_channel_enabled(
     statuses(&devices, &space_sync, &peer_device_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn device_set_primary_channel(
     devices: Devices,
     space_sync: SpaceSync,

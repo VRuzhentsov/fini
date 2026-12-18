@@ -113,10 +113,11 @@ async function updateStatus() {
 const reminderOpen = ref(false);
 
 async function onReminderSave(payload: { due: string | null; due_time: string | null; repeat_rule: string | null }) {
+  const quest = props.quest;
   if (!(await ensureReminderNotificationsAllowed(payload))) {
     return;
   }
-  await store.updateQuest(props.quest.id, payload);
+  await store.updateQuest(quest.id, payload);
   reminderOpen.value = false;
 }
 
@@ -195,7 +196,7 @@ function pillText(): string {
     </span>
     <QuestMetadataButton v-if="renderFlags.energy" kind="energy" :model-value="quest.energy" readonly />
     <QuestMetadataButton v-if="renderFlags.priority" kind="priority" :model-value="quest.priority" readonly />
-    <span class="quest-space-badge badge badge-xs" :class="spaceCss(quest.space_id)">{{ spaceName(spaceStore.spaces, quest.space_id) }}</span>
+    <span class="quest-space-badge badge badge-xs" :class="spaceCss(quest.space_id)">{{ spaceName(spaceStore.status, quest.space_id) }}</span>
   </div>
 
   <!-- Expanded: full editor for standalone quests -->
@@ -203,7 +204,7 @@ function pillText(): string {
     v-else
     :key="editorKey"
     :quest="quest"
-    :space-name="spaceName(spaceStore.spaces, quest.space_id)"
+    :space-name="spaceName(spaceStore.status, quest.space_id)"
     :is-focus="store.activeQuest?.id === quest.id"
     :reminder-text="pillText()"
     :timestamp-text="quest.status !== 'active' ? formatTimestamp(quest.completed_at ?? quest.updated_at) : ''"

@@ -11,7 +11,15 @@ pub struct ReminderRepository {
 
 impl ReminderRepository {
     pub fn new(db: Arc<dyn DbDataSource>, docs: Arc<dyn SpaceDocDataSource>) -> Self {
+        docs.set_local_data(db.clone());
         Self { docs, db }
+    }
+
+    pub fn new_scope(&self, docs: Arc<dyn SpaceDocDataSource>) -> Self {
+        Self {
+            docs,
+            db: self.db.clone(),
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Reminder, String> {

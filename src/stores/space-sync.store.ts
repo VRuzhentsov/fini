@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { defineStore } from "pinia";
-import { ref, watch } from "vue";
+import { onScopeDispose, ref, watch } from "vue";
 import { FiniEventType, onFiniEvent, useDeviceStore } from "./device.store";
 
 // The store of SpaceSyncService (ADR-0010 D16): the spaces each pair syncs,
@@ -285,13 +285,27 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
   }
 
   let started = false;
+  let startGeneration = 0;
+  let subscription: ReturnType<typeof onFiniEvent> | null = null;
+  let stopWatch: (() => void) | null = null;
+  function stop() {
+    started = false;
+    startGeneration++;
+    stopWatch?.();
+    stopWatch = null;
+    void subscription?.then((stop) => stop?.()).catch(() => undefined);
+    subscription = null;
+  }
+  onScopeDispose(stop);
 
   // The backend tells this store when sync data changed (ADR-0010 D9); the
   // store reads it again then, with no polling.
   async function start() {
     if (started) return;
     started = true;
-    await onFiniEvent((event) => {
+    const generation = ++startGeneration;
+    subscription = onFiniEvent((event) => {
+      if (!started || generation !== startGeneration) return;
       if (event.type === FiniEventType.SpaceDataChanged) {
         lastAppliedSyncAt.value = new Date().toISOString();
         for (const peerId of pairedDeviceIds()) void refreshSpaceSyncStatus(peerId);
@@ -303,11 +317,13 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
         void takeSpaceMappingUpdates();
       }
     });
+    await subscription;
+    if (!started || generation !== startGeneration) return;
     // A removed pair: forget what this store held for it. Watched on the
     // device store's list, not on PairedDevicesChanged: on that event the
     // device store reads the list again, so this store saw the old list and
     // kept an old custom-space request.
-    watch(
+    stopWatch = watch(
       () => pairedDeviceIds(),
       (ids) => {
         const paired = new Set(ids);
@@ -335,7 +351,7 @@ export const useSpaceSyncStore = defineStore("space-sync", () => {
     lastSyncedAtByPeerSpace,
     syncingByPeer,
     lastAppliedSyncAt,
-    start,
+    start, stop,
     loadMappedSpaces,
     saveMappedSpaces,
     setCustomSpaceMapping,

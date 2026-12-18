@@ -96,6 +96,13 @@ async function openFocus(testDevice: TestDevice): Promise<void> {
 async function createQuestInChat(testDevice: TestDevice, title: string): Promise<Quest> {
   await openFocus(testDevice);
   await testDevice.page.fill('[data-testid="chat-input"]', title);
+  await testDevice.page.waitForFunction(`(() => {
+    const input = document.querySelector('[data-testid="chat-input"]');
+    const submit = document.querySelector('[data-testid="chat-submit"]');
+    return input instanceof HTMLInputElement
+      && input.value === ${JSON.stringify(title)}
+      && submit instanceof HTMLButtonElement && !submit.disabled;
+  })()`, TIMEOUT_MS);
   await testDevice.page.click('[data-testid="chat-submit"]');
 
   return findQuestByTitle(testDevice, title);

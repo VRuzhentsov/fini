@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use tauri::State;
+use crate::commands::ReadyState as State;
 
 use crate::services::bluetooth_channel_service::BluetoothChannelService;
 use crate::services::channel_service::ChannelService;
 
 /// Whether this device's Bluetooth radio can be used now, asked directly.
 /// The Device page calls it right after a person switches Bluetooth on.
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn channel_probe_bluetooth(
     bluetooth: State<'_, Arc<BluetoothChannelService>>,
 ) -> Result<bool, String> {
@@ -21,7 +21,7 @@ pub async fn channel_probe_bluetooth(
 /// channel as it is. Off makes the channel look gone to Fini and ends its
 /// sessions; the real radios stay on.
 #[cfg(feature = "devtools")]
-#[tauri::command]
+#[tauri::command(async)]
 pub async fn channel_set_test_switch(
     network_channel: State<
         '_,

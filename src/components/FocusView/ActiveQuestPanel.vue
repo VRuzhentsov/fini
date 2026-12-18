@@ -4,7 +4,7 @@ import { CheckCircleIcon } from "@heroicons/vue/24/outline";
 import { isRepeating, useQuestStore, type Quest, type UpdateQuestInput } from "../../stores/quest";
 import { EditScope } from "../../utils/quest";
 import { localDateStr } from "../../utils/date";
-import { useSpaceStore, SPACE_COLOR_CLASS } from "../../stores/space";
+import { useSpaceStore, spaceName as catalogSpaceName, SPACE_COLOR_CLASS } from "../../stores/space";
 import { useContextMenu } from "../../composables/useContextMenu";
 import { hasMissedDays, useQuestMenu } from "../../composables/useQuestMenu";
 import { useReminderNotifications } from "../../composables/useReminderNotifications";
@@ -126,7 +126,7 @@ function onCompleteClick() {
 }
 
 function spaceName(): string {
-  return spaceStore.spaces.find((s) => s.id === props.quest.space_id)?.name ?? "";
+  return catalogSpaceName(spaceStore.status, props.quest.space_id);
 }
 
 function spaceCss(): string {
@@ -194,11 +194,12 @@ async function abandonQuest() {
 }
 
 async function onReminderSave(payload: { due: string | null; due_time: string | null; repeat_rule: string | null }) {
+  const quest = props.quest;
   if (!(await ensureReminderNotificationsAllowed(payload))) {
     return;
   }
 
-  await store.updateQuest(props.quest.id, payload);
+  await store.updateQuest(quest.id, payload);
   reminderOpen.value = false;
 }
 </script>

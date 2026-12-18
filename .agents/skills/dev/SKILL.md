@@ -131,7 +131,7 @@ Load the scoped skill when its condition applies. When no skill fits, continue w
 Fini writes in ASD-STE100 Simplified Technical English (STE): names in code, comments, log messages, docs, screen text, commit messages, PR text, agent instructions, and what you write to the user. Do the STE check yourself; the user does not ask for it.
 
 1. Read `docs/naming.md` before you write any of these.
-2. For each new name, comment and log message, do the check in `docs/naming.md`, "Check a name before you write it". Look up each word in the STE dictionary.
+2. For each new name, comment and log message, do the check in `docs/naming.md`, "Check a name before you write it". Look up each word in the STE dictionary. Complete this check before proposing a name, not only before editing files. A familiar spelling or common convention is not evidence that a word is approved. If the lookup cannot be completed, report the blocked check instead of recommending the unchecked name.
 3. Use a technical noun or verb only when it is a term in `docs/glossary.md`.
 4. When no approved word or glossary term gives the meaning, tell the user the new term: the term, its one meaning, and why no approved word fits. Add it to the glossary only after you get the approval of the user.
 5. Before you make a new file, tell the user its name and its job. Make it only after you get approval.
