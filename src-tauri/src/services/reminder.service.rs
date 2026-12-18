@@ -35,12 +35,12 @@ pub struct ReminderService {
     #[cfg(any(feature = "ui-plane", test))]
     pool: DbPool,
     #[cfg(any(feature = "ui-plane", test))]
-    imported_notifications: Arc<Mutex<HashMap<String, ImportedNotifications>>>,
+    notification_rows: Arc<Mutex<HashMap<String, NotificationRows>>>,
 }
 
 /// Accepted device rows and the document state that gave them their target.
 #[cfg(any(feature = "ui-plane", test))]
-struct ImportedNotifications {
+struct NotificationRows {
     order: u64,
     quest: Quest,
     occurrences: Vec<QuestOccurrence>,
@@ -49,7 +49,7 @@ struct ImportedNotifications {
 }
 
 #[cfg(any(feature = "ui-plane", test))]
-impl ImportedNotifications {
+impl NotificationRows {
     fn is_current(
         &self,
         quest: &Quest,
@@ -110,7 +110,7 @@ impl ReminderService {
             stopped: self.stopped.clone(),
             operations: self.operations.clone(),
             space_ids: ids.to_vec(),
-            imported_notifications: self.imported_notifications.clone(),
+            notification_rows: self.notification_rows.clone(),
         })
     }
 
@@ -135,7 +135,7 @@ impl ReminderService {
             #[cfg(any(feature = "ui-plane", test))]
             pool,
             #[cfg(any(feature = "ui-plane", test))]
-            imported_notifications: Arc::new(Mutex::new(HashMap::new())),
+            notification_rows: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -184,15 +184,26 @@ impl ReminderService {
         !self.stopped.load(Ordering::Acquire)
     }
 
-    /// Exclude notification updates until the accepted import rows have an owner.
     #[cfg(any(feature = "ui-plane", test))]
     pub(crate) fn import_notifications<T>(
         &self,
         bus: &crate::services::event_bus_service::EventBus,
         write: impl FnOnce() -> Result<(T, Vec<String>, Vec<NotificationSnooze>), String>,
     ) -> Result<T, String> {
+        self.write_notifications(bus, true, write, |_| {})
+    }
+
+    /// Exclude notification updates until accepted rows and timers have an owner.
+    #[cfg(any(feature = "ui-plane", test))]
+    fn write_notifications<T>(
+        &self,
+        bus: &crate::services::event_bus_service::EventBus,
+        imported: bool,
+        write: impl FnOnce() -> Result<(T, Vec<String>, Vec<NotificationSnooze>), String>,
+        schedule: impl FnOnce(&T),
+    ) -> Result<T, String> {
         let mut imports = self
-            .imported_notifications
+            .notification_rows
             .lock()
             .map_err(|error| error.to_string())?;
         let (result, quest_ids, snoozes) = write()?;
@@ -221,7 +232,7 @@ impl ReminderService {
             }
             imports.insert(
                 id.clone(),
-                ImportedNotifications {
+                NotificationRows {
                     order,
                     quest,
                     occurrences: self.quests.occurrences(id)?,
@@ -230,21 +241,99 @@ impl ReminderService {
                 },
             );
         }
-        // The caller still holds SpaceSync's comparison lock. Publish before
-        // normal edits can follow, and before the scheduling lock is released.
-        if !quest_ids.is_empty() {
+        if !imported {
+            if !self.is_running() {
+                return Err("reminder service is stopped".into());
+            }
+            let accepted = snoozes.iter().all(|row| {
+                imports.values().any(|rows| {
+                    rows.snoozes.iter().any(|saved| {
+                        saved.reminder_id == row.reminder_id
+                            && saved.fire_at_utc == row.fire_at_utc
+                            && saved.created_at == row.created_at
+                    })
+                })
+            });
+            if !accepted {
+                return Err("snooze target is absent".into());
+            }
+        }
+        schedule(&result);
+        // Backup callers still hold the comparison lock. Publish before its release.
+        if imported && !quest_ids.is_empty() {
             bus.publish(crate::models::Event::RemindersImported { quest_ids });
         }
         Ok(result)
     }
 
-    /// A later edit cancels the imported snoozes. Older queued events keep the
+    #[cfg(any(feature = "ui-plane", test))]
+    pub(crate) fn snooze_notification(
+        &self,
+        bus: &crate::services::event_bus_service::EventBus,
+        id: &str,
+        minutes: i64,
+        schedule: impl FnOnce(Reminder, Quest, String),
+    ) -> Result<(), String> {
+        use crate::schema::notification_snoozes;
+        use diesel::prelude::*;
+
+        self.write_notifications(
+            bus,
+            false,
+            || {
+                if !self.is_running() {
+                    return Err("reminder service is stopped".into());
+                }
+                let Some((reminder, quest, _)) = self.notification_data(id)? else {
+                    return Ok((None, Vec::new(), Vec::new()));
+                };
+                let row = NotificationSnooze {
+                    reminder_id: id.to_string(),
+                    fire_at_utc: (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                    created_at: crate::services::db::utc_now(),
+                };
+                {
+                    let mut conn = self.pool.connection();
+                    diesel::insert_into(notification_snoozes::table)
+                        .values(&crate::models::InsertNotificationSnooze {
+                            reminder_id: row.reminder_id.clone(),
+                            fire_at_utc: row.fire_at_utc.clone(),
+                            created_at: row.created_at.clone(),
+                        })
+                        .on_conflict(notification_snoozes::reminder_id)
+                        .do_update()
+                        .set((
+                            notification_snoozes::fire_at_utc.eq(&row.fire_at_utc),
+                            notification_snoozes::created_at.eq(&row.created_at),
+                        ))
+                        .execute(&mut *conn)
+                        .map_err(|error| error.to_string())?;
+                }
+                let quest_ids = vec![quest.id.clone()];
+                Ok((
+                    Some((reminder, quest, row.fire_at_utc.clone())),
+                    quest_ids,
+                    vec![row],
+                ))
+            },
+            |target| {
+                if let Some((reminder, quest, fire_at)) = target {
+                    schedule(reminder.clone(), quest.clone(), fire_at.clone());
+                }
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// A later edit cancels accepted snoozes. Older queued events keep the
     /// accepted rows without writing them again.
     #[cfg(any(feature = "ui-plane", test))]
-    fn imported_snoozes(
+    fn accepted_snoozes(
         &self,
         quest_id: &str,
-        imports: &mut HashMap<String, ImportedNotifications>,
+        imports: &mut HashMap<String, NotificationRows>,
         notification_order: Option<u64>,
     ) -> Result<Vec<NotificationSnooze>, String> {
         use crate::schema::notification_snoozes;
@@ -557,7 +646,7 @@ impl ReminderService {
         captured: &[Reminder],
     ) -> Result<(), String> {
         let mut imports = self
-            .imported_notifications
+            .notification_rows
             .lock()
             .map_err(|error| error.to_string())?;
         imports.remove(quest_id);
@@ -613,12 +702,12 @@ impl ReminderService {
             return self.schedule_notification_rows(app, quest_id, notification_order);
         }
         let mut imports = self
-            .imported_notifications
+            .notification_rows
             .lock()
             .map_err(|error| error.to_string())?;
         // A queued deletion can precede a backup that restored the same id.
         if !self
-            .imported_snoozes(quest_id, &mut imports, notification_order)?
+            .accepted_snoozes(quest_id, &mut imports, notification_order)?
             .is_empty()
         {
             return Ok(());
@@ -642,7 +731,7 @@ impl ReminderService {
         self.delete_quest_reminders(quest_id)
     }
 
-    /// Schedule current rows. Keep accepted import snoozes while their target is unchanged.
+    /// Schedule current rows. Keep accepted snoozes while their target is unchanged.
     #[cfg(any(feature = "ui-plane", test))]
     pub fn schedule_reminders(&self, app: &AppHandle, quest_id: &str) -> Result<(), String> {
         self.schedule_notification_rows(app, quest_id, None)
@@ -676,11 +765,11 @@ impl ReminderService {
             Vec::new()
         };
         let mut imports = self
-            .imported_notifications
+            .notification_rows
             .lock()
             .map_err(|error| error.to_string())?;
         let mut snoozes = Vec::new();
-        for row in self.imported_snoozes(quest_id, &mut imports, notification_order)? {
+        for row in self.accepted_snoozes(quest_id, &mut imports, notification_order)? {
             if let Some((reminder, quest, _)) = self.notification_data(&row.reminder_id)? {
                 snoozes.push((row, reminder, quest));
             }
@@ -1273,9 +1362,9 @@ mod tests {
         }
 
         fn accepted(&self, quest_id: &str, order: Option<u64>) -> Vec<NotificationSnooze> {
-            let mut imports = self.service.imported_notifications.lock().unwrap();
+            let mut imports = self.service.notification_rows.lock().unwrap();
             self.service
-                .imported_snoozes(quest_id, &mut imports, order)
+                .accepted_snoozes(quest_id, &mut imports, order)
                 .unwrap()
         }
     }
@@ -1310,7 +1399,7 @@ mod tests {
             .service
             .import_notifications(&bus, || {
                 // Notification updates cannot run between the write and registration.
-                assert!(target.service.imported_notifications.try_lock().is_err());
+                assert!(target.service.notification_rows.try_lock().is_err());
                 backup::import_backup_data(&target.spaces, &target.quests, &path, &[], &[])
             })
             .unwrap();
@@ -1357,6 +1446,29 @@ mod tests {
 
         // A later normal event cancels import protection even if edits returned
         // the document to exactly the imported values before the queue was read.
+        let later = bus.create_notification_order();
+        assert!(target.accepted(&quest.id, Some(later)).is_empty());
+        assert!(target.accepted(&quest.id, None).is_empty());
+
+        target
+            .service
+            .snooze_notification(&bus, &saved.reminder_id, 30, |reminder, day, at| {
+                assert!(target.service.notification_rows.try_lock().is_err());
+                assert_eq!(reminder.id, saved.reminder_id);
+                assert_eq!(day.id, quest.id);
+                assert_eq!(
+                    target.db.read(|db| db.list_snoozes()).unwrap()[0].fire_at_utc,
+                    at
+                );
+            })
+            .unwrap();
+        let local = target.db.read(|db| db.list_snoozes()).unwrap().remove(0);
+        let accepted = target.accepted(&quest.id, Some(later));
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].fire_at_utc, local.fire_at_utc);
+        assert_eq!(accepted[0].created_at, local.created_at);
+        assert_eq!(target.accepted(&quest.id, None).len(), 1);
+        assert!(events.try_recv().is_err());
         let later = bus.create_notification_order();
         assert!(target.accepted(&quest.id, Some(later)).is_empty());
         assert!(target.accepted(&quest.id, None).is_empty());
@@ -1462,6 +1574,21 @@ mod tests {
             .unwrap();
         assert!(target.accepted(&quest.id, None).is_empty());
         assert!(target.db.read(|db| db.list_snoozes()).unwrap().is_empty());
+
+        let reminder = target.reminders.update_due_reminder(&quest.id).unwrap();
+        target
+            .service
+            .snooze_notification(&bus, &reminder.id, 30, |_, _, _| {
+                assert!(target.service.notification_rows.try_lock().is_err());
+            })
+            .unwrap();
+        assert_eq!(target.accepted(&quest.id, None).len(), 1);
+        target
+            .db
+            .write_transaction(|db| db.write(LocalWrite::DeleteSnooze(reminder.id)))
+            .unwrap();
+        assert!(target.accepted(&quest.id, None).is_empty());
+        assert!(target.db.read(|db| db.list_snoozes()).unwrap().is_empty());
     }
 
     #[test]
@@ -1476,7 +1603,7 @@ mod tests {
         assert!(events.try_recv().is_err());
         assert!(target
             .service
-            .imported_notifications
+            .notification_rows
             .lock()
             .unwrap()
             .is_empty());

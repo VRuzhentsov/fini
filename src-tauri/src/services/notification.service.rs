@@ -10,9 +10,9 @@ use tauri_plugin_notification::Channel;
 #[cfg(not(target_os = "linux"))]
 use tauri_plugin_notification::NotificationExt;
 
-use crate::models::{InsertNotificationSnooze, Quest, Reminder, Space};
+use crate::models::{Quest, Reminder, Space};
 use crate::schema::notification_snoozes;
-use crate::services::db::{utc_now, DbPool};
+use crate::services::db::DbPool;
 use crate::services::reminder::ReminderService;
 
 #[cfg(not(target_os = "linux"))]
@@ -552,35 +552,20 @@ pub fn snooze(app: &AppHandle, reminder_id: &str, minutes: i64) {
     let Ok(_operation) = service.start_operation() else {
         return;
     };
-    let Ok(Some((reminder, quest, _))) = service.notification_context(app, reminder_id) else {
+    if let Err(error) = service.import_notification_data(app) {
+        log::warn!("[notification] could not read snooze target: {error}");
         return;
-    };
-    let Some(db) = app.try_state::<DbPool>() else {
-        return;
-    };
-    let fire_at = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-    let row = InsertNotificationSnooze {
-        reminder_id: reminder_id.to_string(),
-        fire_at_utc: fire_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        created_at: utc_now(),
-    };
-    {
-        let mut conn = db.connection();
-        if let Err(e) = diesel::insert_into(notification_snoozes::table)
-            .values(&row)
-            .on_conflict(notification_snoozes::reminder_id)
-            .do_update()
-            .set((
-                notification_snoozes::fire_at_utc.eq(&row.fire_at_utc),
-                notification_snoozes::created_at.eq(&row.created_at),
-            ))
-            .execute(&mut *conn)
-        {
-            log::warn!("[notification] could not write snooze {reminder_id}: {e}");
-            return;
-        }
     }
-    schedule_snooze(app, reminder, quest, row.fire_at_utc);
+    let Some(bus) = app.try_state::<Arc<crate::services::event_bus_service::EventBus>>() else {
+        return;
+    };
+    if let Err(error) =
+        service.snooze_notification(&bus, reminder_id, minutes, |reminder, quest, at| {
+            schedule_snooze(app, reminder, quest, at);
+        })
+    {
+        log::warn!("[notification] could not write snooze {reminder_id}: {error}");
+    }
 }
 
 pub(crate) fn schedule_snooze(app: &AppHandle, reminder: Reminder, quest: Quest, fire_at: String) {
@@ -705,6 +690,7 @@ pub fn cancel_snooze(
     reminder_id: &str,
 ) {
     use diesel::prelude::*;
+
     let _ = diesel::delete(notification_snoozes::table.find(reminder_id)).execute(conn);
     cancel_timer(app, reminder_id);
 }
