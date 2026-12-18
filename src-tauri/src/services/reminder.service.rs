@@ -1601,11 +1601,6 @@ mod tests {
             .import_notifications::<()>(&bus, || Err("import failed".to_string()));
         assert_eq!(result.unwrap_err(), "import failed");
         assert!(events.try_recv().is_err());
-        assert!(target
-            .service
-            .notification_rows
-            .lock()
-            .unwrap()
-            .is_empty());
+        assert!(target.service.notification_rows.lock().unwrap().is_empty());
     }
 }
